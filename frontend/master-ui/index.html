@@ -53,22 +53,53 @@
     <div id="root"></div>
     <script>
       (() => {
+        // The fallback is painted before the app has loaded, so it reads the saved language itself.
+        const copy = {
+          en: {
+            title: 'Hivemind | Master Console',
+            heading: 'Master console',
+            preparing: 'Preparing the console',
+            reload: 'Reload console',
+            failed: 'The console could not start. Reload to try again.',
+            slow: 'Still preparing the console. You can reload and try again.',
+          },
+          zh: {
+            title: 'Hivemind | Master 控制台',
+            heading: 'Master 控制台',
+            preparing: '正在準備控制台',
+            reload: '重新載入控制台',
+            failed: '控制台無法啟動，請重新載入後再試一次。',
+            slow: '控制台仍在準備中，可以重新載入後再試一次。',
+          },
+        };
+        let locale = 'en';
+        try {
+          if (window.localStorage.getItem('hivemind.master.locale.v1') === 'zh') locale = 'zh';
+        } catch {
+          // Blocked storage keeps the English fallback.
+        }
+        const text = copy[locale];
+        document.documentElement.lang = locale === 'zh' ? 'zh-TW' : 'en';
+        document.title = text.title;
         const shell = document.getElementById('startup-fallback');
         const message = document.getElementById('fallback-message');
         const dots = document.getElementById('fallback-dots');
         const action = document.getElementById('fallback-action');
-        const showRecovery = (text) => {
+        shell.querySelector('h1').textContent = text.heading;
+        message.textContent = text.preparing;
+        action.textContent = text.reload;
+        const showRecovery = (value) => {
           if (!shell?.isConnected) return;
           shell.dataset.state = 'recovery';
           shell.setAttribute('aria-busy', 'false');
-          message.textContent = text;
+          message.textContent = value;
           dots.hidden = true;
           action.hidden = false;
         };
         window.addEventListener('error', (event) => {
-          if (event.target instanceof HTMLScriptElement) showRecovery('The console could not start. Reload to try again.');
+          if (event.target instanceof HTMLScriptElement) showRecovery(text.failed);
         }, true);
-        window.setTimeout(() => showRecovery('Still preparing the console. You can reload and try again.'), 8000);
+        window.setTimeout(() => showRecovery(text.slow), 8000);
       })();
     </script>
     <script type="module" src="/src/main.jsx"></script>

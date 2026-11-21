@@ -3,14 +3,24 @@ import { Play, Workflow } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useLocale } from './LocaleProvider.jsx';
 import { PIPELINE_TEMPLATES, buildDagPipelineGraph } from './pipelineTemplates.mjs';
 
-export function PipelinesPanel({ onLoadTemplateIntoSubmit }) {
+const STATE_LABELS = {
+  pending: 'Pending',
+  ready: 'Ready',
+  running: 'Running',
+  completed: 'Completed',
+};
+
+// A preview of how a DAG template would run. Nothing is submitted from this panel.
+export function PipelinesPanel() {
+  const { t } = useLocale();
   const [selectedId, setSelectedId] = useState(PIPELINE_TEMPLATES[0].id);
   const [simulatedStep, setSimulatedStep] = useState(0);
 
   const activeTemplate = useMemo(
-    () => PIPELINE_TEMPLATES.find((t) => t.id === selectedId) ?? PIPELINE_TEMPLATES[0],
+    () => PIPELINE_TEMPLATES.find((tpl) => tpl.id === selectedId) ?? PIPELINE_TEMPLATES[0],
     [selectedId],
   );
 
@@ -42,10 +52,10 @@ export function PipelinesPanel({ onLoadTemplateIntoSubmit }) {
           <div>
             <CardTitle className="section-title flex items-center gap-2">
               <Workflow aria-hidden="true" className="size-4" />
-              Standard Compute Templates &amp; DAG Pipelines
+              {t('Standard Compute Templates & DAG Pipelines')}
             </CardTitle>
             <CardDescription>
-              Zero-boilerplate templates for ONNX inference, Whisper audio, embeddings, WASM image batches, and Monte Carlo simulations.
+              {t('Zero-boilerplate templates for ONNX inference, Whisper audio, embeddings, WASM image batches, and Monte Carlo simulations.')}
             </CardDescription>
           </div>
         </CardHeader>
@@ -66,12 +76,12 @@ export function PipelinesPanel({ onLoadTemplateIntoSubmit }) {
                   }`}
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
-                    <span className="font-medium text-sm">{tpl.name}</span>
+                    <span className="font-medium text-sm">{t(tpl.name)}</span>
                     <Badge variant="outline">{tpl.runtime}</Badge>
                   </div>
-                  <p className="text-xs text-muted-foreground">{tpl.description}</p>
+                  <p className="text-xs text-muted-foreground">{t(tpl.description)}</p>
                   <div className="mt-2 text-xs text-muted-foreground">
-                    {tpl.nodes.length} nodes · Cap {tpl.defaultBudgetCpt} CPT
+                    {t('{count} nodes · Cap {cap} CPT', { count: tpl.nodes.length, cap: tpl.defaultBudgetCpt })}
                   </div>
                 </button>
               );
@@ -81,49 +91,44 @@ export function PipelinesPanel({ onLoadTemplateIntoSubmit }) {
           <div className="rounded-md border p-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold">{activeTemplate.name} — Visual DAG Stages</h3>
+                <h3 className="text-sm font-semibold">{t('{name} — Visual DAG Stages', { name: activeTemplate.name })}</h3>
                 <p className="text-xs text-muted-foreground">
-                  Progress: {graph.progressPct}% ({graph.counts.completed}/{graph.counts.total} completed) · Billed {graph.totalBilledCpt} / {graph.budgetCapCpt} CPT
+                  {t('Progress: {percent}% ({completed}/{total} completed) · Billed {billed} / {cap} CPT', {
+                    percent: graph.progressPct,
+                    completed: graph.counts.completed,
+                    total: graph.counts.total,
+                    billed: graph.totalBilledCpt,
+                    cap: graph.budgetCapCpt,
+                  })}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setSimulatedStep((s) => (s + 1) % (activeTemplate.nodes.length + 1))}
-                >
-                  <Play aria-hidden="true" className="size-3.5" />
-                  Preview Step
-                </Button>
-                {onLoadTemplateIntoSubmit ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => onLoadTemplateIntoSubmit(activeTemplate)}
-                  >
-                    Use Template
-                  </Button>
-                ) : null}
-              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setSimulatedStep((s) => (s + 1) % (activeTemplate.nodes.length + 1))}
+              >
+                <Play aria-hidden="true" className="size-3.5" />
+                {t('Preview Step')}
+              </Button>
             </div>
 
             <div className="grid gap-3 md:grid-cols-3">
               {graph.stages.map((stage) => (
                 <div key={stage.stageIndex} className="rounded-md bg-muted/40 p-2 space-y-2">
                   <div className="text-xs font-semibold uppercase text-muted-foreground">
-                    Stage {stage.stageIndex + 1}
+                    {t('Stage {number}', { number: stage.stageIndex + 1 })}
                   </div>
                   {stage.nodes.map((node) => (
                     <div key={node.id} className="rounded border bg-background p-2 text-xs space-y-1">
                       <div className="flex items-center justify-between">
                         <span className="font-medium">{node.id}</span>
                         <Badge variant={node.state === 'completed' ? 'default' : 'secondary'}>
-                          {node.state}
+                          {t(STATE_LABELS[node.state] ?? 'Pending')}
                         </Badge>
                       </div>
                       <div className="text-muted-foreground">
-                        kind: {node.kind} · max {node.maxCpt} CPT
+                        {t('Kind: {kind} · max {max} CPT', { kind: node.kind, max: node.maxCpt })}
                       </div>
                     </div>
                   ))}

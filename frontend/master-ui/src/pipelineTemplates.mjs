@@ -6,10 +6,13 @@
 export const PIPELINE_TEMPLATES = [
   {
     id: 'onnx-batch-inference',
-    name: 'ONNX Batch Inference',
+    name: { en: 'ONNX Batch Inference', zh: 'ONNX 批次推論' },
     category: 'ML / Inference',
     runtime: 'onnx',
-    description: 'Run batched ONNX model inference across multiple inputs with map/reduce aggregation.',
+    description: {
+      en: 'Run batched ONNX model inference across multiple inputs with map/reduce aggregation.',
+      zh: '對多筆輸入批次執行 ONNX 模型推論，並以 map/reduce 彙整結果。',
+    },
     defaultBudgetCpt: 150,
     nodes: [
       { node_id: 'prep', kind: 'wasm', depends_on: [], max_cpt: 20 },
@@ -20,10 +23,13 @@ export const PIPELINE_TEMPLATES = [
   },
   {
     id: 'whisper-transcribe',
-    name: 'Whisper Audio Transcription',
+    name: { en: 'Whisper Audio Transcription', zh: 'Whisper 語音轉寫' },
     category: 'Audio / Speech',
     runtime: 'onnx',
-    description: 'Split audio segments, transcribe chunks in parallel, and stitch timestamped subtitles.',
+    description: {
+      en: 'Split audio segments, transcribe chunks in parallel, and stitch timestamped subtitles.',
+      zh: '將音訊切成段落、平行轉寫各段，並拼接成含時間戳記的字幕。',
+    },
     defaultBudgetCpt: 240,
     nodes: [
       { node_id: 'chunk-audio', kind: 'wasm', depends_on: [], max_cpt: 20 },
@@ -34,10 +40,13 @@ export const PIPELINE_TEMPLATES = [
   },
   {
     id: 'embedding-batch',
-    name: 'Batch Text Embeddings',
+    name: { en: 'Batch Text Embeddings', zh: '批次文字向量嵌入' },
     category: 'Vector / RAG',
     runtime: 'llm',
-    description: 'Compute normalized document embeddings in parallel shards and emit a combined JSONL index.',
+    description: {
+      en: 'Compute normalized document embeddings in parallel shards and emit a combined JSONL index.',
+      zh: '以平行分片計算正規化的文件向量，並輸出合併後的 JSONL 索引。',
+    },
     defaultBudgetCpt: 120,
     nodes: [
       { node_id: 'tokenize', kind: 'wasm', depends_on: [], max_cpt: 15 },
@@ -48,10 +57,13 @@ export const PIPELINE_TEMPLATES = [
   },
   {
     id: 'wasm-image-transform',
-    name: 'Batch Image Transform (WASM)',
+    name: { en: 'Batch Image Transform (WASM)', zh: '批次影像轉換（WASM）' },
     category: 'Media / WASM',
     runtime: 'wasm',
-    description: 'Resize, normalize, and convert image batches inside deterministic zero-permission WASM sandboxes.',
+    description: {
+      en: 'Resize, normalize, and convert image batches inside deterministic zero-permission WASM sandboxes.',
+      zh: '在確定性、零權限的 WASM 沙箱中調整大小、正規化並轉換影像批次。',
+    },
     defaultBudgetCpt: 80,
     nodes: [
       { node_id: 'batch-0', kind: 'wasm', depends_on: [], max_cpt: 30 },
@@ -61,10 +73,13 @@ export const PIPELINE_TEMPLATES = [
   },
   {
     id: 'monte-carlo-sim',
-    name: 'Monte Carlo Simulation',
+    name: { en: 'Monte Carlo Simulation', zh: '蒙地卡羅模擬' },
     category: 'Scientific / Finance',
     runtime: 'hcode',
-    description: 'Fan out deterministic seeded Monte Carlo trials across Workers and aggregate percentile statistics.',
+    description: {
+      en: 'Fan out deterministic seeded Monte Carlo trials across Workers and aggregate percentile statistics.',
+      zh: '把固定種子、可重現的蒙地卡羅試驗分派給各 Worker，並彙整百分位統計。',
+    },
     defaultBudgetCpt: 100,
     nodes: [
       { node_id: 'sim-0', kind: 'hcode', depends_on: [], max_cpt: 25 },
