@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LOCALES, createLocaleAdapter, errorMessage, localeError, localeTag, message, normalizeLocale, readLocale, saveLocale, t } from './locale.mjs';
+import { LOCALES, createLocaleAdapter, errorMessage, failureStatus, localeError, localeTag, message, normalizeLocale, readLocale, saveLocale, t } from './locale.mjs';
 import { taskListResponseError, taskResponseError } from './taskResponsePolicy.mjs';
 import { testNativeLocaleAdapter } from '../../desktop/localeAdapter.contract.mjs';
 
@@ -79,4 +79,12 @@ test('response errors distinguish local fallbacks from server-owned diagnostics'
   }
   assert.equal(t('zh', errorMessage(taskListResponseError({ message: 'Failed to load tasks' }))), 'Failed to load tasks');
   assert.ok(taskResponseError({ success: true }, 'Log unavailable', false));
+});
+
+test('failure statuses carry their tone and translate like any other message', () => {
+  const status = failureStatus('Refresh failed: {detail}', { detail: message('Failed to load tasks') });
+  assert.equal(status.tone, 'error');
+  assert.equal(t('zh', status), '更新失敗：無法載入任務');
+  assert.equal(t('en', status), 'Refresh failed: Failed to load tasks');
+  assert.equal(message('Output copied').tone, undefined);
 });

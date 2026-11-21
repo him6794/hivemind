@@ -27,7 +27,7 @@ function serverText(data) {
 }
 
 function unexpected() {
-  return { kind: 'rejected', detail: message('The dry run returned an answer this console cannot read.') };
+  return { kind: 'rejected', detail: message('The Master returned an answer this console cannot read.') };
 }
 
 function interpretQuote(data) {
@@ -92,7 +92,7 @@ export function interpretDryRun({ ok, status, data } = {}) {
   if (!ok) {
     return {
       kind: 'rejected',
-      detail: serverText(body) ?? message('The dry run was not accepted.'),
+      detail: serverText(body) ?? message('The Master did not accept the dry run.'),
     };
   }
   if (body.success === true && body.quote && typeof body.quote === 'object') {
@@ -100,7 +100,7 @@ export function interpretDryRun({ ok, status, data } = {}) {
   }
   if (body.error && typeof body.error === 'object') return interpretFailure(body.error);
   if (body.success === false) {
-    return { kind: 'rejected', detail: serverText(body) ?? message('The dry run failed.') };
+    return { kind: 'rejected', detail: serverText(body) ?? message('The Master reported a failure without a reason.') };
   }
   return unexpected();
 }

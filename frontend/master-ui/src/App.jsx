@@ -30,7 +30,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/shadcn-utils';
 import './console.css';
 import { LocaleSelect, useLocale } from './LocaleProvider.jsx';
-import { errorMessage, localeError, message } from './locale.mjs';
+import { errorMessage, failureStatus, localeError, message } from './locale.mjs';
 import { artifactFilenameFromContentDisposition } from './artifactDownloadPolicy.mjs';
 import {
   clearStoredSession,
@@ -289,7 +289,9 @@ export default function MasterApp() {
         if (path === '/api/login' && !authToken) {
           throw localeError('Username or password was not accepted.');
         }
-        if (shouldLogoutForUnauthorizedRequest(authToken, tokenRef.current)) logout();
+        if (shouldLogoutForUnauthorizedRequest(authToken, tokenRef.current)) {
+          logout(failureStatus('Session expired. Please log in again.'));
+        }
         throw localeError('Session expired. Please log in again.');
       }
       if (res.status >= 500) {
@@ -396,7 +398,7 @@ export default function MasterApp() {
         setSetupPhase('');
         setSetupErrorPhase(phase);
         setTasksLoadError(errorMessage(error, phase === 'tasks' ? 'Failed to load tasks' : 'Network connection failed'));
-        setStatus(message('Connection failed: {detail}', { detail: errorMessage(error, 'Please try again.') }));
+        setStatus(failureStatus('Connection failed: {detail}', { detail: errorMessage(error, 'Please try again.') }));
       },
     });
   }
@@ -497,7 +499,7 @@ export default function MasterApp() {
         COLD_NETWORK_REQUEST_TIMEOUT_MS,
       );
       if (!data.success || !data.token) {
-        throw taskResponseError(data, 'Login failed', false);
+        throw taskResponseError(data, 'Sign-in was not accepted.', false);
       }
 
       const ownerUsername = username.trim();
@@ -512,7 +514,7 @@ export default function MasterApp() {
       setToken(data.token);
       setUsername(ownerUsername);
     } catch (err) {
-      setStatus(message('Login failed: {detail}', { detail: errorMessage(err) }));
+      setStatus(failureStatus('Login failed: {detail}', { detail: errorMessage(err) }));
     } finally {
       setLoginLoading(false);
     }
@@ -536,7 +538,7 @@ export default function MasterApp() {
     } catch (error) {
       if (tokenRef.current !== token) return;
       setTasksLoadError(errorMessage(error, 'Failed to load tasks'));
-      setStatus(message('Refresh failed: {detail}', { detail: errorMessage(error, 'Failed to load tasks') }));
+      setStatus(failureStatus('Refresh failed: {detail}', { detail: errorMessage(error, 'Failed to load tasks') }));
     }
   }
 
@@ -582,7 +584,7 @@ export default function MasterApp() {
 
       const { data } = await api('POST', '/api/tasks', body);
       if (!data.success) {
-        throw taskResponseError(data, 'Task submission failed', false);
+        throw taskResponseError(data, 'The task was not accepted.', false);
       }
 
       setTaskId('');
@@ -598,7 +600,7 @@ export default function MasterApp() {
         setLastRefresh(Date.now());
       }
     } catch (err) {
-      setStatus(message('Submission failed: {detail}', { detail: errorMessage(err) }));
+      setStatus(failureStatus('Submission failed: {detail}', { detail: errorMessage(err) }));
     } finally {
       setSubmitLoading(false);
     }
@@ -664,7 +666,7 @@ export default function MasterApp() {
       });
     } catch (err) {
       if (tokenRef.current === token && currentDryRunSignature.current === signature) {
-        refuse(errorMessage(err, 'The dry run was not accepted.'));
+        refuse(errorMessage(err, 'The Master did not accept the dry run.'));
       }
     } finally {
       setDryRunLoading(false);
@@ -678,7 +680,7 @@ export default function MasterApp() {
       await window.navigator.clipboard.writeText(output);
       setStatus(message('Output copied'));
     } catch {
-      setStatus(message('Could not copy the output. Use Save output instead.'));
+      setStatus(failureStatus('Could not copy the output. Use Save output instead.'));
     }
   }
 
@@ -792,7 +794,7 @@ export default function MasterApp() {
     setCancelLoading(rawId);
     const validatedTaskId = validateTaskId(rawId);
     if (!validatedTaskId.ok) {
-      setStatus(validatedTaskId.message);
+      setStatus(failureStatus(validatedTaskId.message));
       setCancelLoading(null);
       return;
     }
@@ -800,7 +802,7 @@ export default function MasterApp() {
 
     try {
       const { ok, data } = await api('POST', `/api/tasks/${encodeURIComponent(id)}/stop`);
-      const failureMessage = taskResponseError(data, 'Task cancellation was rejected', ok);
+      const failureMessage = taskResponseError(data, 'The Master did not accept the stop request.', ok);
       if (failureMessage) {
         throw failureMessage;
       }
@@ -808,7 +810,7 @@ export default function MasterApp() {
       setLastRefresh(Date.now());
       setStatus(message('Task cancelled: {id}', { id }));
     } catch (err) {
-      setStatus(message('Cancel failed: {detail}', { detail: errorMessage(err) }));
+      setStatus(failureStatus('Cancel failed: {detail}', { detail: errorMessage(err) }));
     } finally {
       setCancelLoading(null);
     }
@@ -840,7 +842,7 @@ export default function MasterApp() {
     setDownloadLoading(rawId);
     const validatedTaskId = validateTaskId(rawId);
     if (!validatedTaskId.ok) {
-      setStatus(validatedTaskId.message);
+      setStatus(failureStatus(validatedTaskId.message));
       setDownloadLoading(null);
       return;
     }
@@ -855,7 +857,12 @@ export default function MasterApp() {
 
       if (!res.ok) {
         const data = await readJson(res);
-        throw new Error(data.message || data.status_message || `HTTP ${res.status}`);
+        const serverMessage = data.message || data.status_message;
+        throw serverMessage
+          ? new Error(serverMessage)
+          : localeError(res.status >= 500
+            ? 'Server error ({status}). Please try again later.'
+            : 'The request failed (HTTP {status}).', { status: res.status });
       }
 
       const blob = await res.blob();
@@ -872,14 +879,15 @@ export default function MasterApp() {
       setStatus(message('Artifact downloaded: {filename}', { filename }));
     } catch (err) {
       const detail = request.didTimeout() ? message('The download timed out. Please try again.') : errorMessage(err);
-      setStatus(message('Download failed: {detail}', { detail }));
+      setStatus(failureStatus('Download failed: {detail}', { detail }));
     } finally {
       request.dispose();
       setDownloadLoading(null);
     }
   }
 
-  function logout() {
+  // `notice` says why the session ended; a button click passes no notice.
+  function logout(notice = 'Please log in to manage tasks') {
     clearStoredSession(window.sessionStorage, SESSION_KEY);
     setupController.current?.cancel();
     vpnReadyToken.current = '';
@@ -897,7 +905,7 @@ export default function MasterApp() {
     setTaskLog('');
     setTaskResult('');
     setPendingCancel(null);
-    setStatus('Please log in to manage tasks');
+    setStatus(notice);
     setTaskSource('');
     setTaskInput('');
     setSourceError(null);
@@ -967,7 +975,7 @@ export default function MasterApp() {
     );
   }
 
-  const isStatusError = /failed|expired/i.test(typeof status === 'string' ? status : status.key);
+  const isStatusError = status?.tone === 'error';
   const showStatus = !!token || loginLoading || isStatusError;
   const taskCountsCaption = tasksLoadError
     ? 'Last loaded snapshot'
@@ -999,7 +1007,7 @@ export default function MasterApp() {
               {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
             </Button>
             {token ? (
-              <Button type="button" variant="outline" onClick={logout}>
+              <Button type="button" variant="outline" onClick={() => logout()}>
                 <LogOut aria-hidden="true" />{t("Sign out")}</Button>
             ) : null}
           </div>
@@ -1094,7 +1102,7 @@ export default function MasterApp() {
         {showStatus ? (
           <div
             className={cn('status-banner', isStatusError && 'status-banner-error')}
-            role="status"
+            role={isStatusError ? 'alert' : 'status'}
             aria-live="polite"
           >
             <span>{t(status)}</span>

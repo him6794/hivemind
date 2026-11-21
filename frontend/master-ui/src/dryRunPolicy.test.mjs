@@ -143,7 +143,7 @@ test('a busy Master and a refused request are told apart', () => {
   assert.deepEqual(refused.detail, { raw: 'hcode requires non-empty JSON input' });
   const silent = interpretDryRun({ ok: false, status: 400, data: {} });
   assert.equal(silent.kind, 'rejected');
-  assert.equal(t('en', silent.detail), 'The dry run was not accepted.');
+  assert.equal(t('en', silent.detail), 'The Master did not accept the dry run.');
 });
 
 test('an answer with unusable numbers is rejected instead of priced', () => {

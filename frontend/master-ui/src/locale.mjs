@@ -70,6 +70,12 @@ export function errorMessage(error, fallback = 'Task request failed') {
   return error?.uiMessage ?? (error?.message ? { raw: error.message } : message(fallback));
 }
 
+// A status line that reports a failure. The tone travels with the message, so the banner does not
+// have to guess from the English wording whether it is an error.
+export function failureStatus(key, params) {
+  return { ...message(key, params), tone: 'error' };
+}
+
 export function t(locale, entry, params) {
   if (entry && typeof entry === 'object') {
     // Server diagnostics, source, input, and task output are never translated.
