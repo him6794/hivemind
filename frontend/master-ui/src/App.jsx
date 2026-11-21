@@ -1430,8 +1430,9 @@ export default function MasterApp() {
               </Card>
             </TabsContent>
 
-            <TabsContent value="llm" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
-              <LlmChatPanel token={token} apiBaseOrigin={window.location.origin} />
+            {/* Stays mounted while another tab is open, so a conversation survives switching tabs. */}
+            <TabsContent value="llm" forceMount hidden={activeTab !== 'llm'} className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
+              <LlmChatPanel token={token} apiBase={apiBase} />
             </TabsContent>
 
             <TabsContent value="pipelines" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">

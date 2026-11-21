@@ -3,6 +3,11 @@
  * routing header construction, SSE streaming parser, and OpenAI SDK snippets.
  */
 
+import { errorMessage, localeError, message } from './locale.mjs';
+
+// The model the chat starts with until the Master reports online models.
+export const DEFAULT_LLM_MODEL = 'qwen2.5-7b-instruct-q4_k_m';
+
 export function normalizeApiBaseUrl(origin) {
   const raw = String(origin ?? '').trim().replace(/\/+$/, '');
   if (!raw) return 'http://127.0.0.1:8080/v1';
@@ -103,7 +108,7 @@ export function parseSseChatChunk(rawLine) {
 export function formatOpenAiSnippets({ baseUrl, apiKey, model } = {}) {
   const v1Url = normalizeApiBaseUrl(baseUrl);
   const key = String(apiKey ?? '').trim() || 'hmk_your_api_key_here';
-  const modelId = String(model ?? '').trim() || 'qwen2.5-7b-instruct-q4_k_m';
+  const modelId = String(model ?? '').trim() || DEFAULT_LLM_MODEL;
 
   const python = [
     'from openai import OpenAI',
@@ -161,4 +166,30 @@ export function summarizeOnlineModels(modelsPayload) {
     })
     .filter((entry) => entry.id.length > 0)
     .sort((a, b) => b.onlineWorkers - a.onlineWorkers || a.id.localeCompare(b.id));
+}
+
+// Keeps the user's model. The first online model replaces only the built-in default, so a refresh
+// never overwrites a model the user typed.
+export function chooseSelectedModel(current, rows) {
+  if (current !== DEFAULT_LLM_MODEL || rows.length === 0) return current;
+  return rows.some((row) => row.id === current) ? current : rows[0].id;
+}
+
+// An HTTP failure from the Master. Its own words are shown as they are; otherwise the message is
+// worded here so that it can be translated.
+export function llmHttpError(status, serverMessage = '') {
+  const detail = typeof serverMessage === 'string' ? serverMessage.trim() : '';
+  if (detail) return new Error(detail);
+  if (status === 401) return localeError('Session expired. Please log in again.');
+  if (status >= 500) return localeError('Server error ({status}). Please try again later.', { status });
+  return localeError('The request failed (HTTP {status}).', { status });
+}
+
+// A failed request as a message the chat can translate. A fetch that never reached the Master
+// rejects with a TypeError, whose browser wording is not shown.
+export function llmFailure(error) {
+  if (error instanceof TypeError && !error.uiMessage) {
+    return message('Hivemind could not be reached. Check your connection and try again.');
+  }
+  return errorMessage(error, 'The request failed.');
 }

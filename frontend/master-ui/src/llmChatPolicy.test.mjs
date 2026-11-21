@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_LLM_MODEL,
   buildLlmRoutingHeaders,
+  chooseSelectedModel,
   formatOpenAiSnippets,
+  llmFailure,
+  llmHttpError,
   normalizeApiBaseUrl,
   parseSseChatChunk,
   requiresPublicPrivacyWarning,
   summarizeOnlineModels,
 } from './llmChatPolicy.mjs';
+import { errorMessage, t } from './locale.mjs';
 
 test('normalizeApiBaseUrl appends /v1 once', () => {
   assert.equal(normalizeApiBaseUrl('http://localhost:8080'), 'http://localhost:8080/v1');
@@ -96,4 +101,28 @@ test('summarizeOnlineModels sorts online models first', () => {
       ['model-b', 0, 'offline'],
     ],
   );
+});
+
+test('the chat keeps a model the user typed and moves off the default only onto an online model', () => {
+  const rows = [{ id: 'llama-3.1-8b-q4_k_m' }];
+  assert.equal(chooseSelectedModel(DEFAULT_LLM_MODEL, rows), 'llama-3.1-8b-q4_k_m');
+  assert.equal(chooseSelectedModel(DEFAULT_LLM_MODEL, [{ id: DEFAULT_LLM_MODEL }, ...rows]), DEFAULT_LLM_MODEL);
+  assert.equal(chooseSelectedModel('my-typed-model', rows), 'my-typed-model');
+  assert.equal(chooseSelectedModel(DEFAULT_LLM_MODEL, []), DEFAULT_LLM_MODEL);
+});
+
+test('HTTP failures keep the Master words and translate the rest', () => {
+  assert.equal(t('zh', errorMessage(llmHttpError(401))), '登入已逾時，請重新登入。');
+  assert.equal(t('zh', errorMessage(llmHttpError(503))), '伺服器錯誤（503），請稍後重試。');
+  assert.equal(t('zh', errorMessage(llmHttpError(404))), '請求失敗（HTTP 404）。');
+  assert.equal(t('en', errorMessage(llmHttpError(404))), 'The request failed (HTTP 404).');
+  assert.equal(t('zh', errorMessage(llmHttpError(400, 'model not found'))), 'model not found');
+});
+
+test('a request that never reaches the Master is reported in the console language', () => {
+  const failure = llmFailure(new TypeError('Failed to fetch'));
+  assert.equal(t('en', failure), 'Hivemind could not be reached. Check your connection and try again.');
+  assert.equal(t('zh', failure), '無法連線至 Hivemind，請檢查網路後重試。');
+  assert.equal(t('zh', llmFailure(llmHttpError(500))), '伺服器錯誤（500），請稍後重試。');
+  assert.equal(t('zh', llmFailure(new Error('raw diagnostic'))), 'raw diagnostic');
 });

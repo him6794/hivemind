@@ -288,6 +288,11 @@
   margin-top: 14px;
 }
 
+/* The author rule above would otherwise override the hidden attribute of an inactive tab. */
+.workspace-panel[hidden] {
+  display: none;
+}
+
 .tasks-card,
 .submit-card,
 .detail-card {

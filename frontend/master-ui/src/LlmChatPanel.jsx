@@ -1,24 +1,35 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Copy, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
+import { Badge, badgeVariants } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { cn } from '@/lib/shadcn-utils';
+import { useLocale } from './LocaleProvider.jsx';
+import { message } from './locale.mjs';
 import {
+  DEFAULT_LLM_MODEL,
   buildLlmRoutingHeaders,
+  chooseSelectedModel,
   formatOpenAiSnippets,
+  llmFailure,
+  llmHttpError,
   normalizeApiBaseUrl,
   parseSseChatChunk,
   requiresPublicPrivacyWarning,
   summarizeOnlineModels,
 } from './llmChatPolicy.mjs';
 
-export function LlmChatPanel({ token, apiBaseOrigin }) {
+const SELECT_CLASS = 'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm';
+
+// `apiBase` is the Master origin the rest of the console calls ('' means this page's own origin).
+export function LlmChatPanel({ token, apiBase = '' }) {
+  const { t } = useLocale();
   const [models, setModels] = useState([]);
   const [networkStatus, setNetworkStatus] = useState(null);
-  const [selectedModel, setSelectedModel] = useState('qwen2.5-7b-instruct-q4_k_m');
+  const [selectedModel, setSelectedModel] = useState(DEFAULT_LLM_MODEL);
   const [routeMode, setRouteMode] = useState('auto');
   const [targetWorker, setTargetWorker] = useState('');
   const [deviceTag, setDeviceTag] = useState('');
@@ -30,13 +41,14 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
   const [messages, setMessages] = useState([]);
   const [prompt, setPrompt] = useState('');
   const [streaming, setStreaming] = useState(false);
-  const [errorText, setErrorText] = useState('');
+  const [errorText, setErrorText] = useState(null);
   const [lastPrivacyHeader, setLastPrivacyHeader] = useState('');
   const [lastWorkerId, setLastWorkerId] = useState('');
   const [copiedLabel, setCopiedLabel] = useState('');
+  const [copyFailed, setCopyFailed] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
 
-  const baseUrl = useMemo(() => normalizeApiBaseUrl(apiBaseOrigin || window.location.origin), [apiBaseOrigin]);
+  const baseUrl = useMemo(() => normalizeApiBaseUrl(apiBase || window.location.origin), [apiBase]);
   const snippets = useMemo(
     () => formatOpenAiSnippets({ baseUrl, apiKey: token, model: selectedModel }),
     [baseUrl, token, selectedModel],
@@ -46,44 +58,43 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
     [trustTier, overflowPolicy, ownDevicesOnly],
   );
 
+  // Runs when the session or the Master changes, not when the user edits the model name: a refresh
+  // must never overwrite a model name that is still being typed.
   const refreshModels = useCallback(async () => {
     if (!token) return;
     setLoadingModels(true);
-    setErrorText('');
+    setErrorText(null);
     try {
+      const headers = { Authorization: `Bearer ${token}` };
       const [modelsRes, statusRes] = await Promise.all([
-        fetch('/v1/models', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/network/status', { headers: { Authorization: `Bearer ${token}` } }).catch(() => null),
+        fetch(`${apiBase}/v1/models`, { headers }),
+        fetch(`${apiBase}/api/network/status`, { headers }).catch(() => null),
       ]);
-      if (modelsRes.ok) {
-        const data = await modelsRes.json();
-        const rows = summarizeOnlineModels(data);
-        setModels(rows);
-        if (rows.length > 0 && !rows.some((r) => r.id === selectedModel)) {
-          setSelectedModel(rows[0].id);
-        }
-      }
-      if (statusRes && statusRes.ok) {
-        setNetworkStatus(await statusRes.json());
-      }
+      if (!modelsRes.ok) throw llmHttpError(modelsRes.status);
+      const rows = summarizeOnlineModels(await modelsRes.json());
+      setModels(rows);
+      setSelectedModel((current) => chooseSelectedModel(current, rows));
+      if (statusRes?.ok) setNetworkStatus(await statusRes.json().catch(() => null));
     } catch (err) {
-      setErrorText(String(err?.message || err));
+      setErrorText(llmFailure(err));
     } finally {
       setLoadingModels(false);
     }
-  }, [token, selectedModel]);
+  }, [token, apiBase]);
 
   useEffect(() => {
     void refreshModels();
   }, [refreshModels]);
 
-  async function copyText(label, text) {
+  async function copyText(labelKey, text) {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedLabel(label);
+      setCopyFailed(false);
+      setCopiedLabel(labelKey);
       setTimeout(() => setCopiedLabel(''), 2000);
     } catch {
       setCopiedLabel('');
+      setCopyFailed(true);
     }
   }
 
@@ -93,10 +104,11 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
     if (!content || streaming || !token) return;
 
     const nextMessages = [...messages, { role: 'user', content }];
+    let assistantText = '';
     setMessages([...nextMessages, { role: 'assistant', content: '' }]);
     setPrompt('');
     setStreaming(true);
-    setErrorText('');
+    setErrorText(null);
 
     const routingHeaders = buildLlmRoutingHeaders({
       routeMode,
@@ -109,7 +121,7 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
     });
 
     try {
-      const res = await fetch('/v1/chat/completions', {
+      const res = await fetch(`${apiBase}/v1/chat/completions`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -128,7 +140,7 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body?.error?.message || `HTTP ${res.status}`);
+        throw llmHttpError(res.status, body?.error?.message);
       }
 
       if (!res.body) {
@@ -141,7 +153,6 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let assistantText = '';
 
       while (true) {
         const { done, value } = await reader.read();
@@ -163,8 +174,9 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
         }
       }
     } catch (err) {
-      setErrorText(String(err?.message || err));
-      setMessages(nextMessages);
+      setErrorText(llmFailure(err));
+      // Keep the part of the answer that already arrived.
+      setMessages(assistantText ? [...nextMessages, { role: 'assistant', content: assistantText }] : nextMessages);
     } finally {
       setStreaming(false);
     }
@@ -177,15 +189,15 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
           <div>
             <CardTitle className="section-title flex items-center gap-2">
               <MessageSquare aria-hidden="true" className="size-4" />
-              LLM Chat &amp; Online Model Pool
+              {t('LLM Chat & Online Model Pool')}
             </CardTitle>
             <CardDescription>
-              OpenAI-compatible streaming chat over your private mesh (Tier 0) or the public mutual-aid pool (Tier 1).
+              {t('OpenAI-compatible streaming chat over your private mesh (Tier 0) or the public mutual-aid pool (Tier 1).')}
             </CardDescription>
           </div>
           <Button type="button" variant="outline" size="sm" onClick={() => void refreshModels()} disabled={loadingModels}>
             <RefreshCw aria-hidden="true" className="size-4" />
-            {loadingModels ? 'Refreshing…' : 'Refresh Models'}
+            {loadingModels ? t('Refreshing…') : t('Refresh Models')}
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -193,104 +205,110 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
             <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm" role="status">
               <ShieldAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-amber-600" />
               <div>
-                <strong>Public Pool Privacy Notice:</strong> Tier 1 public inference sends prompts in plaintext to contributing Worker nodes. Switch to <code>Tier 0 Private (Strict)</code> or enable <code>Own Devices Only</code> for sensitive data.
+                <strong>{t('Public Pool Privacy Notice:')}</strong>{' '}
+                {t('Tier 1 public inference sends prompts in plaintext to contributing Worker nodes. For sensitive data, choose {trust} with {overflow}, or turn on {ownOnly}.', {
+                  trust: message('Tier 0 — Private Own-Device Mesh'),
+                  overflow: message('Strict Private Only (No Overflow)'),
+                  ownOnly: message('Restrict to my own enrolled devices only'),
+                })}
               </div>
             </div>
           ) : (
             <div className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm" role="status">
               <ShieldCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-emerald-600" />
               <div>
-                <strong>Private Mesh Protection Active:</strong> Requests are restricted to your own enrolled devices.
+                <strong>{t('Private Mesh Protection Active:')}</strong>{' '}
+                {t('Requests are restricted to your own enrolled devices.')}
               </div>
             </div>
           )}
 
           <div className="grid gap-3 md:grid-cols-3">
             <div>
-              <Label htmlFor="llm-model-select">Model</Label>
+              <Label htmlFor="llm-model-select">{t('Model')}</Label>
               <Input
                 id="llm-model-select"
                 list="hivemind-online-models"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
-                placeholder="qwen2.5-7b-instruct-q4_k_m"
+                placeholder={DEFAULT_LLM_MODEL}
               />
               <datalist id="hivemind-online-models">
                 {models.map((m) => (
-                  <option key={m.id} value={m.id}>{`${m.id} (${m.onlineWorkers} workers)`}</option>
+                  <option key={m.id} value={m.id}>{`${m.id} (${t('{count} online', { count: m.onlineWorkers })})`}</option>
                 ))}
               </datalist>
             </div>
             <div>
-              <Label htmlFor="llm-trust-tier">Trust Tier</Label>
+              <Label htmlFor="llm-trust-tier">{t('Trust Tier')}</Label>
               <select
                 id="llm-trust-tier"
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                className={SELECT_CLASS}
                 value={trustTier}
                 onChange={(e) => setTrustTier(e.target.value)}
               >
-                <option value="tier1_public">Tier 1 — Public Mutual-Aid Pool</option>
-                <option value="tier0_private">Tier 0 — Private Own-Device Mesh</option>
-                <option value="tier2_tee">Tier 2 — Confidential TEE (Beta)</option>
+                <option value="tier1_public">{t('Tier 1 — Public Mutual-Aid Pool')}</option>
+                <option value="tier0_private">{t('Tier 0 — Private Own-Device Mesh')}</option>
+                <option value="tier2_tee">{t('Tier 2 — Confidential TEE (Beta)')}</option>
               </select>
             </div>
             <div>
-              <Label htmlFor="llm-overflow">Overflow Policy</Label>
+              <Label htmlFor="llm-overflow">{t('Overflow Policy')}</Label>
               <select
                 id="llm-overflow"
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                className={SELECT_CLASS}
                 value={overflowPolicy}
                 onChange={(e) => setOverflowPolicy(e.target.value)}
               >
-                <option value="prefer_private_then_public">Prefer Private, Overflow to Public</option>
-                <option value="strict_private">Strict Private Only (No Overflow)</option>
+                <option value="prefer_private_then_public">{t('Prefer Private, Overflow to Public')}</option>
+                <option value="strict_private">{t('Strict Private Only (No Overflow)')}</option>
               </select>
             </div>
           </div>
 
           <div className="grid gap-3 md:grid-cols-4">
             <div>
-              <Label htmlFor="llm-route-mode">Route Mode</Label>
+              <Label htmlFor="llm-route-mode">{t('Route Mode')}</Label>
               <select
                 id="llm-route-mode"
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                className={SELECT_CLASS}
                 value={routeMode}
                 onChange={(e) => setRouteMode(e.target.value)}
               >
-                <option value="auto">Auto (Optimal)</option>
-                <option value="manual">Manual Target</option>
+                <option value="auto">{t('Auto (Optimal)')}</option>
+                <option value="manual">{t('Manual Target')}</option>
               </select>
             </div>
             <div>
-              <Label htmlFor="llm-target-worker">Target Worker ID</Label>
+              <Label htmlFor="llm-target-worker">{t('Target Worker ID')}</Label>
               <Input
                 id="llm-target-worker"
                 value={targetWorker}
                 onChange={(e) => setTargetWorker(e.target.value)}
-                placeholder="optional worker_id"
+                placeholder={t('optional worker_id')}
               />
             </div>
             <div>
-              <Label htmlFor="llm-device-tag">Device Tag</Label>
+              <Label htmlFor="llm-device-tag">{t('Device Tag')}</Label>
               <Input
                 id="llm-device-tag"
                 value={deviceTag}
                 onChange={(e) => setDeviceTag(e.target.value)}
-                placeholder="e.g. home-rtx4090"
+                placeholder={t('e.g. home-rtx4090')}
               />
             </div>
             <div>
-              <Label htmlFor="llm-hardware">Hardware Filter</Label>
+              <Label htmlFor="llm-hardware">{t('Hardware Filter')}</Label>
               <select
                 id="llm-hardware"
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                className={SELECT_CLASS}
                 value={hardware}
                 onChange={(e) => setHardware(e.target.value)}
               >
-                <option value="">Any Hardware</option>
-                <option value="gpu">GPU Only</option>
-                <option value="cpu">CPU Only</option>
-                <option value="npu">NPU Only</option>
+                <option value="">{t('Any Hardware')}</option>
+                <option value="gpu">{t('GPU Only')}</option>
+                <option value="cpu">{t('CPU Only')}</option>
+                <option value="npu">{t('NPU Only')}</option>
               </select>
             </div>
           </div>
@@ -301,40 +319,44 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
               checked={ownDevicesOnly}
               onChange={(e) => setOwnDevicesOnly(e.target.checked)}
             />
-            Restrict to my own enrolled devices only (<code>X-Hivemind-Own-Devices-Only</code>)
+            <span>
+              {t('Restrict to my own enrolled devices only')} (<code>X-Hivemind-Own-Devices-Only</code>)
+            </span>
           </label>
 
           {models.length > 0 ? (
             <div className="flex flex-wrap gap-2">
               {models.map((m) => (
-                <Badge
+                <button
                   key={m.id}
-                  variant={m.status === 'online' ? 'default' : 'secondary'}
-                  className="cursor-pointer"
+                  type="button"
+                  className={cn(badgeVariants({ variant: m.status === 'online' ? 'default' : 'secondary' }), 'cursor-pointer')}
                   onClick={() => setSelectedModel(m.id)}
                 >
-                  {m.id} · {m.onlineWorkers} online
-                </Badge>
+                  {m.id} · {t('{count} online', { count: m.onlineWorkers })}
+                </button>
               ))}
             </div>
           ) : (
             <p className="text-xs text-muted-foreground">
               {networkStatus
-                ? `Online workers: ${networkStatus.online_workers ?? 0}`
-                : 'No online LLM models reported yet — start a Worker with an approved model or enter a model ID.'}
+                ? t('Online workers: {count}', { count: networkStatus.online_workers ?? 0 })
+                : t('No online LLM models reported yet — start a Worker with an approved model or enter a model ID.')}
             </p>
           )}
 
           <div className="max-h-72 space-y-2 overflow-y-auto rounded-md border p-3">
             {messages.length === 0 ? (
-              <p className="text-sm text-muted-foreground">Send a prompt to start streaming from Hivemind.</p>
+              <p className="text-sm text-muted-foreground">{t('Send a prompt to start streaming from Hivemind.')}</p>
             ) : (
               messages.map((msg, idx) => (
                 <div
                   key={`${msg.role}-${idx}`}
                   className={msg.role === 'user' ? 'rounded-md bg-muted/60 p-2 text-sm' : 'rounded-md border p-2 text-sm'}
                 >
-                  <div className="mb-1 text-xs font-semibold uppercase text-muted-foreground">{msg.role}</div>
+                  <div className="mb-1 text-xs font-semibold uppercase text-muted-foreground">
+                    {t(msg.role === 'user' ? 'You' : 'Assistant')}
+                  </div>
                   <div className="whitespace-pre-wrap">{msg.content || (streaming ? '…' : '')}</div>
                 </div>
               ))
@@ -343,29 +365,37 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
 
           {lastWorkerId || lastPrivacyHeader ? (
             <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-              {lastWorkerId ? <span>Worker: <code>{lastWorkerId}</code></span> : null}
-              {lastPrivacyHeader ? <span>Privacy header: <code>{lastPrivacyHeader}</code></span> : null}
+              {lastWorkerId ? <span>{t('Worker: {id}', { id: lastWorkerId })}</span> : null}
+              {lastPrivacyHeader ? <span>{t('Privacy header: {value}', { value: lastPrivacyHeader })}</span> : null}
             </div>
           ) : null}
 
           {errorText ? (
-            <p className="field-error" role="alert">{errorText}</p>
+            <p className="field-error" role="alert">{t(errorText)}</p>
           ) : null}
 
           <form onSubmit={(e) => void sendChat(e)} className="space-y-2">
             <Textarea
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Ask anything…"
+              placeholder={t('Ask anything…')}
               rows={3}
             />
             <div className="flex items-center gap-2">
               <Button type="submit" disabled={streaming || !prompt.trim()}>
                 <Send aria-hidden="true" className="size-4" />
-                {streaming ? 'Streaming…' : 'Send Message'}
+                {streaming ? t('Streaming…') : t('Send Message')}
               </Button>
-              <Button type="button" variant="outline" onClick={() => setMessages([])} disabled={streaming}>
-                Clear Chat
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setMessages([]);
+                  setErrorText(null);
+                }}
+                disabled={streaming}
+              >
+                {t('Clear Chat')}
               </Button>
             </div>
           </form>
@@ -375,33 +405,36 @@ export function LlmChatPanel({ token, apiBaseOrigin }) {
       <Card>
         <CardHeader className="section-card-header">
           <div>
-            <CardTitle className="section-title">OpenAI-Compatible API Integration</CardTitle>
+            <CardTitle className="section-title">{t('OpenAI-Compatible API Integration')}</CardTitle>
             <CardDescription>
-              Use your Master endpoint directly with Python <code>openai</code>, JS/TS SDK, Continue.dev, Cline, or Open WebUI.
+              {t('Use your Master endpoint directly with Python {openai}, JS/TS SDK, Continue.dev, Cline, or Open WebUI.', { openai: 'openai' })}
             </CardDescription>
           </div>
-          {copiedLabel ? <Badge variant="secondary">Copied {copiedLabel}</Badge> : null}
+          {copiedLabel ? <Badge variant="secondary">{t('Copied {label}', { label: message(copiedLabel) })}</Badge> : null}
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <code className="rounded bg-muted px-2 py-1 text-xs">{snippets.baseUrl}</code>
             <Button type="button" variant="outline" size="sm" onClick={() => void copyText('Base URL', snippets.baseUrl)}>
               <Copy aria-hidden="true" className="size-3.5" />
-              Copy Base URL
+              {t('Copy Base URL')}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => void copyText('Python Snippet', snippets.python)}>
               <Copy aria-hidden="true" className="size-3.5" />
-              Copy Python
+              {t('Copy Python')}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => void copyText('JS Snippet', snippets.javascript)}>
               <Copy aria-hidden="true" className="size-3.5" />
-              Copy JS/TS
+              {t('Copy JS/TS')}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => void copyText('curl Command', snippets.curl)}>
               <Copy aria-hidden="true" className="size-3.5" />
-              Copy curl
+              {t('Copy curl')}
             </Button>
           </div>
+          {copyFailed ? (
+            <p className="field-error" role="alert">{t('Could not copy the text. Select it and copy it by hand.')}</p>
+          ) : null}
           <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">{snippets.python}</pre>
         </CardContent>
       </Card>
