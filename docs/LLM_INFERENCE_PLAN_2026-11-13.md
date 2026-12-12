@@ -1,7 +1,7 @@
 # LLM 推理提供者方案（v0 設計草案）
 
 日期：2026-11-13
-狀態：2026-12-01 的現況見第 13 節（程式已寫完，Rust 尚未編譯與測試）。第 12 節是 2026-11-13 的本機 CPU 實測紀錄。第 1 節是營運者在 2026-11-13 的決定；第 10 節是尚未決定的事項，每項附建議。
+狀態：2026-12-01 的現況見第 13 節。2026-12-12 的編譯與測試結果見第 13.5 節（整個 Rust workspace 與前端皆已編譯、測試通過；端到端 smoke 仍未執行）。第 12 節是 2026-11-13 的本機 CPU 實測紀錄。第 1 節是營運者在 2026-11-13 的決定；第 10 節是尚未決定的事項，每項附建議。
 
 ## 1. 已決定的方向
 
@@ -252,3 +252,12 @@
 - 把 v2 目錄發布到執行中的 Nodepool（`PublishModelCatalog` RPC，需要管理員權杖；Nodepool 以 `LLM_CATALOG_PUBLIC_KEY_FILE` 驗簽）。目前 Nodepool 只有 v1 目錄。Q8 的 infohash 沒變，追蹤器的允許清單已涵蓋 Q8；Q4 與後端套件要發布後才會被追蹤。
 - 停止現行 smoke 的 Nodepool、Master、Worker，改用 `start-smoke-v2.ps1` 啟動。這會中斷執行中的服務。
 - `hivemind-bin.exe` 需以目前的程式碼重新建置。執行中的舊 exe 不能被覆寫（Windows 會鎖定），需要先把它改名保留；這一步尚未做。
+
+## 13.5 編譯與測試結果（2026-12-12，Linux）
+
+- 工具鏈對齊 CI：hivemind-rs 用 Rust 1.98.1，executor-rs 用 Rust 1.90.0；前端用 Node 20。
+- hivemind-rs 全 workspace：`cargo test --workspace --all-targets --locked` 1504 通過、0 失敗、2 忽略，帶 PostgreSQL 18（`HIVEMIND_REQUIRE_TEST_DATABASE=1`）。`cargo fmt --check` 與 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通過。
+- executor-rs：430 通過；fmt 與 `clippy --all-features -D warnings` 通過。
+- 前端：master-ui 130、worker-ui 107、bff 69、官網 111、desktop 契約 10 通過；master-ui、worker-ui、官網的生產 build 皆成功。
+- 官網 Turbopack build 先前的失敗（找不到 `lightningcss.linux-x64-gnu.node`）原因是 `.next/` 內殘留的失敗快取；清除後 Turbopack build 成功。
+- 仍未涵蓋：端到端 smoke（第 13.3 節）、非 CPU 後端、Windows AppContainer 的實機整合測試（見 WINDOWS_LLM_SANDBOX 文件）、PowerShell 打包測試（本機沒有 PowerShell）。
