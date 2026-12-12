@@ -500,9 +500,14 @@ fn package_backend(flags: &Flags) -> Result<()> {
     }
     std::fs::create_dir_all(&staging)?;
     std::fs::copy(&module_path, staging.join(&module_name)).context("copy the module library")?;
+    // Symlinks are followed: a release ships `libllama.so.0` as a link to the versioned library, and the
+    // installer refuses links, so each link name is packaged as its own copy of the bytes.
     for entry in std::fs::read_dir(&engine_dir).context("read --engine-dir")? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
+        if std::fs::metadata(entry.path())
+            .context("stat an engine file")?
+            .is_file()
+        {
             std::fs::copy(entry.path(), staging.join(entry.file_name()))
                 .context("copy an engine file")?;
         }
@@ -546,6 +551,47 @@ fn optional_mb(flags: &Flags, name: &str) -> Result<Option<u64>> {
         .parse()
         .with_context(|| format!("--{name} must be a number of megabytes"))?;
     Ok(Some(mb.saturating_mul(1024 * 1024)))
+}
+
+#[cfg(all(test, unix))]
+mod package_backend_tests {
+    use super::*;
+
+    #[test]
+    fn a_symlinked_engine_library_is_packaged_as_its_own_copy() {
+        let dir = std::env::temp_dir().join(format!("llm-local-pkg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = dir.join("engine");
+        std::fs::create_dir_all(&engine).expect("engine dir");
+        std::fs::write(dir.join("module.so"), b"module").expect("module");
+        std::fs::write(engine.join("libllama.so.0.1"), b"real library").expect("library");
+        std::os::unix::fs::symlink("libllama.so.0.1", engine.join("libllama.so.0")).expect("link");
+        std::fs::write(engine.join("llama-server"), b"engine").expect("engine");
+        let out = dir.join("pkg.zip");
+        let flags: Flags = [
+            ("module", dir.join("module.so").display().to_string()),
+            ("engine-dir", engine.display().to_string()),
+            ("out", out.display().to_string()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+
+        package_backend(&flags).expect("packages");
+
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&out).expect("zip")).expect("archive");
+        let mut link_copy = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive
+                .by_name("libllama.so.0")
+                .expect("the link name is in the package"),
+            &mut link_copy,
+        )
+        .expect("read");
+        assert_eq!(link_copy, b"real library");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
