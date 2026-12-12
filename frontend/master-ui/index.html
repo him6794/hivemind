@@ -74,7 +74,10 @@
         };
         let locale = 'en';
         try {
-          if (window.localStorage.getItem('hivemind.master.locale.v1') === 'zh') locale = 'zh';
+          // In the desktop shell the saved language is held natively, so browser storage is not read
+          // here; the app switches to it once the native preference has loaded.
+          const native = Boolean(window.__HIVEMIND_DESKTOP__);
+          if (!native && window.localStorage.getItem('hivemind.master.locale.v1') === 'zh') locale = 'zh';
         } catch {
           // Blocked storage keeps the English fallback.
         }
