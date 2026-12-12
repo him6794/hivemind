@@ -300,3 +300,34 @@
 - S1 的 Q4/Q8、溫度、誤判率與更多硬體組合。
 - Vulkan 後端模組與 flash attention 的 CPU 回退問題。
 
+## 13.7 Vulkan 後端模組（2026-12-12，Linux）
+
+- **結構**：`hivemind-llm-backend-llamacpp-core`（共用邏輯，rlib）；`hivemind-llm-backend-llamacpp`（CPU，cdylib）；`hivemind-llm-backend-llamacpp-vulkan`（Vulkan，cdylib，匯出 `hivemind_llm_backend_llamacpp_vulkan.so`）。兩個 library 各自只匯出一組 ABI 符號，避免共用 rlib 造成的符號衝突（已驗證兩者各匯出 8 個 `hm_llm_backend_*` 符號）。
+- **後端與裝置**：backend id `llamacpp-vulkan`，裝置類別 `intel_gpu`，裝置 id `gpu0`。catalog 只列 `intel_gpu`，因為目前只在 Intel 內顯上驗證過；NVIDIA 與 AMD 的 Vulkan 要有硬體驗證後再加入（符合 `DeviceClass` 的「新增類別需經驗證」原則）。
+- **記憶體與 offload**：ABI `LoadRequest` 新增可選欄位 `memory_budget`（`#[serde(default)]`，舊 host 與舊模組互相相容，已加測試）。host 以 `model_budget` 算出的值傳給模組，模組以 `GpuOffloadPolicy::Auto` 搭配該預算，讓 runtime 的 `compute_safe_offload_plan` 決定 `-ngl`。沒有 VRAM 預算時拒絕載入，不會悄悄退回 CPU。
+- **Worker 偵測**：Linux 上從 sysfs 讀取 PCI `0000:00:02.0`（Intel 內顯的慣例位址）的 vendor 與 class，列為 `intel_gpu`，記憶體取系統 RAM（統一記憶體）。獨立 Intel 顯卡不會被列出，因為它的專屬記憶體尚未讀取。Windows 尚未偵測 Intel GPU。
+- **llm-local**：`run` 新增 `--device`、`--ram-budget-mb`、`--vram-budget-mb`，輸出新增 `gpu_layers`。
+
+### 驗證（Intel UHD 630，llama.cpp b12110 Vulkan 版）
+
+| 情境 | 結果 |
+|---|---|
+| VRAM 預算 1000 MB | 回答 "France's capital is Paris."，`gpu_layers` 24（全部 24 層） |
+| VRAM 預算 700 MB | `gpu_layers` 20，預算減少時 offload 層數跟著減少 |
+| VRAM 預算 0 | 拒絕載入，`insufficient_memory` |
+| 把 `gpu0` 指定給 CPU 模組 | 拒絕載入，`invalid_request` |
+| CPU 模組 `real_server` 整合測試（回歸） | 2/2 通過 |
+
+- 單元測試：ABI 9、核心 10（含 Vulkan 的 describe、probe、拒絕條件）、llm-host 57（含 Intel 內顯選擇與「沒有 Intel GPU 的主機不會拿到 Vulkan 後端」）、runtime 54、hivemind-bin 的 Worker 偵測 5（需 `worker` feature）。
+- `clippy -D warnings` 通過（改動的 crates，all-targets）。
+- 簽章 catalog（generation 2）同時含 `llamacpp-cpu` 與 `llamacpp-vulkan`，`verify-catalog` 通過。
+
+### 未驗證
+
+- **Worker 端到端**：未以 `hivemind-bin` 啟動真正的 Worker，讓它偵測內顯、接收 Nodepool 派發並透過 host 選擇後端。目前只有函式層級的測試與獨立的 `llm-local run`。
+- **效能**：未量測 tokens/s，也未比較 CPU 與 iGPU 的速度。
+- **flash attention**：日誌顯示 flash attention 的 K/V 列配置到 CPU（"usually due to missing support"），模型層仍在 Vulkan。這影響速度，不影響結果正確性，需另外處理。
+- **統一記憶體的計算**：iGPU 的預算取系統 RAM，與 CPU 模型共用同一塊記憶體。host 的 `committed_bytes` 會扣除已載入模型的用量，但尚未對 iGPU 與 CPU 的重疊做專門處理。
+- **Windows Vulkan 套件**與 Windows 上的 Intel 偵測：未做。
+- **獨立 Intel、NVIDIA、AMD 顯卡**：未驗證，故未列入 catalog。
+
