@@ -331,3 +331,17 @@
 - **Windows Vulkan 套件**與 Windows 上的 Intel 偵測：未做。
 - **獨立 Intel、NVIDIA、AMD 顯卡**：未驗證，故未列入 catalog。
 
+
+### 13.8 同機端到端：Vulkan（2026-12-12，Linux）
+
+- 環境：獨立的本機 Nodepool（PostgreSQL 18、Redis 7 暫時容器，埠 50151）、Worker（埠 50153，`LLM_HOST_GPU=auto`，`LLM_HOST_BACKEND=auto`，`LLM_HOST_ISOLATION=unsafe-dev-host`）。不是線上服務；目錄第 3 代只發布到這個本機 Nodepool。
+- 流程：`llm-host publish-catalog` 發布已簽章目錄 → Worker 載入 `llamacpp-vulkan` → `llm-host chat` 經 Nodepool 送出問題，回答 "Paris"。
+- 證據：執行中的 llama-server 來自 `llamacpp-vulkan` 安裝目錄，參數含 `-ngl 24`（24 層上 Vulkan）。
+- 這次發現並修正兩個 bug：
+  1. `llm-local package-backend` 略過所有符號連結，`libllama.so.0` 等 soname 連結沒有進入套件，llama-server 無法啟動（c6ce1849）。
+  2. 安裝套件時 llama-server 沒有執行權限，host 報 `Permission denied`（2f31c3a9）。
+- 未涵蓋或限制：
+  - 隔離採用 `unsafe-dev-host`。沒有驗證 Linux 上 `required` 的行為。
+  - 後端套件的 metainfo 沒有依新的套件雜湊重新產生，所以此 Worker 無法把後端套件提供給其他節點（啟動日誌有警告）。
+  - 沒有經過 Master 聊天頁，也沒有測量 tokens/s。
+  - 沒有驗證 Q4/Q8 的選擇與 §9 驗證。
