@@ -209,6 +209,56 @@ mod tests {
         ])
     }
 
+    fn intel_host() -> HardwareInventory {
+        HardwareInventory {
+            accelerators: vec![Accelerator {
+                device_class: DeviceClass::IntelGpu,
+                name: "Intel integrated graphics".to_owned(),
+                memory_total_bytes: 16 * GIB,
+                memory_free_bytes: 9 * GIB,
+            }],
+            ..HardwareInventory::cpu_only("linux-x64", 8, 16 * GIB, 10 * GIB)
+        }
+    }
+
+    #[test]
+    fn an_intel_gpu_host_lists_the_vulkan_backend_first_and_the_cpu_as_fallback() {
+        let catalog = catalog(vec![
+            backend("llamacpp-cpu", "linux-x64", &[DeviceClass::Cpu], 10, 0),
+            backend(
+                "llamacpp-vulkan",
+                "linux-x64",
+                &[DeviceClass::IntelGpu],
+                20,
+                0,
+            ),
+        ]);
+        let picked =
+            candidate_backends(&catalog, &intel_host(), GpuMode::Auto, &BackendChoice::Auto)
+                .expect("usable backends");
+        let ids: Vec<&str> = picked.iter().map(|b| b.backend_id.as_str()).collect();
+        assert_eq!(ids, vec!["llamacpp-vulkan", "llamacpp-cpu"]);
+        assert_eq!(
+            device_for(picked[0], &intel_host(), GpuMode::Auto),
+            DeviceClass::IntelGpu
+        );
+    }
+
+    #[test]
+    fn a_vulkan_backend_is_not_offered_to_a_host_without_an_intel_gpu() {
+        let catalog = catalog(vec![backend(
+            "llamacpp-vulkan",
+            "linux-x64",
+            &[DeviceClass::IntelGpu],
+            20,
+            0,
+        )]);
+        let cpu_only = HardwareInventory::cpu_only("linux-x64", 8, 16 * GIB, 10 * GIB);
+        assert!(
+            candidate_backends(&catalog, &cpu_only, GpuMode::Auto, &BackendChoice::Auto).is_err()
+        );
+    }
+
     #[test]
     fn a_cpu_host_gets_only_the_cpu_backend_for_its_platform() {
         let catalog = library();

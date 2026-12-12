@@ -23,7 +23,8 @@ use crate::distribution::{
 use crate::hardware::HardwareInventory;
 use crate::package::{install_package, package_path, verified_install, verify_package_file};
 use hivemind_llm_backend_abi::{
-    AbiError, BackendModule, ChatTurn, GenerateRequest, LoadRequest, RenderRequest,
+    AbiError, BackendModule, ChatTurn, GenerateRequest, LoadRequest, ModuleMemoryBudget,
+    RenderRequest,
 };
 use hivemind_llm_runtime::memory::{
     plan_context, usable_for_model, working_bytes, ContextPlan, PREFERRED_MIN_WINDOW,
@@ -1041,10 +1042,12 @@ impl LlmHost {
             self.max_output_tokens,
         )
         .map_err(|error| runtime_error(model_id, error))?;
+        let budget = self.module_budget(backend.device_class, usable);
         Ok(PreparedModel {
             entry,
             model_path,
             plan,
+            budget,
         })
     }
 
@@ -1066,7 +1069,7 @@ impl LlmHost {
             gpu_layers: 0,
             isolation: self.isolation_label().to_owned(),
             startup_timeout_ms: LOAD_TIMEOUT_MS,
-            memory_budget: None,
+            memory_budget: Some(prepared.budget),
         };
         let module = Arc::clone(&backend.module);
         let loaded = tokio::task::spawn_blocking(move || module.load(&request))
@@ -1094,6 +1097,23 @@ impl LlmHost {
             .inventory
             .write()
             .unwrap_or_else(|error| error.into_inner()) = inventory;
+    }
+
+    /// The budget a module receives: the host's free RAM, and on an accelerator the memory the plan allowed there.
+    fn module_budget(&self, device: DeviceClass, usable: u64) -> ModuleMemoryBudget {
+        let ram = self
+            .inventory
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .ram_available_bytes;
+        ModuleMemoryBudget {
+            available_ram_bytes: ram,
+            available_vram_bytes: if device == DeviceClass::Cpu {
+                0
+            } else {
+                usable
+            },
+        }
     }
 
     /// The memory a model may use on the device it runs on: what that device has free, less what the hosted
@@ -1368,6 +1388,8 @@ struct PreparedModel {
     entry: ModelEntry,
     model_path: PathBuf,
     plan: ContextPlan,
+    /// The memory the plan was made against, passed to the module so its offload fits the same budget.
+    budget: ModuleMemoryBudget,
 }
 
 /// Groups the models to start by family. Each group holds one family's sizes, the larger file first, and the groups
