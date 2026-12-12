@@ -6,11 +6,10 @@ import { errorMessage, localeError, message } from './locale.mjs';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { WorkerBenchmark } from './components/worker-benchmark.jsx';
 import { WorkerSharing } from './components/worker-sharing.jsx';
+import { WorkerResources } from './components/worker-resources.jsx';
 import { WorkerComputer } from './components/worker-computer.jsx';
 import { WorkerDashboard } from './components/worker-dashboard.jsx';
 import { LoadingPanel } from './components/worker-setup-panels.jsx';
@@ -37,8 +36,9 @@ import {
   createSetupAttemptController,
   createWorkerStartupStatusReader,
   fetchWithDeadline,
-  getWorkerLoginError,
   getWorkerSetupErrorMessage,
+  parseWebAuthorizationStart,
+  pollWebAuthorization,
   WorkerFetchTimeoutError,
   WorkerLoginError,
   isCurrentSessionAttempt,
@@ -55,6 +55,9 @@ function validateWorkerEndpoint(value) {
   return null;
 }
 
+// The Worker refuses a registration for another account until it restarts. This is the text it sends back.
+const WORKER_BOUND_TO_OTHER_ACCOUNT = 'This Worker is already connected to another account. Restart the Worker before signing in with a different account.';
+
 export default function WorkerApp() {
   const { t } = useLocale();
   const workerControlBase = String(import.meta.env.VITE_WORKER_CONTROL_BASE || 'http://127.0.0.1:18080')
@@ -69,7 +72,6 @@ export default function WorkerApp() {
   }, [theme]);
 
   const [username, setUsername] = useState(initialSession.username);
-  const [password, setPassword] = useState('');
   const [token, setToken] = useState(initialSession.token);
   const [authenticatedUsername, setAuthenticatedUsername] = useState(initialSession.username);
   const [status, setStatus] = useState(initialSession.token ? 'Session restored' : '');
@@ -96,6 +98,7 @@ export default function WorkerApp() {
   const [setupPhase, setSetupPhase] = useState('starting');
   const [setupError, setSetupError] = useState('');
   const [setupErrorKind, setSetupErrorKind] = useState('');
+  const [webAuthorizationUrl, setWebAuthorizationUrl] = useState('');
   const sessionTokenRef = useRef(initialSession.token);
   const dashboardRefreshRef = useRef(null);
   const setupControllerRef = useRef(null);
@@ -119,6 +122,42 @@ export default function WorkerApp() {
         data: await readJson(response),
       }),
     });
+  }
+
+  // The authorization URL is only known after this request, so the browser
+  // window is opened from runSetup rather than from the click handler.
+  async function startWebAuthorization({ signal }) {
+    let res;
+    try {
+      res = await fetchJsonWithDeadline(`${workerControlBase}/api/auth/start`, { method: 'POST', signal });
+    } catch (error) {
+      if (error instanceof WorkerFetchTimeoutError || error?.name === 'AbortError') throw error;
+      throw new WorkerLoginError('authorization-start');
+    }
+    if (!res.ok) {
+      // The Worker says so when it is not connected to the website, so the user is not sent to "open the Worker app".
+      const disabled = res.data?.code === 'website_sign_in_disabled';
+      throw new WorkerLoginError(disabled ? 'authorization-disabled' : 'authorization-start', res.status);
+    }
+    return parseWebAuthorizationStart(res.data);
+  }
+
+  async function readWebAuthorizationStatus({ signal }) {
+    const res = await fetchWithDeadline(fetch, `${workerControlBase}/api/auth/status`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+    }, {
+      timeoutMs: 10_000,
+      consumeResponse: async (response) => ({ ok: response.ok, text: await response.text() }),
+    });
+    // Any failure here is retried by pollWebAuthorization until its overall cap.
+    if (!res.ok) throw new Error('Browser authorization status is unavailable.');
+    try {
+      return JSON.parse(res.text);
+    } catch {
+      throw new Error('Browser authorization status is unavailable.');
+    }
   }
 
   async function refreshLocalProfile({ signal, isCurrent = () => true } = {}) {
@@ -179,8 +218,10 @@ export default function WorkerApp() {
     return data;
   }
 
-  async function registerWorker(authToken, workerProfile, endpoint, { signal, isCurrent = () => true } = {}) {
-    const ownerUsername = registrationOwnerUsername(authenticatedUsername, username);
+  async function registerWorker(authToken, workerProfile, endpoint, { signal, isCurrent = () => true, accountOwner = '' } = {}) {
+    // The caller passes the account of this attempt. The state values here belong to the render that
+    // started the attempt, so right after a browser sign-in they are still empty.
+    const ownerUsername = registrationOwnerUsername(accountOwner || authenticatedUsername, username);
     if (!authToken || !ownerUsername) throw localeError('Sign in before connecting this computer.');
     if (!isCurrent() || sessionTokenRef.current !== authToken) return null;
     // Avoid a request Nodepool must reject after this tab's JWT has expired.
@@ -192,7 +233,8 @@ export default function WorkerApp() {
     setStatus('Preparing this computer...');
 
     try {
-      const workerId = String(workerProfile.worker_id || '').trim() || ownerUsername;
+      // Blank until the profile has loaded. The Worker then registers under its machine identity, not the account name.
+      const workerId = String(workerProfile.worker_id || '').trim();
       const request = buildRegisterWorkerRequest(
         workerControlBase,
         authToken,
@@ -213,6 +255,7 @@ export default function WorkerApp() {
           logout('Session expired. Please log in again.');
           throw localeError('Session expired. Please log in again.');
         }
+        if (res.status === 409) throw localeError(WORKER_BOUND_TO_OTHER_ACCOUNT);
         throw new Error(data.message || data.status_message || `HTTP ${res.status}`);
       }
       if (!data.success) throw localeError('This computer could not be connected. Please try again.');
@@ -233,7 +276,9 @@ export default function WorkerApp() {
     }
   }
   useEffect(() => {
-    if (!token || !backendReady) {
+    // While a sign-in or restore is still registering this computer, a dashboard request would ask Nodepool about the
+    // identity this Worker held before, and be refused. The effect runs again once the setup has finished.
+    if (!token || !backendReady || setupActive) {
       if (!token) setDashboard(null);
       setDashboardError('');
       setDashboardLoading(false);
@@ -289,13 +334,14 @@ export default function WorkerApp() {
       clearInterval(id);
       if (dashboardRefreshRef.current === refreshDashboard) dashboardRefreshRef.current = null;
     };
-  }, [token, workerControlBase, backendReady]);
+  }, [token, workerControlBase, backendReady, setupActive]);
 
   // The benchmark is a slow, gated workload: poll it on the same cadence as the
   // dashboard while signed in so a running measurement shows live progress and
   // settles back to a cached report when it finishes.
   useEffect(() => {
-    if (!token || !backendReady) {
+    // Same as the dashboard: wait until a sign-in or restore has finished registering this computer.
+    if (!token || !backendReady || setupActive) {
       if (!token) setBenchmark(null);
       setBenchmarkError('');
       setBenchmarkLoading(false);
@@ -346,7 +392,7 @@ export default function WorkerApp() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [token, workerControlBase, backendReady]);
+  }, [token, workerControlBase, backendReady, setupActive]);
 
   async function handleBenchmarkRerun(component) {
     if (benchmarkRerunLoading || !token) return;
@@ -388,7 +434,6 @@ export default function WorkerApp() {
       kind = 'profile',
       authToken: suppliedToken = '',
       ownerUsername = '',
-      credentials = null,
     } = options;
     const startingToken = suppliedToken || (kind === 'profile' || kind === 'login' ? '' : sessionTokenRef.current);
     let attemptToken = startingToken;
@@ -424,35 +469,26 @@ export default function WorkerApp() {
 
         if (kind === 'login') {
           requireCurrent();
-          let res;
-          try {
-            res = await fetchJsonWithDeadline(`${workerControlBase}/api/login`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ username: credentials?.username || '', password: credentials?.password || '' }),
-              signal,
-            });
-          } catch (error) {
-            requireCurrent();
-            if (error instanceof WorkerFetchTimeoutError || error?.name === 'AbortError') throw error;
-            throw new WorkerLoginError('network');
-          }
+          const authorizeUrl = await startWebAuthorization({ signal });
           requireCurrent();
-          const loginError = getWorkerLoginError(res);
-          if (loginError) throw loginError;
-          const data = res.data;
+          setWebAuthorizationUrl(authorizeUrl);
+          // With noopener, window.open returns null even when a window opened,
+          // so the result is not checked. The visible link covers a blocked pop-up.
+          window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
+          setStatus('Waiting for authorization in the browser...');
+          const authorization = await pollWebAuthorization({ readStatus: readWebAuthorizationStatus, signal });
+          requireCurrent();
 
-          authToken = data.token.trim();
-          accountName = String(credentials?.username || '').trim();
-          if (!accountName) throw new WorkerLoginError('invalid-response');
+          authToken = authorization.token;
+          accountName = authorization.username;
           attemptToken = authToken;
           sessionTokenRef.current = authToken;
           saveStoredSession(window.sessionStorage, SESSION_KEY, { token: authToken, username: accountName });
           setToken(authToken);
           setUsername(accountName);
-          setPassword('');
           setAuthenticatedUsername(accountName);
           setRegistration(null);
+          setWebAuthorizationUrl('');
           requireCurrent();
         }
 
@@ -474,7 +510,7 @@ export default function WorkerApp() {
         if (authToken && kind !== 'refresh-profile') {
           setSetupPhase('services');
           setStatus('Preparing this computer...');
-          await registerWorker(authToken, localProfile, localProfile.ip, { signal, isCurrent });
+          await registerWorker(authToken, localProfile, localProfile.ip, { signal, isCurrent, accountOwner: accountName });
           requireCurrent();
         }
 
@@ -484,6 +520,14 @@ export default function WorkerApp() {
         return true;
       } catch (err) {
         if (!isCurrent()) return false;
+        if (err?.uiMessage?.key === WORKER_BOUND_TO_OTHER_ACCOUNT) {
+          // The sign-in was refused, so the page must not stay signed in as the refused account. The status and
+          // error fields hold translation keys (strings), like every other message in this component.
+          logout(WORKER_BOUND_TO_OTHER_ACCOUNT);
+          setSetupError(WORKER_BOUND_TO_OTHER_ACCOUNT);
+          setSetupErrorKind(kind);
+          return false;
+        }
         const loginEstablished = kind === 'login'
           && Boolean(attemptToken)
           && sessionTokenRef.current === attemptToken;
@@ -500,6 +544,7 @@ export default function WorkerApp() {
           setSetupActive(false);
           setProfileLoading(false);
           setLoginLoading(false);
+          setWebAuthorizationUrl('');
         }
       }
     });
@@ -520,7 +565,7 @@ export default function WorkerApp() {
     setBenchmark(null);
     setBenchmarkError('');
     setRegistration(null);
-    void runSetup({ kind: 'login', credentials: { username, password } });
+    void runSetup({ kind: 'login' });
   }
 
   function logout(message = 'Signed out') {
@@ -537,6 +582,7 @@ export default function WorkerApp() {
     setBenchmarkLoading(false);
     setBenchmarkRerunLoading(false);
     setRegistration(null);
+    setWebAuthorizationUrl('');
     setSetupActive(false);
     setSetupError('');
     setSetupErrorKind('');
@@ -700,34 +746,25 @@ export default function WorkerApp() {
                   <p className="section-kicker">{t("Account")}</p>
                   <h2>{t("Sign in to connect")}</h2>
                 </div>
-                <div className="login-fields">
-                  <div className="login-field">
-                    <Label htmlFor="worker-username">{t("Username")}</Label>
-                    <Input
-                      id="worker-username"
-                      name="username"
-                      autoComplete="username"
-                      value={username}
-                      onChange={(event) => setUsername(event.target.value)}
-                      disabled={loginLoading || setupActive}
-                    />
-                  </div>
-                  <div className="login-field">
-                    <Label htmlFor="worker-password">{t("Password")}</Label>
-                    <Input
-                      id="worker-password"
-                      name="password"
-                      type="password"
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                      disabled={loginLoading || setupActive}
-                    />
-                  </div>
-                  <Button type="submit" className="login-submit" disabled={loginLoading || setupActive}>
-                    {loginLoading || setupActive ? t("Connecting…") : t("Sign in and connect")}
-                  </Button>
-                </div>
+                <Button type="submit" className="login-submit" disabled={loginLoading || setupActive}>
+                  {loginLoading || setupActive ? t("Connecting…") : t("Sign in with browser")}
+                </Button>
+                <p className="text-sm text-muted-foreground">
+                  {t("A browser window opens for sign-in. Log in on the website and press Authorize.")}
+                </p>
+                {webAuthorizationUrl ? (
+                  <p className="text-sm break-all text-muted-foreground">
+                    {t("If no window opened, open this link:")}{' '}
+                    <a
+                      href={webAuthorizationUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline underline-offset-2"
+                    >
+                      {webAuthorizationUrl}
+                    </a>
+                  </p>
+                ) : null}
               </form>
             )}
             {status ? (
@@ -747,6 +784,7 @@ export default function WorkerApp() {
             <TabsContent value="overview" className="worker-tab-content">
               <WorkerDashboard
                 dashboard={dashboard}
+                account={authenticatedUsername || username}
                 dashboardError={dashboardError}
                 dashboardLoading={dashboardLoading}
                 onRefresh={() => { void dashboardRefreshRef.current?.(); }}
@@ -765,6 +803,7 @@ export default function WorkerApp() {
               />
               <div className="computer-benchmark grid gap-4">
                 <WorkerSharing workerControlBase={workerControlBase} token={token} backendReady={backendReady} onUnauthorized={logout} />
+                <WorkerResources workerControlBase={workerControlBase} token={token} backendReady={backendReady} onUnauthorized={logout} />
                 <WorkerBenchmark
                   benchmark={benchmark}
                   benchmarkError={benchmarkError}

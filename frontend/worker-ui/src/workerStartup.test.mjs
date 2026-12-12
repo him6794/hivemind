@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  WEB_AUTHORIZATION_POLL_INTERVAL_MS,
+  WEB_AUTHORIZATION_TIMEOUT_MS,
   WorkerFetchTimeoutError,
   WorkerLoginError,
   WorkerStartupError,
@@ -12,6 +14,9 @@ import {
   getWorkerSetupErrorMessage,
   isCurrentSessionAttempt,
   normalizeWorkerStartupStatus,
+  parseWebAuthorizationStart,
+  parseWebAuthorizationStatus,
+  pollWebAuthorization,
   waitForWorkerStartup,
 } from './workerStartup.mjs';
 
@@ -83,7 +88,11 @@ describe('Worker sign-in failures', () => {
   });
 
   it('preserves non-login setup guidance', () => {
-    assert.equal(getWorkerSetupErrorMessage(new WorkerLoginError('response', 502), { kind: 'restore' }), 'We could not prepare this computer. Make sure the Worker app is open, then try again.');
+    assert.equal(getWorkerSetupErrorMessage(new WorkerLoginError('response', 502), { kind: 'restore' }), 'Your saved sign-in could not be restored. Try again, or sign in again.');
+    // A setup step that names its own failure keeps its text, so the user sees the real cause.
+    const named = Object.assign(new Error('x'), { uiMessage: { key: 'This computer app could not be reached. Make sure it is open and try again.' } });
+    assert.equal(getWorkerSetupErrorMessage(named, { kind: 'restore' }), 'This computer app could not be reached. Make sure it is open and try again.');
+    assert.equal(getWorkerSetupErrorMessage(named, { kind: 'profile' }), 'This computer app could not be reached. Make sure it is open and try again.');
     assert.equal(getWorkerSetupErrorMessage(new WorkerFetchTimeoutError(), { kind: 'profile' }), 'The Worker app did not respond in time. Make sure it is open, then try again.');
   });
 });
@@ -303,5 +312,307 @@ describe('setup attempt ownership', () => {
     continueAttempt();
     await pending;
     assert.equal(didContinue, false);
+  });
+});
+
+describe('browser authorization start', () => {
+  it('accepts https URLs and plain http only for the local development hosts', () => {
+    assert.equal(
+      parseWebAuthorizationStart({
+        success: true,
+        message: 'Continue in the browser.',
+        authorize_url: 'https://website.example/authorize?state=fixture-state',
+      }),
+      'https://website.example/authorize?state=fixture-state',
+    );
+    assert.equal(
+      parseWebAuthorizationStart({ success: true, authorize_url: ' http://127.0.0.1:5173/authorize ' }),
+      'http://127.0.0.1:5173/authorize',
+    );
+    assert.equal(
+      parseWebAuthorizationStart({ success: true, authorize_url: 'http://localhost:5173/authorize' }),
+      'http://localhost:5173/authorize',
+    );
+  });
+
+  it('rejects other schemes, hosts, credentials, and malformed start responses', () => {
+    const invalidPayloads = [
+      null,
+      'https://website.example/authorize',
+      { success: false, authorize_url: 'https://website.example/authorize' },
+      { success: true },
+      { success: true, authorize_url: 42 },
+      { success: true, authorize_url: 'javascript:alert(1)' },
+      { success: true, authorize_url: 'ftp://website.example/authorize' },
+      { success: true, authorize_url: 'http://website.example/authorize' },
+      { success: true, authorize_url: 'http://localhost.example.com/authorize' },
+      { success: true, authorize_url: 'https://user@website.example/authorize' },
+      { success: true, authorize_url: 'https://website.example/authorize with spaces' },
+      { success: true, authorize_url: 'https://website.example/\nauthorize' },
+      { success: true, authorize_url: 'not a url' },
+    ];
+    for (const payload of invalidPayloads) {
+      assert.throws(
+        () => parseWebAuthorizationStart(payload),
+        (error) => error instanceof WorkerLoginError && error.kind === 'authorization-start',
+      );
+    }
+  });
+});
+
+describe('browser authorization status', () => {
+  it('normalises each known state and keeps identity and token only when authorized', () => {
+    assert.deepEqual(parseWebAuthorizationStatus({ success: true, state: 'idle' }), {
+      state: 'idle', username: '', token: '', message: '',
+    });
+    assert.deepEqual(parseWebAuthorizationStatus({
+      success: true, state: 'pending', username: 'alice', token: 'fixture-pending-token',
+    }), {
+      state: 'pending', username: '', token: '', message: '',
+    });
+    assert.deepEqual(parseWebAuthorizationStatus({
+      success: true, state: 'authorized', username: ' alice ', token: ' fixture-session-token ',
+    }), {
+      state: 'authorized', username: 'alice', token: 'fixture-session-token', message: '',
+    });
+    assert.deepEqual(parseWebAuthorizationStatus({ success: true, state: 'failed', message: 'Access denied.' }), {
+      state: 'failed', username: '', token: '', message: 'Access denied.',
+    });
+  });
+
+  it('treats an unknown or missing state as a failed authorization with fixed safe text', () => {
+    for (const payload of [{ state: 'expired' }, { state: '' }, { state: ['authorized'] }, {}, null, 'authorized']) {
+      assert.deepEqual(parseWebAuthorizationStatus(payload), {
+        state: 'failed',
+        username: '',
+        token: '',
+        message: 'Browser authorization was cancelled or failed. Please try again.',
+      });
+    }
+  });
+
+  it('limits the length of a server message', () => {
+    assert.equal(parseWebAuthorizationStatus({ state: 'failed', message: 'x'.repeat(500) }).message.length, 200);
+  });
+});
+
+describe('browser authorization polling', () => {
+  function createFakeClock() {
+    let current = 0;
+    const sleeps = [];
+    return {
+      sleeps,
+      now: () => current,
+      sleep: async (milliseconds) => {
+        sleeps.push(milliseconds);
+        current += milliseconds;
+      },
+    };
+  }
+
+  function scriptedStatusReader(responses) {
+    const reads = [];
+    return {
+      reads,
+      readStatus: async ({ signal }) => {
+        reads.push(signal);
+        const next = responses.shift();
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    };
+  }
+
+  it('uses a 1.5 second poll interval and a 5 minute cap', () => {
+    assert.equal(WEB_AUTHORIZATION_POLL_INTERVAL_MS, 1500);
+    assert.equal(WEB_AUTHORIZATION_TIMEOUT_MS, 300000);
+  });
+
+  it('returns the token and username once the status is authorized after two pending reads', async () => {
+    const clock = createFakeClock();
+    const reader = scriptedStatusReader([
+      { success: true, state: 'pending' },
+      { success: true, state: 'pending' },
+      { success: true, state: 'authorized', username: 'alice', token: 'fixture-session-token' },
+    ]);
+    const result = await pollWebAuthorization({
+      readStatus: reader.readStatus,
+      now: clock.now,
+      sleep: clock.sleep,
+      intervalMs: WEB_AUTHORIZATION_POLL_INTERVAL_MS,
+      timeoutMs: WEB_AUTHORIZATION_TIMEOUT_MS,
+    });
+
+    assert.deepEqual(result, { token: 'fixture-session-token', username: 'alice' });
+    assert.equal(reader.reads.length, 3);
+    assert.deepEqual(clock.sleeps, [1500, 1500]);
+  });
+
+  it('keeps the token only from the authorized response', async () => {
+    const clock = createFakeClock();
+    const reader = scriptedStatusReader([
+      { success: true, state: 'pending', token: 'fixture-pending-token', username: 'mallory' },
+      { success: true, state: 'authorized', username: 'alice', token: 'fixture-session-token' },
+    ]);
+    const result = await pollWebAuthorization({ readStatus: reader.readStatus, now: clock.now, sleep: clock.sleep });
+
+    assert.deepEqual(result, { token: 'fixture-session-token', username: 'alice' });
+  });
+
+  it('throws authorization-failed when the Worker reports failed or an unknown state', async () => {
+    for (const response of [
+      { success: true, state: 'failed', message: 'Access denied.' },
+      { success: true, state: 'mystery' },
+    ]) {
+      const clock = createFakeClock();
+      await assert.rejects(
+        pollWebAuthorization({ readStatus: async () => response, now: clock.now, sleep: clock.sleep }),
+        (error) => error instanceof WorkerLoginError && error.kind === 'authorization-failed',
+      );
+      assert.deepEqual(clock.sleeps, []);
+    }
+  });
+
+  it('rejects an authorized response that lacks a token or username', async () => {
+    for (const response of [
+      { success: true, state: 'authorized', username: 'alice' },
+      { success: true, state: 'authorized', token: 'fixture-session-token' },
+      { success: true, state: 'authorized', username: 'alice', token: '   ' },
+    ]) {
+      const clock = createFakeClock();
+      await assert.rejects(
+        pollWebAuthorization({ readStatus: async () => response, now: clock.now, sleep: clock.sleep }),
+        (error) => error instanceof WorkerLoginError && error.kind === 'invalid-response',
+      );
+    }
+  });
+
+  it('throws authorization-timeout at the overall cap and clamps the last wait to it', async () => {
+    const clock = createFakeClock();
+    let reads = 0;
+    await assert.rejects(
+      pollWebAuthorization({
+        readStatus: async () => {
+          reads += 1;
+          return { success: true, state: 'pending' };
+        },
+        now: clock.now,
+        sleep: clock.sleep,
+        intervalMs: 1500,
+        timeoutMs: 2000,
+      }),
+      (error) => error instanceof WorkerLoginError && error.kind === 'authorization-timeout',
+    );
+    assert.equal(reads, 3);
+    assert.deepEqual(clock.sleeps, [1500, 500]);
+  });
+
+  it('retries a failed status read until the Worker answers', async () => {
+    const clock = createFakeClock();
+    const reader = scriptedStatusReader([
+      new WorkerFetchTimeoutError(),
+      new TypeError('fetch failed'),
+      { success: true, state: 'authorized', username: 'alice', token: 'fixture-session-token' },
+    ]);
+    const result = await pollWebAuthorization({ readStatus: reader.readStatus, now: clock.now, sleep: clock.sleep });
+
+    assert.deepEqual(result, { token: 'fixture-session-token', username: 'alice' });
+    assert.equal(reader.reads.length, 3);
+  });
+
+  it('keeps retrying failing reads until the overall cap', async () => {
+    const clock = createFakeClock();
+    let reads = 0;
+    await assert.rejects(
+      pollWebAuthorization({
+        readStatus: async () => {
+          reads += 1;
+          throw new Error('busy');
+        },
+        now: clock.now,
+        sleep: clock.sleep,
+        intervalMs: 1500,
+        timeoutMs: 3000,
+      }),
+      (error) => error instanceof WorkerLoginError && error.kind === 'authorization-timeout',
+    );
+    assert.equal(reads, 3);
+  });
+
+  it('stops without another read when the owning attempt is cancelled during a wait', async () => {
+    const controller = new AbortController();
+    const clock = createFakeClock();
+    let reads = 0;
+    await assert.rejects(
+      pollWebAuthorization({
+        readStatus: async () => {
+          reads += 1;
+          return { success: true, state: 'pending' };
+        },
+        signal: controller.signal,
+        now: clock.now,
+        sleep: async (milliseconds) => {
+          clock.sleeps.push(milliseconds);
+          controller.abort();
+        },
+      }),
+      (error) => error.name === 'AbortError',
+    );
+    assert.equal(reads, 1);
+  });
+
+  it('does not start a read when the signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let reads = 0;
+    await assert.rejects(
+      pollWebAuthorization({
+        readStatus: async () => {
+          reads += 1;
+          return { success: true, state: 'pending' };
+        },
+        signal: controller.signal,
+      }),
+      (error) => error.name === 'AbortError',
+    );
+    assert.equal(reads, 0);
+  });
+
+  it('does not retry an abort error from the status read', async () => {
+    const abortError = Object.assign(new Error('cancelled'), { name: 'AbortError' });
+    let reads = 0;
+    await assert.rejects(
+      pollWebAuthorization({
+        readStatus: async () => {
+          reads += 1;
+          throw abortError;
+        },
+        now: () => 0,
+        sleep: async () => {},
+      }),
+      (error) => error === abortError,
+    );
+    assert.equal(reads, 1);
+  });
+});
+
+describe('browser authorization failures', () => {
+  it('maps each browser authorization error kind to user guidance', () => {
+    const signInMessage = (error) => getWorkerSetupErrorMessage(error, { kind: 'login' });
+    const startMessage = 'The browser sign-in could not be started. Make sure the Worker app is open, then try again.';
+    assert.equal(signInMessage(new WorkerLoginError('authorization-start')), startMessage);
+    assert.equal(signInMessage(new WorkerLoginError('authorization-start', 503)), startMessage);
+    assert.equal(
+      signInMessage(new WorkerLoginError('authorization-disabled', 503)),
+      'Browser sign-in is not available on this Worker, because it is not connected to the Hivemind website.',
+    );
+    assert.equal(
+      signInMessage(new WorkerLoginError('authorization-failed')),
+      'Browser authorization was cancelled or failed. Please try again.',
+    );
+    assert.equal(
+      signInMessage(new WorkerLoginError('authorization-timeout')),
+      'Browser authorization timed out. Please try again.',
+    );
   });
 });
