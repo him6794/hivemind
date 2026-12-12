@@ -437,8 +437,13 @@ test('release browser QA covers account, worker registration, and task lifecycle
   assert.match(flowSource, /official site/i);
   assert.match(flowSource, /Account Center/);
   assert.match(flowSource, /Worker console/);
-  assert.match(flowSource, /Sign in and connect/);
+  // Master and Worker sign in through the website authorization page, never with a password.
+  assert.match(flowSource, /Sign in with browser/);
+  assert.match(flowSource, /Sign in with the Hivemind website/);
+  assert.match(flowSource, /Authorize \${appName} sign-in/);
+  assert.doesNotMatch(flowSource, /Sign in and connect/);
   assert.match(flowSource, /Master console/);
+  assert.match(flowSource, /Check and price/);
   assert.match(flowSource, /Send task/);
   assert.match(flowSource, /Log/);
   assert.match(flowSource, /Output in Log/);
