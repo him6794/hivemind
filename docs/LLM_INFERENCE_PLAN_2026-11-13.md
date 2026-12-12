@@ -261,3 +261,42 @@
 - 前端：master-ui 130、worker-ui 107、bff 69、官網 111、desktop 契約 10 通過；master-ui、worker-ui、官網的生產 build 皆成功。
 - 官網 Turbopack build 先前的失敗（找不到 `lightningcss.linux-x64-gnu.node`）原因是 `.next/` 內殘留的失敗快取；清除後 Turbopack build 成功。
 - 仍未涵蓋：端到端 smoke（第 13.3 節）、非 CPU 後端、Windows AppContainer 的實機整合測試（見 WINDOWS_LLM_SANDBOX 文件）、PowerShell 打包測試（本機沒有 PowerShell）。
+
+## 13.6 2026-12-12（Linux）：獨立推理、Vulkan 可行性、S1 部分量測
+
+**狀態更正**：§6 與 §9 的程式碼已存在於 `crates/llm-verifier`（`receipts.rs` 簽章收據與帳本、`teacher_forcing.rs` 驗證、`reputation.rs`、`economics.rs` 防女巫），commit `fb2a926f`，各自有單元測試。但目前只有函式庫與其測試，**尚未接到 Nodepool、proto 或結算路徑**（已確認 `node-manager` 只使用 reputation）。因此「未實作」應改為「函式庫已有、未接線」。仍未驗證的是門檻本身（下方 S1）。
+
+### 獨立推理（對應 13.4 的 `llm-local run`，Linux）
+
+- 模型 `qwen2.5-0.5b-instruct-q4_k_m`（Apache-2.0，491,400,032 bytes）、後端套件 `llamacpp-cpu-linux-x64`，engine b12110，`--isolation unsafe-dev-host`（僅開發用）。
+- 流程：`keygen` → `package-backend` → `make-metainfo`（模型 infohash `a0d8fcf9…`，後端 `b07e06ce…`）→ 手寫 v2 目錄 → `sign-catalog` / `verify-catalog`（通過）→ `seed` 於 127.0.0.1 → `fetch`（469 piece，0 rejected，約 28 MiB/s）→ `run`。
+- 結果：回答 "France's capital is Paris."，`stop_type` = eos，`quantization` = Q4_K_M 與表頭一致。
+- 未涵蓋：Nodepool、Worker、Master 聊天頁的端到端；`seed` 只能對模型做種，後端套件的 swarm 分發路徑未測（`run` 直接使用本機 `--module` 與 `--engine`）。
+
+### 加速器可行性（Intel UHD 630 iGPU，Vulkan）
+
+- 使用 b12110 的 `ubuntu-vulkan-x64` 預編譯版，`-ngl 99`，回答正確，層配置到 `Vulkan0`。
+- 日誌警告：flash attention 的 K/V 列被配置到 CPU（"usually due to missing support"），以 iGPU 做效能判斷前需要先處理。
+- 這只證明硬體路徑可行，**尚未實作 Vulkan 後端模組**（catalog 條目、套件、裝置探測與准入）。
+
+### S1 部分量測（§9）
+
+腳本：`scripts/llm_s1_teacher_forcing.py`；證據：`docs/evidence/llm-s1-cpu-vs-vulkan-2026-12-12.json`。
+
+- 參考節點：CPU（`-ngl 0`）；候選：Vulkan iGPU（`-ngl 99`）與 CPU 自身。6 個提示、各 16 個 token，共 96 個位置，Q4_K_M，溫度 0，逐位置 teacher forcing（top-10）。
+
+| 比較 | 平均 \|Δlogprob\| | 最大 | top-k 命中 | argmax 一致 | 門檻 |
+|---|---|---|---|---|---|
+| CPU vs CPU（同硬體） | 0.0155 | 0.0975 | 100% | 98.96% | strict：通過 |
+| Vulkan iGPU vs CPU | 0.0254 | 0.2306 | 100% | 97.92% | cross_hardware_quantized：通過 |
+
+- **重要發現**：同硬體也不是逐位元相同。參考端以 prefill 重算，與候選端逐 token decode 的數值路徑不同，近似平手的 token 會翻轉。因此 §9 的門檻不能以「完全一致」為標準，必須以噪音基線為參照。
+- 限制：一個模型、一個量化、6 個提示、96 個 token。**不足以回答** Q4_K_M 與 Q8_0 是否可區分、誤判率、溫度大於 0 的門檻，這些仍是 S1 的未完成部分。
+- 驗證判定由腳本依 `VerificationPolicy` 的兩組門檻重算，未直接呼叫 Rust 函式。
+
+### 仍未完成
+
+- 第 6、9 節接線到 Nodepool 與結算；收據與驗證的重新設計（需要營運者決定第 10 節第 8、9、10 項）。
+- S1 的 Q4/Q8、溫度、誤判率與更多硬體組合。
+- Vulkan 後端模組與 flash attention 的 CPU 回退問題。
+
