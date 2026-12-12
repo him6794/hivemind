@@ -270,7 +270,7 @@ $packagedReadme = $readmeMatch.Groups[1].Value
 
 Assert-Contains `
     -Haystack $packagedReadme `
-    -Needle '`.env.worker.example`' `
+    -Needle '`hivemind-worker.exe`' `
     -Message "packaged README must keep its Markdown inline code spans intact."
 foreach ($webviewDocumentationContract in @(
         'optional WebView2 Runtime is installed',
@@ -351,11 +351,11 @@ foreach ($forbiddenRequirement in @(
 # emit a file whose name implies that unsigned bytes are update authority.
 Assert-Contains `
     -Haystack $scriptText `
-    -Needle '$manifestFile = Join-Path $out "manifest.unsigned.json"' `
+    -Needle '$manifestFile = Join-Path $buildOut "manifest.unsigned.json"' `
     -Message "Windows worker packaging must keep the provenance manifest explicitly unsigned."
 Assert-Contains `
     -Haystack $scriptText `
-    -Needle '$updateManifestFile = Join-Path $out "update-manifest.unsigned.json"' `
+    -Needle '$updateManifestFile = Join-Path $buildOut "update-manifest.unsigned.json"' `
     -Message "Windows worker packaging must emit a distinct unsigned update-manifest signing input."
 Assert-Contains `
     -Haystack $scriptText `
@@ -366,6 +366,27 @@ if ($scriptText -match '\$manifestFile\s*=\s*Join-Path \$out "manifest\.json"') 
 }
 if ($scriptText -match '(?i)(private[_ -]?key|signing[_ -]?key)\s*=') {
     throw "Windows worker packaging must not accept or embed a release signing private key."
+}
+
+# The user-facing package holds only what runs. Build-only metadata and
+# operator tools are written beside it, never inside it.
+Assert-Contains `
+    -Haystack $scriptText `
+    -Needle '$buildOut = "$out-build"' `
+    -Message "Windows worker packaging must write build metadata beside the user-facing package."
+foreach ($buildOnlyTarget in @(
+        'Join-Path $out "start-worker.ps1"',
+        'Join-Path $out ".env.worker.example"',
+        'Join-Path $out "native-dependency-provenance.json"'
+    )) {
+    if ($scriptText.Contains($buildOnlyTarget)) {
+        throw "user-facing worker package must not include build or operator files: $buildOnlyTarget"
+    }
+}
+foreach ($internalReadmeText in @('build inputs', 'Orange Pi', 'start-worker.ps1', '.env.worker.example')) {
+    if ($packagedReadme.Contains($internalReadmeText)) {
+        throw "packaged worker README must not mention '$internalReadmeText'."
+    }
 }
 if ($scriptText -match 'WORKER_EXECUTION_PUBLIC_KEY_PEM') {
     throw "Windows release metadata must not reuse the Worker execution trust key."

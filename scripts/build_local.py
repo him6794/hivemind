@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -28,13 +29,18 @@ def build_backend(repo_root: Path, env: dict[str, str], release: bool) -> None:
 
 
 def build_frontend(repo_root: Path, env: dict[str, str]) -> None:
+    # On Windows npm is a batch file (npm.CMD), which subprocess cannot start
+    # by its bare name, so resolve the full path first.
+    npm = shutil.which("npm")
+    if npm is None:
+        raise SystemExit("npm was not found on PATH")
     frontend_dirs = [
         repo_root / "frontend",
         repo_root / "frontend" / "master-ui",
         repo_root / "frontend" / "worker-ui",
     ]
     for frontend_dir in frontend_dirs:
-        run(["npm", "run", "build"], frontend_dir, env)
+        run([npm, "run", "build"], frontend_dir, env)
 
 
 def main() -> int:

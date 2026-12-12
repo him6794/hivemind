@@ -134,7 +134,12 @@ foreach ($lifetimeContract in @(
 }
 
 if ($scriptText -match '(?i)(JWT_SECRET|NODEPOOL.*TOKEN|VPN_AUTHKEY)\s*=\s*[^"\r\n]+') {
-    throw "Master test bundle script must not provision or embed deployment secrets."
+    throw "Master package script must not provision or embed deployment secrets."
+}
+
+# The package ships to users, so its README must not call it a test bundle.
+if ($packagedReadme -match '(?i)test bundle') {
+    throw "Master package README must not describe the user-facing package as a test bundle."
 }
 
 Write-Host "package-master-windows release bundle tests passed"
