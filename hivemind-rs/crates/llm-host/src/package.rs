@@ -126,6 +126,10 @@ pub fn install_package(
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
+    if let Err(error) = mark_engine_executable(&staging, &backend.module.engine_file) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     let target = install_dir(store, backend);
     if target.exists() {
@@ -134,6 +138,20 @@ pub fn install_package(
     fs::rename(&staging, &target)?;
     fs::write(manifest_record(store, backend), &manifest_bytes)?;
     Ok(target)
+}
+
+/// Zip entries carry no Unix permission bits, so extraction leaves the engine without an execute bit and
+/// the host cannot start it. Only the engine is made executable; the module library is only loaded.
+#[cfg(unix)]
+fn mark_engine_executable(dir: &Path, engine_file: &str) -> Result<(), PackageError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.join(engine_file), fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mark_engine_executable(_dir: &Path, _engine_file: &str) -> Result<(), PackageError> {
+    Ok(())
 }
 
 fn read_manifest(archive: &mut ZipArchive<File>) -> Result<Vec<u8>, PackageError> {
@@ -341,6 +359,20 @@ mod tests {
             LIBRARY
         );
         assert_eq!(verified_install(&store, &backend), Some(installed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_engine_is_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("exec");
+        let (zip, backend) = make_package(&dir, &good_listing(), &good_listing());
+        let installed = install_package(&dir.join("store"), &backend, &zip).expect("installs");
+        let engine_mode = fs::metadata(installed.join("engine.exe"))
+            .expect("engine")
+            .permissions()
+            .mode();
+        assert_eq!(engine_mode & 0o111, 0o111, "engine must be executable");
     }
 
     #[test]
