@@ -55,9 +55,10 @@ for (const [role, port] of [['Master', 4173], ['Worker', 4174]]) {
       await route.fulfill({ json: { state: 'ready', phase: 'ready' }, headers: { 'access-control-allow-origin': '*' } });
     });
     await page.goto(`http://127.0.0.1:${port}/`);
-    const username = page.getByLabel('Username', { exact: true });
-    await expect(username).toBeVisible();
-    await username.focus();
+    // The sign-in button is the only sign-in control; the password is entered on the website.
+    const signInButton = page.getByRole('button', { name: role === 'Master' ? 'Sign in with the Hivemind website' : 'Sign in with browser', exact: true });
+    await expect(signInButton).toBeVisible();
+    await signInButton.focus();
     await page.evaluate(() => window.__HIVEMIND_DESKTOP__.requestClose());
     const dialog = page.getByRole('alertdialog');
     await expect(dialog).toBeVisible();
@@ -76,7 +77,7 @@ for (const [role, port] of [['Master', 4173], ['Worker', 4174]]) {
     await testInfo.attach(`${role.toLowerCase()}-native-close-320.png`, { body: await page.screenshot({ animations: 'disabled' }), contentType: 'image/png' });
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
-    await expect(username).toBeFocused();
+    await expect(signInButton).toBeFocused();
     expect(await page.evaluate(() => window.__windowActions)).toEqual(['cancel']);
 
     await page.evaluate(() => { window.__hostOutcome = 'failure'; window.dispatchEvent(new Event('hivemind:close-requested')); });
@@ -97,7 +98,7 @@ for (const [role, port] of [['Master', 4173], ['Worker', 4174]]) {
     await expect.poll(() => page.evaluate(() => window.__windowActions)).toEqual(['cancel', 'quit', 'background']);
     await page.evaluate(() => window.__finishWindowAction());
     await expect(dialog).toBeHidden();
-    await expect(username).toBeFocused();
+    await expect(signInButton).toBeFocused();
     await page.evaluate(() => window.dispatchEvent(new Event('hivemind:window-shown')));
     expect(await page.evaluate(() => document.documentElement.classList.contains('desktop-enter'))).toBe(true);
     expect(errors).toEqual([]);

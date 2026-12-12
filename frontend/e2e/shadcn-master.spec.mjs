@@ -104,7 +104,8 @@ function addBrowserDiagnostics(page) {
 async function installMockApi(page, { startupFailure = false } = {}) {
   const fixture = {
     startupCalls: 0,
-    loginCalls: 0,
+    signInStarts: 0,
+    signInStatusCalls: 0,
     bootstrapCalls: 0,
     log: 'Browser fixture output: managed result 42',
     stopCalls: 0,
@@ -122,6 +123,23 @@ async function installMockApi(page, { startupFailure = false } = {}) {
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': 'authorization,content-type',
   };
+
+  // The authorize popup opens a loopback address that nothing serves. Answer it locally so the
+  // popup loads without a network error in the console.
+  await page.context().route('http://127.0.0.1:9/**', (route) => route.fulfill({
+    status: 200,
+    contentType: 'text/html',
+    body: '<!doctype html><title>Authorize</title>',
+  }));
+
+  // The LLM panel loads the OpenAI-compatible model list from the Master API origin, which is not
+  // the /api prefix the fixture below answers. Answer it here so no request leaves the test.
+  await page.route('**/v1/models', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    headers: { 'access-control-allow-origin': '*' },
+    body: JSON.stringify({ object: 'list', data: [] }),
+  }));
 
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -154,9 +172,22 @@ async function installMockApi(page, { startupFailure = false } = {}) {
       return;
     }
 
-    if (method === 'POST' && pathname === '/api/login') {
-      fixture.loginCalls += 1;
-      await fulfillJson({ success: true, token: 'browser-fixture-token' });
+    // Sign-in goes through the website: the console starts an attempt, opens the authorize
+    // address, and polls until the website has authorized it. The address points at a closed
+    // loopback port, so the popup fails quietly and the polling answer drives the flow.
+    if (method === 'POST' && pathname === '/api/auth/start') {
+      fixture.signInStarts += 1;
+      await fulfillJson({ success: true, authorize_url: `http://127.0.0.1:9/authorize-master?state=${'a'.repeat(32)}` });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/status') {
+      fixture.signInStatusCalls += 1;
+      if (fixture.signInStatusCalls === 1) {
+        await fulfillJson({ state: 'pending' });
+        return;
+      }
+      await fulfillJson({ state: 'authorized', username: 'browser-qa', token: 'browser-fixture-token' });
       return;
     }
 
@@ -225,6 +256,12 @@ async function installMockApi(page, { startupFailure = false } = {}) {
       return;
     }
 
+    // The LLM panel reads the network status once the console is signed in.
+    if (method === 'GET' && pathname === '/api/network/status') {
+      await fulfillJson({ online_workers: 1 });
+      return;
+    }
+
     fixture.unhandledRequests.push(`${method} ${pathname}`);
     await fulfillJson({ success: false, message: `Unhandled browser fixture request: ${method} ${pathname}` }, 500);
   });
@@ -235,9 +272,7 @@ async function installMockApi(page, { startupFailure = false } = {}) {
 async function signIn(page) {
   await page.goto(masterUiUrl);
   await expect(page.getByRole('heading', { level: 1, name: 'Master console' })).toBeVisible();
-  await page.getByLabel('Username').fill('browser-qa');
-  await page.getByLabel('Password').fill('fixture-password');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign in with the Hivemind website', exact: true }).click();
   await expect(page.getByText('Signed in and ready', { exact: true })).toBeVisible();
   await expect(page.getByRole('tab', { name: 'Tasks' })).toHaveAttribute('aria-selected', 'true');
 }
@@ -376,13 +411,9 @@ test.describe('production Master shadcn UI regression', () => {
     fixture.tasks[0].usage_units = 0;
     fixture.tasks.push(createTask('unknown-usage', { usage_units: null }));
     await page.goto(masterUiUrl);
-    await page.getByLabel('Username').fill('locale-qa');
-    await page.getByLabel('Password').fill('fixture-password');
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-TW');
-    await expect(page.getByLabel('使用者名稱')).toHaveValue('locale-qa');
-    await expect(page.getByLabel('密碼')).toHaveValue('fixture-password');
-    await page.getByRole('button', { name: '登入', exact: true }).click();
+    await page.getByRole('button', { name: '使用 Hivemind 官網登入', exact: true }).click();
     await expect(page.getByText('已登入並準備就緒', { exact: true })).toBeVisible();
     const row = page.locator('.task-list > li').filter({ hasText: existingTaskId });
     await expect(row.locator('.task-message')).toHaveText('Sign in');
@@ -401,9 +432,11 @@ test.describe('production Master shadcn UI regression', () => {
     await expect(page.getByLabel('Function source (hcode)')).toHaveValue(source);
     await expect(page.getByLabel('Input data (JSON)')).toHaveValue(input);
     await expect(page.getByLabel('Task ID', { exact: true })).toHaveValue('locale-task');
-    expect(fixture.loginCalls).toBe(1);
+    expect(fixture.signInStarts).toBe(1);
     expect(fixture.bootstrapCalls).toBe(1);
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
+    await page.getByRole('button', { name: '試跑並估價', exact: true }).click();
+    await expect(page.getByRole('button', { name: '傳送任務', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: '傳送任務', exact: true }).click();
     await expect(page.getByText('任務已提交：locale-task', { exact: true })).toBeVisible();
     expect(fixture.submissions).toHaveLength(1);
@@ -415,7 +448,7 @@ test.describe('production Master shadcn UI regression', () => {
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-TW');
     await expect(page.getByRole('button', { name: '登出', exact: true })).toBeVisible();
     await expect(page.getByText('已登入並準備就緒', { exact: true })).toBeVisible();
-    expect(fixture.loginCalls).toBe(1);
+    expect(fixture.signInStarts).toBe(1);
     expect(fixture.unhandledRequests).toEqual([]);
   });
 
@@ -498,7 +531,9 @@ test.describe('production Master shadcn UI regression', () => {
     await page.getByLabel('Task ID').fill(submittedTaskId);
     await page.getByLabel('Function source (hcode)').fill('return input.value;');
     await page.getByLabel('Input data (JSON)').fill('{"value":42}');
-    await page.getByLabel('Task charge cap (CPT, fee included)').fill('12');
+    await page.getByLabel('Task charge cap (CPT, fee included)').fill('82');
+    await page.getByRole('button', { name: 'Check and price', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Send task', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: 'Send task', exact: true }).click();
     await expect(page.getByText(`Task submitted: ${submittedTaskId}`, { exact: true })).toBeVisible();
     expect(fixture.submissions).toHaveLength(1);
@@ -507,7 +542,7 @@ test.describe('production Master shadcn UI regression', () => {
       runtime: 'hcode',
       task_source: 'return input.value;',
       torrent: '{"value":42}',
-      max_cpt: 12,
+      max_cpt: 82,
     });
 
     await submitTab.press('ArrowLeft');

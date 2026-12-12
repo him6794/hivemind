@@ -138,6 +138,14 @@ async function installMockApi(page, { startupScenario = 'ready' } = {}) {
     'access-control-allow-headers': 'authorization,content-type',
   };
 
+  // The authorize popup opens a loopback address that nothing serves. Answer it locally so the
+  // popup loads without a network error in the console.
+  await page.context().route('http://127.0.0.1:9/**', (route) => route.fulfill({
+    status: 200,
+    contentType: 'text/html',
+    body: '<!doctype html><title>Authorize</title>',
+  }));
+
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const { pathname } = new URL(request.url());
@@ -177,9 +185,21 @@ async function installMockApi(page, { startupScenario = 'ready' } = {}) {
       return;
     }
 
-    if (method === 'POST' && pathname === '/api/login') {
+    // Browser sign-in: the Worker starts an attempt and polls until the website authorizes it.
+    // The authorize address points at a closed loopback port, so only the polling answer matters.
+    if (method === 'POST' && pathname === '/api/auth/start') {
+      await fulfillJson({ success: true, authorize_url: `http://127.0.0.1:9/authorize-worker?state=${'a'.repeat(32)}` });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/status') {
+      fixture.authStatusCalls = (fixture.authStatusCalls ?? 0) + 1;
+      if (fixture.authStatusCalls === 1) {
+        await fulfillJson({ state: 'pending' });
+        return;
+      }
       fixture.flowEvents.push('login');
-      await fulfillJson({ success: true, token: 'browser-fixture-token' });
+      await fulfillJson({ state: 'authorized', username: 'browser-qa', token: 'browser-fixture-token' });
       return;
     }
 
@@ -237,6 +257,29 @@ async function installMockApi(page, { startupScenario = 'ready' } = {}) {
       return;
     }
 
+    // The resources page loads the Worker's limits and hosted-model choice once it is signed in.
+    if (method === 'GET' && pathname === '/api/resource-settings') {
+      await fulfillJson({
+        success: true,
+        accepts_tasks: true,
+        paused_reason: null,
+        settings: {
+          protection: {
+            max_cpu_percent: 80,
+            max_vram_percent: 80,
+            max_disk_gb: 100,
+            max_upload_mbps: 100,
+            max_download_mbps: 100,
+            schedule: { mode: 'always' },
+          },
+          models: { mode: 'auto_recommended', pinned_model_ids: [] },
+        },
+        models: [],
+        unapplied_limits: [],
+      });
+      return;
+    }
+
     fixture.unhandledRequests.push(`${method} ${pathname}`);
     await fulfillJson({ success: false, message: `Unhandled browser fixture request: ${method} ${pathname}` });
   });
@@ -262,9 +305,7 @@ function installBrowserDiagnostics(page) {
 }
 
 async function signIn(page) {
-  await page.getByLabel('Username').fill('browser-qa');
-  await page.getByLabel('Password').fill('fixture-password');
-  await page.getByRole('button', { name: 'Sign in and connect' }).click();
+  await page.getByRole('button', { name: 'Sign in with browser', exact: true }).click();
   await expect(page.getByText('Account-wide settled provider credits', { exact: true })).toBeVisible();
   await expect(page.getByText('This computer is connected and ready to receive tasks.', { exact: true })).toHaveCount(0);
 }
@@ -317,13 +358,9 @@ test.describe('production Worker shadcn UI regression', () => {
     fixture.benchmark.report.gpu_state = 'no-device';
     await page.goto(workerUiUrl);
     await expect(page.getByText('This computer is ready to connect.', { exact: true })).toBeVisible();
-    await page.getByLabel('Username').fill('locale-qa');
-    await page.getByLabel('Password').fill('fixture-password');
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-TW');
-    await expect(page.getByLabel('使用者名稱')).toHaveValue('locale-qa');
-    await expect(page.getByLabel('密碼')).toHaveValue('fixture-password');
-    await page.getByRole('button', { name: '登入並連線', exact: true }).click();
+    await page.getByRole('button', { name: '透過瀏覽器登入', exact: true }).click();
     await expect(page.getByText('此電腦已準備好接收任務。', { exact: true })).toBeVisible();
     await expect(page.getByText('帳號已結算的提供者收入', { exact: true })).toBeVisible();
     const events = [...fixture.flowEvents];
@@ -408,9 +445,10 @@ test.describe('production Worker shadcn UI regression', () => {
     const loginIndex = fixture.flowEvents.indexOf('login');
     expect(fixture.flowEvents.slice(loginIndex)).toEqual(['login', 'vpn', 'profile', 'registration']);
     const requests = fixture.calls;
-    const loginRequest = requests.find((call) => call.pathname === '/api/login');
+    const startRequest = requests.find((call) => call.pathname === '/api/auth/start');
     const registrationRequest = requests.find((call) => call.pathname === '/api/register-worker');
-    expect(loginRequest?.body).toEqual({ username: 'browser-qa', password: 'fixture-password' });
+    expect(startRequest).toBeDefined();
+    expect(requests.find((call) => call.pathname === '/api/login')).toBeUndefined();
     expect(registrationRequest?.authorization).toBe('Bearer browser-fixture-token');
     expect(registrationRequest?.body).toMatchObject({ username: 'browser-qa', worker_id: 'fixture-worker-01' });
 
@@ -492,9 +530,7 @@ test.describe('production Worker shadcn UI regression', () => {
     await page.goto(workerUiUrl);
     await expect(page.getByRole('heading', { name: 'Sign in to connect' })).toBeVisible();
     fixture.failNextProfile = true;
-    await page.getByLabel('Username').fill('browser-qa');
-    await page.getByLabel('Password').fill('fixture-password');
-    await page.getByRole('button', { name: 'Sign in and connect' }).click();
+    await page.getByRole('button', { name: 'Sign in with browser', exact: true }).click();
 
     const setupAlert = page.getByRole('alert').filter({ hasText: 'Session needs attention' });
     await expect(setupAlert).toContainText('Sign-in succeeded, but worker setup is incomplete. Retry connection when ready.');
@@ -507,7 +543,7 @@ test.describe('production Worker shadcn UI regression', () => {
     await setupAlert.getByRole('button', { name: 'Retry connection', exact: true }).click();
     await expect(setupAlert).toHaveCount(0);
     await expect(page.getByText('This computer is ready to receive tasks.', { exact: true })).toBeVisible();
-    expect(fixture.calls.filter((call) => call.pathname === '/api/login')).toHaveLength(1);
+    expect(fixture.calls.filter((call) => call.pathname === '/api/auth/start')).toHaveLength(1);
     const registration = fixture.calls.filter((call) => call.pathname === '/api/register-worker');
     expect(registration).toHaveLength(1);
     expect(registration[0].authorization).toBe('Bearer browser-fixture-token');
