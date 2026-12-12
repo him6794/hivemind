@@ -1,0 +1,14 @@
+[package]
+name = "hivemind-llm-backend-llamacpp-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hivemind LLM backend module for llama.cpp on Vulkan GPUs, loaded as a shared library from a verified backend package"
+
+[lib]
+name = "hivemind_llm_backend_llamacpp_vulkan"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hivemind-llm-backend-abi = { path = "../llm-backend-abi" }
+hivemind-llm-backend-llamacpp-core = { path = "../llm-backend-llamacpp-core" }

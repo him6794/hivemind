@@ -21,6 +21,8 @@ members = [
     "crates/llm-runtime",
     "crates/llm-backend-abi",
     "crates/llm-backend-llamacpp",
+    "crates/llm-backend-llamacpp-core",
+    "crates/llm-backend-llamacpp-vulkan",
     "crates/llm-host",
     "crates/petals",
     "crates/llm-verifier",

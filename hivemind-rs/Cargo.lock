@@ -2180,8 +2180,24 @@ name = "hivemind-llm-backend-llamacpp"
 version = "0.1.0"
 dependencies = [
  "hivemind-llm-backend-abi",
+ "hivemind-llm-backend-llamacpp-core",
+]
+
+[[package]]
+name = "hivemind-llm-backend-llamacpp-core"
+version = "0.1.0"
+dependencies = [
+ "hivemind-llm-backend-abi",
  "hivemind-llm-runtime",
  "tokio",
+]
+
+[[package]]
+name = "hivemind-llm-backend-llamacpp-vulkan"
+version = "0.1.0"
+dependencies = [
+ "hivemind-llm-backend-abi",
+ "hivemind-llm-backend-llamacpp-core",
 ]
 
 [[package]]

@@ -1066,6 +1066,7 @@ impl LlmHost {
             gpu_layers: 0,
             isolation: self.isolation_label().to_owned(),
             startup_timeout_ms: LOAD_TIMEOUT_MS,
+            memory_budget: None,
         };
         let module = Arc::clone(&backend.module);
         let loaded = tokio::task::spawn_blocking(move || module.load(&request))

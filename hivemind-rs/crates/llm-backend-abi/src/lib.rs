@@ -160,6 +160,17 @@ pub struct LoadRequest {
     /// `unsafe-dev-host` is the only value a module accepts until a sandbox backend exists.
     pub isolation: String,
     pub startup_timeout_ms: u64,
+    /// The memory the host planned this model against. A GPU module sizes its offload from it and refuses
+    /// to load without it. Absent from older hosts and from CPU loads, so the field is optional on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget: Option<ModuleMemoryBudget>,
+}
+
+/// Memory a model may use on this host: system RAM and accelerator memory, after the operator's caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleMemoryBudget {
+    pub available_ram_bytes: u64,
+    pub available_vram_bytes: u64,
 }
 
 /// What a successful load returns. `handle` names the loaded model in later calls.
@@ -756,7 +767,16 @@ mod tests {
             gpu_layers: 0,
             isolation: isolation.to_owned(),
             startup_timeout_ms: 1000,
+            memory_budget: None,
         }
+    }
+
+    #[test]
+    fn a_request_without_a_memory_budget_still_decodes_from_an_older_host() {
+        let older = r#"{"model_path":"/m.gguf","engine_binary":"/e","device_id":"cpu","context_size":512,
+            "parallel_slots":1,"threads":1,"gpu_layers":0,"isolation":"unsafe-dev-host","startup_timeout_ms":1000}"#;
+        let request: LoadRequest = serde_json::from_str(older).expect("older request decodes");
+        assert_eq!(request.memory_budget, None);
     }
 
     #[test]

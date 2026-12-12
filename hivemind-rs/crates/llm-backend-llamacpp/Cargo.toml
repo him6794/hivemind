@@ -11,5 +11,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 hivemind-llm-backend-abi = { path = "../llm-backend-abi" }
-hivemind-llm-runtime = { path = "../llm-runtime" }
-tokio.workspace = true
+hivemind-llm-backend-llamacpp-core = { path = "../llm-backend-llamacpp-core" }

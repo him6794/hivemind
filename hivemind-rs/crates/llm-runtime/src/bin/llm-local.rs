@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hivemind_llm_backend_abi::{BackendModule, GenerateOutcome, GenerateRequest, LoadRequest};
+use hivemind_llm_backend_abi::{
+    BackendModule, GenerateOutcome, GenerateRequest, LoadRequest, ModuleMemoryBudget,
+};
 use hivemind_llm_runtime::memory::{plan_context, usable_for_model};
 use hivemind_llm_runtime::{file_type_label, generate_manifest, read_summary, sha256_file};
 use hivemind_model_catalog::{
@@ -55,7 +57,7 @@ const USAGE: &str = "usage:
   llm-local verify-catalog --catalog <file> --signature <file> --public <file>
   llm-local seed --catalog <file> --signature <file> --public <file> --model-id <id> --file <gguf> --metainfo <file> --listen <addr> [--seconds <n>] [--max-upload-mbps <n>]
   llm-local fetch --catalog <file> --signature <file> --public <file> --model-id <id> --metainfo <file> --peer <addr[,addr]> --out-dir <dir> [--max-download-mbps <n>]
-  llm-local run --catalog <file> --signature <file> --public <file> --model-id <id> --models-dir <dir> --module <library> --engine <executable> --prompt <text> --max-tokens <n> [--temperature <f>] [--seed <n>] [--threads <n>] [--slots <n>] [--context <n>] [--ram-mb <n>] [--isolation unsafe-dev-host]";
+  llm-local run --catalog <file> --signature <file> --public <file> --model-id <id> --models-dir <dir> --module <library> --engine <executable> --prompt <text> --max-tokens <n> [--device <id>] [--ram-budget-mb <n>] [--vram-budget-mb <n>] [--temperature <f>] [--seed <n>] [--threads <n>] [--slots <n>] [--context <n>] [--ram-mb <n>] [--isolation unsafe-dev-host]";
 
 type Flags = HashMap<String, String>;
 
@@ -386,16 +388,27 @@ async fn run(flags: &Flags) -> Result<()> {
     let description = module
         .describe()
         .map_err(|error| anyhow!("the backend module does not describe itself: {error}"))?;
+    let memory_budget = match (
+        optional_mb(flags, "ram-budget-mb")?,
+        optional_mb(flags, "vram-budget-mb")?,
+    ) {
+        (None, None) => None,
+        (ram, vram) => Some(ModuleMemoryBudget {
+            available_ram_bytes: ram.unwrap_or(0),
+            available_vram_bytes: vram.unwrap_or(0),
+        }),
+    };
     let load = LoadRequest {
         model_path: model_path.to_string_lossy().into_owned(),
         engine_binary: required(flags, "engine")?.to_owned(),
-        device_id: "cpu".to_owned(),
+        device_id: optional(flags, "device", "cpu").to_owned(),
         context_size: plan.context_per_slot,
         parallel_slots: slots,
         threads,
         gpu_layers: 0,
         isolation: isolation.to_owned(),
         startup_timeout_ms: 120_000,
+        memory_budget,
     };
     let prompt = required(flags, "prompt")?.to_owned();
     let temperature: f32 = optional(flags, "temperature", "0")
@@ -407,8 +420,8 @@ async fn run(flags: &Flags) -> Result<()> {
 
     let started = Instant::now();
     // The module runs its engine on its own runtime, so it is called off the async thread.
-    let (content, outcome, loaded_context) =
-        tokio::task::spawn_blocking(move || -> Result<(String, GenerateOutcome, u32)> {
+    let (content, outcome, loaded_context, loaded_gpu_layers) =
+        tokio::task::spawn_blocking(move || -> Result<(String, GenerateOutcome, u32, u32)> {
             let loaded = module
                 .load(&load)
                 .map_err(|error| anyhow!("the model does not load: {error}"))?;
@@ -428,7 +441,7 @@ async fn run(flags: &Flags) -> Result<()> {
             });
             module.unload(loaded.handle);
             let outcome = outcome.map_err(|error| anyhow!("generation failed: {error}"))?;
-            Ok((content, outcome, loaded.context_size))
+            Ok((content, outcome, loaded.context_size, loaded.gpu_layers))
         })
         .await
         .context("the model task stopped")??;
@@ -443,6 +456,7 @@ async fn run(flags: &Flags) -> Result<()> {
             "quantization": model.quantization,
             "isolation": isolation,
             "context_per_slot": loaded_context,
+            "gpu_layers": loaded_gpu_layers,
             "max_output_tokens": plan.max_output_tokens,
             "content": content,
             "stop_type": outcome.stop_type,
@@ -521,6 +535,17 @@ fn package_backend(flags: &Flags) -> Result<()> {
         })
     );
     Ok(())
+}
+
+/// A megabyte count flag, when it is given.
+fn optional_mb(flags: &Flags, name: &str) -> Result<Option<u64>> {
+    let Some(value) = flags.get(name) else {
+        return Ok(None);
+    };
+    let mb: u64 = value
+        .parse()
+        .with_context(|| format!("--{name} must be a number of megabytes"))?;
+    Ok(Some(mb.saturating_mul(1024 * 1024)))
 }
 
 #[cfg(test)]
