@@ -86,8 +86,10 @@ for (const delayedPath of ['/api/tasks/dry-run', '/api/tasks/quote']) {
         }
         const responses = {
           '/api/startup-status': { state: 'ready', phase: 'ready' },
-          '/api/login': { success: true, token: 'fixture-token' },
+          '/api/auth/start': { success: true, authorize_url: `http://127.0.0.1:9/authorize-master?state=${'a'.repeat(32)}` },
+          '/api/auth/status': { state: 'authorized', username: 'test-user', token: 'fixture-token' },
           '/api/vpn/bootstrap': { success: true, state: 'ready' },
+          '/api/network/status': { online_workers: 1 },
           '/api/tasks': { success: true, tasks: [] },
           '/api/balance': { success: true, balance: '10000' },
           '/api/tasks/quote': { success: true, quoted_cpt: 10 },
@@ -99,10 +101,11 @@ for (const delayedPath of ['/api/tasks/dry-run', '/api/tasks/quote']) {
       });
 
       try {
+        await page.context().route('http://127.0.0.1:9/**', (route) => route.fulfill({
+          status: 200, contentType: 'text/html', body: '<!doctype html><title>Authorize</title>',
+        }));
         await page.goto(uiUrl, { waitUntil: 'domcontentloaded' });
-        await page.getByLabel('Username', { exact: true }).fill('test-user');
-        await page.getByLabel('Password', { exact: true }).fill('test-only');
-        await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+        await page.getByRole('button', { name: 'Sign in with the Hivemind website', exact: true }).click();
         await expect(page.getByText('Signed in and ready', { exact: true })).toBeVisible();
         await page.getByRole('tab', { name: 'Submit', exact: true }).click();
         await page.locator('#task-source').fill('return 60;');

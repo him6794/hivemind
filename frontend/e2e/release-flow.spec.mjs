@@ -26,6 +26,22 @@ function evidencePath(filename) {
   return path.join(evidenceDirectory, filename);
 }
 
+// Master and Worker never take a password. The sign-in button opens the website authorization
+// page in a popup; the signed-in website session approves it, and the app receives its sign-in.
+async function signInThroughWebsite(page, buttonName, appName) {
+  const popupPromise = page.waitForEvent('popup');
+  await page.getByRole('button', { name: buttonName, exact: true }).click();
+  const popup = await popupPromise;
+  await popup.waitForLoadState('domcontentloaded');
+  await expect(popup.getByRole('heading', {
+    level: 1,
+    name: `Authorize ${appName} sign-in`,
+    exact: true,
+  })).toBeVisible({ timeout: 30_000 });
+  await popup.getByRole('button', { name: 'Authorize', exact: true }).click();
+  recordEvidence(`PASS ${appName} sign-in was approved on the website authorization page.`);
+}
+
 function recordEvidence(message) {
   fs.appendFileSync(evidenceLogPath, `${new Date().toISOString()} ${message}\n`, 'utf8');
 }
@@ -142,10 +158,7 @@ test.describe.serial('release browser flow across the official site, Worker cons
   test('Worker console registers capacity and Master console completes, cancels, inspects, and downloads tasks', async ({ page }) => {
     await page.goto(workerUiUrl);
     await expect(page.getByRole('heading', { name: 'Worker console', level: 1 })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Sign in to connect' })).toBeVisible();
-    await page.getByLabel('Username').fill(username);
-    await page.getByLabel('Password').fill(password);
-    await page.getByRole('button', { name: 'Sign in and connect' }).click();
+    await signInThroughWebsite(page, 'Sign in with browser', 'Worker');
     await expect(page.getByText('This computer is ready to receive tasks.', { exact: true })).toBeVisible({ timeout: 45_000 });
     await page.getByRole('tab', { name: 'Computer' }).click();
     const connectionStatus = page.getByRole('status').filter({
@@ -162,9 +175,7 @@ test.describe.serial('release browser flow across the official site, Worker cons
 
     await page.goto(masterUiUrl);
     await expect(page.getByRole('heading', { name: 'Master console', level: 1 })).toBeVisible();
-    await page.getByLabel('Username').fill(username);
-    await page.getByLabel('Password').fill(password);
-    await page.getByRole('button', { name: 'Sign in' }).click();
+    await signInThroughWebsite(page, 'Sign in with the Hivemind website', 'Master');
     await expect(page.getByText('Signed in and ready', { exact: true })).toBeVisible();
 
     await page.getByRole('tab', { name: 'Submit' }).click();
@@ -174,7 +185,10 @@ test.describe.serial('release browser flow across the official site, Worker cons
     await page.getByText('Advanced: computer requirements').click();
     await page.getByLabel('CPU score').fill('1201');
     await page.getByLabel('Task charge cap (CPT, fee included)').fill('200');
-    await page.getByRole('button', { name: 'Send task' }).click();
+    // A task is sent only after a dry run has priced this exact task.
+    await page.getByRole('button', { name: 'Check and price' }).click();
+    await expect(page.getByRole('button', { name: 'Send task', exact: true })).toBeEnabled({ timeout: 45_000 });
+    await page.getByRole('button', { name: 'Send task', exact: true }).click();
     await page.getByRole('tab', { name: 'Tasks' }).click();
     const cancelledRow = page.locator('.task-row').filter({ hasText: cancelledTaskId });
     await expect(cancelledRow).toBeVisible();
