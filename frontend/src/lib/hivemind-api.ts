@@ -89,6 +89,25 @@ export async function loginUser(username: string, password: string, captchaToken
   return request("POST", "/api/login", { username, password, captchaToken });
 }
 
+// Asks the website for a one-time code for the Worker on this computer. The session cookie
+// identifies the account, and the browser then opens the Worker's callback with the code.
+export async function approveWorkerSignIn(input: { redirectUri: string; state: string; codeChallenge: string }) {
+  return request("POST", "/api/worker-approve", {
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+  });
+}
+
+// The same for the Master console on this computer. Its callback is the Master's loopback address.
+export async function approveMasterSignIn(input: { redirectUri: string; state: string; codeChallenge: string }) {
+  return request("POST", "/api/master-approve", {
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+  });
+}
+
 export async function logoutUser() {
   await request("POST", "/api/logout");
 }

@@ -23,6 +23,15 @@ import {
   validateRecipient,
 } from '../src/lib/account-input-policy.mjs';
 import { verifyTurnstileToken } from './turnstile.mjs';
+import { createWorkerAuthorizationStore } from './worker-authorization.mjs';
+import {
+  buildWorkerCallbackUrl,
+  isValidAuthorizationCode,
+  isValidCodeChallenge,
+  isValidCodeVerifier,
+  isValidWorkerRedirectUri,
+  isValidWorkerState,
+} from '../src/lib/worker-authorization-policy.mjs';
 
 const UserRpcMethods = {
   register: 'RegisterUser',
@@ -731,6 +740,68 @@ async function getAccount(request, ctx) {
   }
 }
 
+// Turns the signed-in session into a one-time code for a local app on this computer (the Worker or
+// the Master). The browser then opens the app's loopback callback with the code. The app redeems the
+// code at its exchange route with its own verifier, so the token is not sent through the browser.
+async function postAppApprove(request, ctx, client) {
+  const token = sessionToken(request);
+  if (!token) return authenticationRequired();
+  const refused = refuseCrossSiteCookie(request);
+  if (refused) return refused;
+
+  const parsed = await readRequestBody(request);
+  if (parsed.failed) return parsed.failed;
+  const redirectUri = stringField(parsed.body.redirect_uri);
+  const state = stringField(parsed.body.state);
+  const codeChallenge = stringField(parsed.body.code_challenge);
+  if (!isValidWorkerRedirectUri(redirectUri) || !isValidWorkerState(state) || !isValidCodeChallenge(codeChallenge)) {
+    return failure(400, 'invalid_request', 'The sign-in request is not valid.');
+  }
+
+  try {
+    const account = await ctx.callUserService(UserRpcMethods.account, { token });
+    if (account.success !== true) return sessionExpired();
+    const issued = ctx.workerAuth.issue({ token, username: textField(account.username), codeChallenge, client });
+    if (!issued) return failure(503, 'busy', 'Too many sign-ins are in progress. Try again shortly.');
+    return Response.json(
+      {
+        success: true,
+        message: 'OK',
+        status_message: 'OK',
+        redirect_url: buildWorkerCallbackUrl(redirectUri, { code: issued.code, state }),
+      },
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    );
+  } catch (error) {
+    return sessionOrRpcFailure(UserRpcMethods.account, error);
+  }
+}
+
+// The app's server-side call. A code works once, only for the app it was issued to, and only with
+// the verifier that matches the challenge it was issued for.
+async function postAppExchange(request, ctx, client) {
+  const parsed = await readRequestBody(request);
+  if (parsed.failed) return parsed.failed;
+  const code = stringField(parsed.body.code);
+  const codeVerifier = stringField(parsed.body.code_verifier);
+  if (!isValidAuthorizationCode(code) || !isValidCodeVerifier(codeVerifier)) {
+    return failure(400, 'invalid_request', 'The sign-in request is not valid.');
+  }
+  const redeemed = ctx.workerAuth.redeem({ code, codeVerifier, client });
+  if (!redeemed) {
+    return failure(400, 'invalid_code', 'This sign-in code is not valid or has expired. Start the sign-in again.');
+  }
+  return Response.json(
+    { success: true, message: 'OK', status_message: 'OK', token: redeemed.token, username: redeemed.username },
+    { status: 200, headers: { 'Cache-Control': 'no-store' } }
+  );
+}
+
+const postWorkerApprove = (request, ctx) => postAppApprove(request, ctx, 'worker');
+const postWorkerExchange = (request, ctx) => postAppExchange(request, ctx, 'worker');
+const postMasterApprove = (request, ctx) => postAppApprove(request, ctx, 'master');
+const postMasterExchange = (request, ctx) => postAppExchange(request, ctx, 'master');
+
 // Each entry is one path under /api/. Adding a route here also adds it to ACCOUNT_API_PATHS,
 // which server.mjs uses as its allowlist.
 const POST_ROUTES = new Map([
@@ -746,6 +817,10 @@ const POST_ROUTES = new Map([
   ['forgot-password', postForgotPassword],
   ['reset-password', postResetPassword],
   ['forgot-username', postForgotUsername],
+  ['worker-approve', postWorkerApprove],
+  ['worker-exchange', postWorkerExchange],
+  ['master-approve', postMasterApprove],
+  ['master-exchange', postMasterExchange],
 ]);
 
 const GET_ROUTES = new Map([
@@ -773,6 +848,7 @@ export function createAccountApi(options = {}) {
       (({ token, remoteIp }) =>
         verifyTurnstileToken({ secret: env.TURNSTILE_SECRET_KEY, token, remoteIp, fetchImpl })),
     limits: createLimits(),
+    workerAuth: options.workerAuth ?? createWorkerAuthorizationStore(),
   };
 
   return {

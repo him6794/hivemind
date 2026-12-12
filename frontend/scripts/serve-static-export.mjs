@@ -96,6 +96,12 @@ async function staticFileFor(root, pathname) {
   return null;
 }
 
+// Signed update metadata and packages must never come from a cache, or an installed Worker would not see a new
+// release. This matches public/_headers.
+function cacheControlFor(pathname) {
+  return pathname.startsWith('/updates/') ? 'no-store' : 'no-cache';
+}
+
 function sendJson(response, status, body, headers = {}) {
   const payload = JSON.stringify(body);
   response.writeHead(status, {
@@ -111,12 +117,12 @@ function sendError(response, status, code, message, headers = {}) {
   sendJson(response, status, { success: false, code, message, status_message: message }, headers);
 }
 
-async function sendFile(request, response, file, status) {
+async function sendFile(request, response, file, status, cacheControl = 'no-cache') {
   const body = await fs.readFile(file);
   response.writeHead(status, {
     'Content-Type': CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream',
     'Content-Length': body.length,
-    'Cache-Control': 'no-cache',
+    'Cache-Control': cacheControl,
   });
   response.end(request.method === 'HEAD' ? undefined : body);
 }
@@ -212,7 +218,7 @@ async function handleRequest(request, response, options) {
   }
   const file = await staticFileFor(options.root, url.pathname);
   if (file) {
-    await sendFile(request, response, file, 200);
+    await sendFile(request, response, file, 200, cacheControlFor(url.pathname));
     return;
   }
   const notFound = path.join(options.root, '404.html');

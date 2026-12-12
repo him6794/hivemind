@@ -30,6 +30,24 @@ async function makeExport(t) {
   return directory;
 }
 
+// The rules of public/_headers by path pattern: { '/*': [[name, value], ...], '/updates/*': [...] }.
+function headerRules(policy) {
+  const rules = new Map();
+  let current = null;
+  for (const line of policy.split(/\r?\n/)) {
+    const text = line.trim();
+    if (!text || text.startsWith('#')) continue;
+    if (!/^\s/.test(line)) {
+      current = text;
+      rules.set(current, []);
+      continue;
+    }
+    const header = /^\s+([\w-]+):\s*(.+)$/.exec(line);
+    if (header && current) rules.get(current).push([header[1].toLowerCase(), header[2].trim()]);
+  }
+  return rules;
+}
+
 // Sends the path exactly as written. fetch would normalize `..` segments first.
 function rawRequest(base, { method = 'GET', path: requestPath, headers = {}, body } = {}) {
   const url = new URL(base);
@@ -77,10 +95,8 @@ test('serves the export with clean URLs the way Pages does', async (t) => {
 
 test('applies the Pages response policy to pages, errors, and account routes', async (t) => {
   const policy = await fs.readFile(new URL('../public/_headers', import.meta.url), 'utf8');
-  const expected = [...policy.matchAll(/^\s+([\w-]+):\s*(.+)$/gm)].map(([, name, value]) => [
-    name.toLowerCase(),
-    value.trim(),
-  ]);
+  // Only the rule for every path is the policy the standalone server applies to every response.
+  const expected = headerRules(policy).get('/*');
   assert.equal(expected.length, 5, 'keep the standalone response policy aligned with Pages');
   const directory = await makeExport(t);
   const server = createStaticExportServer({ directory, env: {} });
@@ -99,6 +115,27 @@ test('applies the Pages response policy to pages, errors, and account routes', a
       assert.equal(response.headers[name], value, `${request.method ?? 'GET'} ${request.path}: ${name}`);
     }
   }
+});
+
+test('serves the signed update files without caching, as public/_headers says', async (t) => {
+  const policy = await fs.readFile(new URL('../public/_headers', import.meta.url), 'utf8');
+  assert.deepEqual(headerRules(policy).get('/updates/*'), [['cache-control', 'no-store']]);
+
+  const directory = await makeExport(t);
+  await fs.mkdir(path.join(directory, 'updates', 'worker'), { recursive: true });
+  await fs.writeFile(path.join(directory, 'updates', 'worker', 'manifest.json'), '{"manifest":{}}');
+  const server = createStaticExportServer({ directory, env: {} });
+  t.after(() => close(server));
+  const base = await listen(server);
+
+  for (const route of ['/updates/worker/manifest.json']) {
+    const response = await rawRequest(base, { path: route });
+    assert.equal(response.status, 200, route);
+    assert.equal(response.headers['cache-control'], 'no-store', route);
+    assert.equal(response.headers['x-content-type-options'], 'nosniff', 'the global policy still applies');
+  }
+  // Everything else keeps revalidating instead of being stored.
+  assert.equal((await rawRequest(base, { path: '/' })).headers['cache-control'], 'no-cache');
 });
 
 test('never serves a file outside the export directory', async (t) => {

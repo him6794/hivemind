@@ -86,9 +86,13 @@ test('the account allowlist lists every route under /api/ and nothing else', () 
       '/api/reset-password',
       '/api/forgot-username',
       '/api/check-email',
+      '/api/worker-approve',
+      '/api/worker-exchange',
+      '/api/master-approve',
+      '/api/master-exchange',
     ])
   );
-  assert.equal(ACCOUNT_API_PATHS.length, 14);
+  assert.equal(ACCOUNT_API_PATHS.length, 18);
   assert.ok(Object.isFrozen(ACCOUNT_API_PATHS));
 });
 

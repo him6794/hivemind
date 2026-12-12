@@ -521,6 +521,28 @@ test('security headers and a non-root container user are configured', () => {
   assert.match(dockerfile, /^USER node$/m);
 });
 
+test('the website backend image copies every local module that the backend imports', () => {
+  const dockerfile = fs.readFileSync(new URL('./bff/Dockerfile', import.meta.url), 'utf8');
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  for (const name of ['server.mjs', 'account-api.mjs', 'turnstile.mjs', 'worker-authorization.mjs']) {
+    const source = fs.readFileSync(new URL(`./bff/${name}`, import.meta.url), 'utf8');
+    for (const [, specifier] of source.matchAll(/from '(\.\.?\/[^']+)'/g)) {
+      if (specifier.startsWith('../src/lib/')) {
+        const lib = specifier.slice('../src/lib/'.length);
+        assert.match(
+          dockerfile,
+          new RegExp(`COPY --from=srclib ${escape(lib)} /app/src/lib/${escape(lib)}`),
+          `${name} imports ${lib}, which the image must copy`,
+        );
+      } else if (specifier.startsWith('./')) {
+        const local = specifier.slice(2);
+        assert.match(dockerfile, new RegExp(`COPY [^\\n]*\\b${escape(local)}\\b`), `${name} imports ${local}, which the image must copy`);
+      }
+    }
+  }
+});
+
 test('static export serves the site and sends account calls to the website backend', () => {
   const config = fs.readFileSync(new URL('./next.config.ts', import.meta.url), 'utf8');
   const proxy = fs.readFileSync(new URL('./functions/api/[[path]].js', import.meta.url), 'utf8');
