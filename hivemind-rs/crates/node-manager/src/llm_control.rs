@@ -9,19 +9,28 @@
 #![allow(clippy::result_large_err)]
 
 use crate::grpc::NodepoolState;
-use hivemind_model_catalog::{BlockQuota, Catalog, ModelEntry, QuotaError, TOKENS_PER_BLOCK};
+use hivemind_auth::worker_execution::{
+    llm_infer_task_id, WorkerExecutionSigner, WORKER_EXECUTION_ROLE,
+};
+use hivemind_llm_verifier::reputation::{NodeReputationTracker, ReputationPolicy};
+use hivemind_model_catalog::{
+    parse_public_key_hex, BlockQuota, Catalog, ModelEntry, QuotaError, TOKENS_PER_BLOCK,
+};
 use hivemind_model_swarm::Registry as SwarmRegistry;
+use hivemind_models::{Claims, WorkerNode};
 use hivemind_proto::llm_inference_service_server::LlmInferenceService;
 use hivemind_proto::model_swarm_tracker_service_server::ModelSwarmTrackerService;
+use hivemind_proto::worker_llm_service_client::WorkerLlmServiceClient;
 use hivemind_proto::{
     AccountDeviceView, AnnounceModelPeerRequest, AnnounceModelPeerResponse, GetModelCatalogRequest,
     GetModelCatalogResponse, GetModelPeersRequest, GetModelPeersResponse,
     GetPublicNetworkStatusRequest, GetPublicNetworkStatusResponse, ListAccountDevicesRequest,
     ListAccountDevicesResponse, ListOnlineModelsRequest, ListOnlineModelsResponse, LlmInferChunk,
-    LlmInferRequest, LlmInferResponse, OnlineModelInfo, PublicModelStatus,
+    LlmInferRequest, LlmInferResponse, LlmRoutingOptions, OnlineModelInfo, PublicModelStatus,
     PublishModelCatalogRequest, PublishModelCatalogResponse, ReportWorkerModelStatusRequest,
     ReportWorkerModelStatusResponse, SwarmPeerInfo, UpdateDeviceMetadataRequest,
-    UpdateDeviceMetadataResponse,
+    UpdateDeviceMetadataResponse, WorkerLlmInferChunk, WorkerLlmInferRequest,
+    WorkerLlmInferResponse,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,7 +42,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream};
-use tonic::{Request, Response, Status};
+use tonic::transport::Endpoint;
+use tonic::{Code, Request, Response, Status};
+
+/// Longest a worker may take to answer one inference call. Workers cap generation
+/// at their own request timeout, which is shorter than this.
+const WORKER_INFER_TIMEOUT: Duration = Duration::from_secs(330);
+const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lifetime of the token that authorizes one inference call.
+const WORKER_TOKEN_TTL_SECONDS: u64 = 120;
+/// A worker whose model status is older than this is not routed to. Workers
+/// re-report every 30 seconds.
+const MODEL_STATUS_FRESHNESS_SECONDS: i32 = 90;
+/// Most workers one request is tried on before Nodepool gives up.
+const MAX_DISPATCH_ATTEMPTS: usize = 3;
+/// How long a request waits for a free worker before it is told every worker is busy.
+const BUSY_WAIT: Duration = Duration::from_secs(20);
+/// How often a waiting request checks again for a free worker.
+const BUSY_POLL: Duration = Duration::from_millis(250);
+/// How long a seed announce stays live without a new announce. Workers announce every minute.
+const SWARM_ANNOUNCE_TTL: Duration = Duration::from_secs(180);
+/// Round-trip time assumed for a Worker until one has been measured, in milliseconds.
+const DEFAULT_RTT_MS: f64 = 50.0;
+/// Token rate assumed for a Worker until one has been measured, in tokens per second.
+const DEFAULT_TOKENS_PER_SEC: f64 = 15.0;
+/// Weight of the newest sample in the running averages of round-trip time and token rate.
+const SAMPLE_WEIGHT: f64 = 0.3;
 
 // =============================================================================
 // Trust Tiers, Hybrid Overflow & Tier 2 Confidential TEE Interface
@@ -496,7 +530,9 @@ fn reconstruct_block_quota(input_available: u64, output_available: u64) -> Block
         return quota;
     }
     let synthetic = ModelEntry {
+        artifact_format: hivemind_model_catalog::ArtifactFormat::Gguf,
         model_id: "rehydrate".into(),
+        family: "rehydrate".into(),
         display_name: "Rehydrate".into(),
         quantization: "Q4_K_M".into(),
         context_length: 2,
@@ -567,10 +603,17 @@ pub struct WorkerModelCandidate {
     pub lan_endpoint: String,
     pub rtt_ms: f64,
     pub active_load: f64,
+    /// Requests the Worker runs at once for this model.
+    pub max_concurrent: u32,
     pub tokens_per_sec: f64,
     pub cost_cpt_per_million: i64,
     pub reputation_weight: f64,
     pub paused: bool,
+    /// The backend module the Worker runs the model with, and the GGUF quantization of the model file.
+    pub backend_id: String,
+    pub quantization: String,
+    /// The most output a request may ask for on this Worker. Zero when the Worker did not report one.
+    pub max_output_tokens: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -579,6 +622,7 @@ pub struct RoutingCriteria {
     pub requester_lan_subnet: Option<String>,
     pub route_mode: String, // "auto", "manual", "single", "distributed"
     pub target_worker_id: Option<String>,
+    pub target_worker_ids: Vec<String>,
     pub device_tag: Option<String>,
     pub hardware_type: Option<String>, // "cpu", "gpu", "npu"
     pub own_devices_only: bool,
@@ -616,32 +660,42 @@ pub fn rank_inference_candidates(
         || criteria.overflow_policy == OverflowPolicy::StrictPrivate
         || criteria.requested_trust_tier == Some(TrustTier::Tier0Private);
 
+    let allowed_workers: HashSet<&str> = criteria
+        .target_worker_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .chain(
+            criteria
+                .target_worker_ids
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+        .collect();
+
     let filter_base = |c: &&WorkerModelCandidate| -> bool {
         if c.paused || c.state != "loaded" || c.reputation_weight <= 0.0 {
             return false;
         }
-        // Public pool nodes must be seeding-eligible; owner's own Tier 0 devices
-        // are always allowed for private mesh inference.
-        let is_own = c.owner.eq_ignore_ascii_case(&criteria.requester_owner);
-        if !is_own && !c.seeding_eligible {
+        // A Worker serves a model only while it seeds the model's file on the swarm, so its copy can be checked
+        // and fetched by peers. This holds for the owner's own devices too.
+        if !c.seeding_eligible {
             return false;
         }
+        let is_own = c.owner.eq_ignore_ascii_case(&criteria.requester_owner);
         if strict_private && !is_own {
             return false;
         }
-        if criteria.requested_trust_tier == Some(TrustTier::Tier2ConfidentialTee)
-            && c.trust_tier != TrustTier::Tier2ConfidentialTee
-        {
+        // No confidential-computing attestation exists yet, so no Worker can be shown to meet tier 2. Refuse the
+        // request rather than trust a Worker's own label.
+        if criteria.requested_trust_tier == Some(TrustTier::Tier2ConfidentialTee) {
             return false;
         }
-        if let Some(target) = criteria
-            .target_worker_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            if c.worker_id != target.trim() {
-                return false;
-            }
+        if !allowed_workers.is_empty() && !allowed_workers.contains(c.worker_id.as_str()) {
+            return false;
         }
         if let Some(tag) = criteria
             .device_tag
@@ -748,12 +802,22 @@ where
 // Nodepool Authenticated ModelSwarmTrackerService
 // =============================================================================
 
+/// What one announce says about the peer that sent it.
+pub(crate) struct AnnounceReport {
+    pub(crate) meta: PeerMeta,
+    pub(crate) addr: SocketAddr,
+    pub(crate) bytes_left: u64,
+    pub(crate) stopped: bool,
+}
+
+/// Who announced one peer. Answers name the owner and Worker, and same-owner LAN peers are preferred.
 #[derive(Debug, Clone)]
-struct PeerMeta {
+pub(crate) struct PeerMeta {
     worker_id: String,
     owner: String,
     lan_addr: String,
-    is_seed: bool,
+    /// When the peer last announced. The registry drops the peer's address after the TTL.
+    seen: Instant,
 }
 
 fn worker_peer_id(worker_id: &str) -> [u8; 20] {
@@ -763,28 +827,166 @@ fn worker_peer_id(worker_id: &str) -> [u8; 20] {
     id
 }
 
+/// The swarm tracker, shared by the tracker service and the inference router. It holds the live peers and what each
+/// one announced, and the infohashes it accepts announces for: the ones the signed catalog names. Until a catalog is
+/// known it accepts nothing.
+#[derive(Clone)]
+pub struct SwarmTracker {
+    inner: Arc<Mutex<TrackerState>>,
+}
+
+struct TrackerState {
+    registry: SwarmRegistry,
+    /// Who announced each (infohash, peer id).
+    peers: HashMap<([u8; 20], [u8; 20]), PeerMeta>,
+    allowed: HashSet<[u8; 20]>,
+}
+
+impl Default for SwarmTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SwarmTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(TrackerState {
+                registry: SwarmRegistry::new(SWARM_ANNOUNCE_TTL),
+                peers: HashMap::new(),
+                allowed: HashSet::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TrackerState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replaces the accepted infohashes with the ones `hex_list` names. An empty list accepts nothing.
+    pub fn allow(&self, hex_list: &[String]) {
+        let allowed: HashSet<[u8; 20]> = hex_list
+            .iter()
+            .filter_map(|value| parse_infohash_hex(value).ok())
+            .collect();
+        self.lock().allowed = allowed;
+    }
+
+    /// Whether a catalog has been loaded, so that announces are accepted at all.
+    #[must_use]
+    pub fn has_catalog(&self) -> bool {
+        !self.lock().allowed.is_empty()
+    }
+
+    /// Records one announce, or removes the peer when it stopped. Returns whether the peer is now a live seed.
+    pub(crate) fn announce(
+        &self,
+        infohash: [u8; 20],
+        peer_id: [u8; 20],
+        report: AnnounceReport,
+        now: Instant,
+    ) -> Result<bool, Status> {
+        let mut state = self.lock();
+        if !state.allowed.contains(&infohash) {
+            return Err(Status::permission_denied(
+                "infohash is not part of the signed model catalog",
+            ));
+        }
+        state.registry.expire(now);
+        if report.stopped {
+            state.registry.remove(&infohash, &peer_id);
+            state.peers.remove(&(infohash, peer_id));
+            return Ok(false);
+        }
+        state
+            .registry
+            .announce(infohash, peer_id, report.addr, report.bytes_left, now)
+            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
+        state.peers.insert((infohash, peer_id), report.meta);
+        Ok(state.registry.is_live_seed(&infohash, &peer_id, now))
+    }
+
+    /// Whether `worker_id` is a live seed of the file with `infohash`.
+    #[must_use]
+    pub fn is_live_seed(&self, infohash: &[u8; 20], worker_id: &str, now: Instant) -> bool {
+        self.lock()
+            .registry
+            .is_live_seed(infohash, &worker_peer_id(worker_id), now)
+    }
+
+    /// The live peers for `infohash`, leaving out `requester`. Same-owner LAN peers come first, then seeds.
+    pub fn peers(
+        &self,
+        infohash: &[u8; 20],
+        requester: Option<&[u8; 20]>,
+        requester_owner: &str,
+        requester_lan: &str,
+        limit: usize,
+        now: Instant,
+    ) -> Vec<SwarmPeerInfo> {
+        let state = self.lock();
+        let mut list: Vec<SwarmPeerInfo> = state
+            .registry
+            .live_peers(infohash, requester, now, limit, false)
+            .into_iter()
+            .filter_map(|entry| {
+                let meta = state.peers.get(&(*infohash, entry.peer_id))?;
+                let same_owner_lan = meta.owner.eq_ignore_ascii_case(requester_owner)
+                    && !meta.lan_addr.is_empty()
+                    && (requester_lan.is_empty()
+                        || same_private_lan_subnet(requester_lan, &meta.lan_addr));
+                Some(SwarmPeerInfo {
+                    worker_id: meta.worker_id.clone(),
+                    peer_addr: entry.addr.to_string(),
+                    lan_addr: meta.lan_addr.clone(),
+                    is_seed: entry.seed,
+                    same_owner_lan,
+                })
+            })
+            .collect();
+        list.sort_by_key(|peer| (!peer.same_owner_lan, !peer.is_seed));
+        list
+    }
+
+    /// Drops the metadata of peers whose announces expired.
+    pub fn expire(&self, now: Instant) {
+        let mut state = self.lock();
+        state.registry.expire(now);
+        state
+            .peers
+            .retain(|_, meta| now.saturating_duration_since(meta.seen) <= SWARM_ANNOUNCE_TTL);
+    }
+}
+
 pub struct GrpcModelSwarmTrackerService {
     state: Arc<NodepoolState>,
-    registry: Arc<Mutex<SwarmRegistry>>,
-    peer_meta: Arc<Mutex<HashMap<SocketAddr, PeerMeta>>>,
-    allowed_infohashes: Arc<Mutex<HashSet<[u8; 20]>>>,
+    db_pool: PgPool,
+    tracker: SwarmTracker,
 }
 
 impl GrpcModelSwarmTrackerService {
     #[must_use]
-    pub fn new(state: Arc<NodepoolState>) -> Self {
+    pub fn new(state: Arc<NodepoolState>, db_pool: PgPool, tracker: SwarmTracker) -> Self {
         Self {
             state,
-            registry: Arc::new(Mutex::new(SwarmRegistry::new(Duration::from_secs(180)))),
-            peer_meta: Arc::new(Mutex::new(HashMap::new())),
-            allowed_infohashes: Arc::new(Mutex::new(HashSet::new())),
+            db_pool,
+            tracker,
         }
     }
 
-    pub fn allow_infohash(&self, infohash: [u8; 20]) {
-        if let Ok(mut set) = self.allowed_infohashes.lock() {
-            set.insert(infohash);
+    /// Makes sure the tracker knows the signed catalog's infohashes. After a restart Nodepool has none until the
+    /// latest published catalog is read back from the database.
+    async fn ensure_catalog(&self) -> Result<(), Status> {
+        if self.tracker.has_catalog() {
+            return Ok(());
         }
+        if let Some((_, _, _, catalog)) = load_latest_catalog_from(&self.db_pool).await? {
+            self.tracker.allow(&catalog.swarm_infohashes());
+        }
+        Ok(())
     }
 
     async fn authenticate_worker(&self, token: &str, worker_id: &str) -> Result<String, Status> {
@@ -832,47 +1034,31 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
             .peer_addr
             .parse()
             .map_err(|_| Status::invalid_argument("peer_addr must be host:port"))?;
-
-        // If catalog infohashes are registered, enforce catalog membership.
-        if let Ok(allowed) = self.allowed_infohashes.lock() {
-            if !allowed.is_empty() && !allowed.contains(&infohash) {
-                return Err(Status::permission_denied(
-                    "infohash is not part of the signed model catalog",
-                ));
-            }
-        }
+        // Nothing is accepted before a catalog is known, and only the catalog's infohashes are accepted after.
+        self.ensure_catalog().await?;
 
         let now = Instant::now();
         let peer_id = worker_peer_id(&req.worker_id);
-        let seeding_eligible = !req.stopped && req.bytes_left == 0;
-        {
-            let mut reg = self
-                .registry
-                .lock()
-                .map_err(|_| Status::internal("tracker lock poisoned"))?;
-            reg.expire(now);
-            if !req.stopped {
-                reg.announce(infohash, peer_id, peer_addr, req.bytes_left, now)
-                    .map_err(|e| Status::resource_exhausted(e.to_string()))?;
-            }
-        }
-        if let Ok(mut meta) = self.peer_meta.lock() {
-            if req.stopped {
-                meta.remove(&peer_addr);
-            } else {
-                meta.insert(
-                    peer_addr,
-                    PeerMeta {
-                        worker_id: req.worker_id.clone(),
-                        owner: owner.clone(),
-                        lan_addr: req.lan_addr.clone(),
-                        is_seed: seeding_eligible,
-                    },
-                );
-            }
-        }
-
-        let peers = self.collect_peers(&infohash, Some(peer_id), &owner, &req.lan_addr, 32)?;
+        let meta = PeerMeta {
+            worker_id: req.worker_id.clone(),
+            owner: owner.clone(),
+            lan_addr: req.lan_addr.clone(),
+            seen: now,
+        };
+        let seeding_eligible = self.tracker.announce(
+            infohash,
+            peer_id,
+            AnnounceReport {
+                meta,
+                addr: peer_addr,
+                bytes_left: req.bytes_left,
+                stopped: req.stopped,
+            },
+            now,
+        )?;
+        let peers = self
+            .tracker
+            .peers(&infohash, Some(&peer_id), &owner, &req.lan_addr, 32, now);
         Ok(Response::new(AnnounceModelPeerResponse {
             success: true,
             status_message: "announced".into(),
@@ -888,8 +1074,17 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
         let req = request.into_inner();
         let owner = self.authenticate_worker(&req.token, &req.worker_id).await?;
         let infohash = parse_infohash_hex(&req.infohash)?;
+        self.ensure_catalog().await?;
         let limit = (req.limit as usize).clamp(1, 64);
-        let peers = self.collect_peers(&infohash, None, &owner, "", limit)?;
+        let requester = worker_peer_id(&req.worker_id);
+        let peers = self.tracker.peers(
+            &infohash,
+            Some(&requester),
+            &owner,
+            "",
+            limit,
+            Instant::now(),
+        );
         Ok(Response::new(GetModelPeersResponse {
             success: true,
             status_message: "ok".into(),
@@ -898,63 +1093,522 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
     }
 }
 
-impl GrpcModelSwarmTrackerService {
-    fn collect_peers(
-        &self,
-        infohash: &[u8; 20],
-        exclude_peer_id: Option<[u8; 20]>,
-        requester_owner: &str,
-        requester_lan: &str,
-        limit: usize,
-    ) -> Result<Vec<SwarmPeerInfo>, Status> {
-        let raw_peers = {
-            let reg = self
-                .registry
-                .lock()
-                .map_err(|_| Status::internal("tracker lock poisoned"))?;
-            reg.peers(infohash, exclude_peer_id.as_ref(), Instant::now(), limit)
-        };
-        let meta = self
-            .peer_meta
-            .lock()
-            .map_err(|_| Status::internal("peer meta lock poisoned"))?;
-
-        let mut list: Vec<SwarmPeerInfo> = raw_peers
-            .into_iter()
-            .filter_map(|addr| {
-                let pm = meta.get(&addr)?;
-                let same_owner_lan = pm.owner.eq_ignore_ascii_case(requester_owner)
-                    && !pm.lan_addr.is_empty()
-                    && (requester_lan.is_empty()
-                        || same_private_lan_subnet(requester_lan, &pm.lan_addr));
-                Some(SwarmPeerInfo {
-                    worker_id: pm.worker_id.clone(),
-                    peer_addr: addr.to_string(),
-                    lan_addr: pm.lan_addr.clone(),
-                    is_seed: pm.is_seed,
-                    same_owner_lan,
-                })
-            })
-            .collect();
-        // Sort same-owner LAN direct peers first, then seeds.
-        list.sort_by_key(|p| (!p.same_owner_lan, !p.is_seed));
-        Ok(list)
-    }
-}
-
 // =============================================================================
 // Nodepool GrpcLlmInferenceService
 // =============================================================================
 
+/// Requests Nodepool is running, per (worker, model). The concurrency limit is per model on a Worker, so a
+/// busy model does not hold back another model on the same Worker. Clones of the service share one table.
+#[derive(Clone, Default)]
+struct InFlight(Arc<Mutex<HashMap<(String, String), u32>>>);
+
+impl InFlight {
+    fn count(&self, worker_id: &str, model_id: &str) -> u32 {
+        let key = (worker_id.to_owned(), model_id.to_owned());
+        self.0
+            .lock()
+            .map(|table| table.get(&key).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Takes one slot on the worker's model when fewer than `max_concurrent` requests run there. The check and the
+    /// count share one lock, so two dispatches cannot both take the last slot. The slot is released when the
+    /// returned guard drops.
+    fn try_begin(
+        &self,
+        worker_id: &str,
+        model_id: &str,
+        max_concurrent: u32,
+    ) -> Option<InFlightGuard> {
+        let key = (worker_id.to_owned(), model_id.to_owned());
+        let mut table = self.0.lock().ok()?;
+        let running = table.get(&key).copied().unwrap_or(0);
+        if !has_free_slot(running, max_concurrent) {
+            return None;
+        }
+        *table.entry(key.clone()).or_insert(0) += 1;
+        Some(InFlightGuard {
+            table: self.clone(),
+            key,
+        })
+    }
+}
+
+/// Releases one request's count on its worker and model when the dispatch ends, however it ends.
+struct InFlightGuard {
+    table: InFlight,
+    key: (String, String),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.table.0.lock() {
+            let remaining = match table.get_mut(&self.key) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count
+                }
+                None => 0,
+            };
+            if remaining == 0 {
+                table.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct GrpcLlmInferenceService {
+    in_flight: InFlight,
     state: Arc<NodepoolState>,
     db_pool: PgPool,
+    /// Hex Ed25519 key that every published catalog must verify against.
+    catalog_public_key_hex: Option<String>,
+    /// The swarm tracker, shared with the tracker service. A Worker serves a model only while it seeds the model.
+    tracker: SwarmTracker,
+    /// Reputation of each Worker, from its completed and dropped requests. Shared by the clones.
+    reputation: Arc<Mutex<NodeReputationTracker>>,
+    /// Round-trip times and token rates measured on dispatch. Shared by the clones.
+    perf: Arc<Mutex<PerfTable>>,
+}
+
+/// What Nodepool measured about each Worker, in place of what a Worker reports about itself.
+#[derive(Default)]
+struct PerfTable {
+    rtt_ms: HashMap<String, f64>,
+    tokens_per_sec: HashMap<(String, String), f64>,
+}
+
+/// The output limit one Worker imposes on a request: the caller's limit, held to the Worker's own when it reported
+/// one. A Worker that reported no limit (zero) leaves the caller's limit as it is.
+fn target_output_limit(requested: u32, worker_limit: u32) -> u32 {
+    if worker_limit == 0 {
+        requested
+    } else {
+        requested.min(worker_limit)
+    }
+}
+
+/// Blends a new sample into a running average. The first sample is taken as it is.
+fn blend(current: Option<f64>, sample: f64) -> f64 {
+    match current {
+        Some(previous) => previous * (1.0 - SAMPLE_WEIGHT) + sample * SAMPLE_WEIGHT,
+        None => sample,
+    }
 }
 
 impl GrpcLlmInferenceService {
     #[must_use]
     pub fn new(state: Arc<NodepoolState>, db_pool: PgPool) -> Self {
-        Self { state, db_pool }
+        Self {
+            state,
+            db_pool,
+            catalog_public_key_hex: None,
+            in_flight: InFlight::default(),
+            tracker: SwarmTracker::new(),
+            reputation: Arc::new(Mutex::new(NodeReputationTracker::new(
+                ReputationPolicy::default(),
+            ))),
+            perf: Arc::new(Mutex::new(PerfTable::default())),
+        }
+    }
+
+    /// Uses `tracker` for seed status, so the tracker service and the router see the same announces.
+    #[must_use]
+    pub fn with_swarm_tracker(mut self, tracker: SwarmTracker) -> Self {
+        self.tracker = tracker;
+        self
+    }
+
+    /// Sets the key that catalogs must verify against before they are stored.
+    /// Without it, publishing is refused.
+    #[must_use]
+    pub fn with_catalog_public_key_hex(mut self, public_key_hex: Option<String>) -> Self {
+        self.catalog_public_key_hex = public_key_hex
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty());
+        self
+    }
+
+    /// Records a completed request: the token rate the Worker reached for the model, and the completion for the
+    /// Worker's reputation.
+    fn record_completion(
+        &self,
+        candidate: &WorkerModelCandidate,
+        completion_tokens: u32,
+        elapsed: Duration,
+    ) {
+        let seconds = elapsed.as_secs_f64().max(1e-3);
+        let tokens_per_sec = f64::from(completion_tokens) / seconds;
+        if let Ok(mut perf) = self.perf.lock() {
+            let key = (candidate.worker_id.clone(), candidate.model_id.clone());
+            let blended = blend(perf.tokens_per_sec.get(&key).copied(), tokens_per_sec);
+            perf.tokens_per_sec.insert(key, blended);
+        }
+        if let Ok(mut reputation) = self.reputation.lock() {
+            reputation.record_completion(&candidate.worker_id, seconds * 1000.0, tokens_per_sec);
+        }
+    }
+
+    /// Records the time a Worker took to accept a connection from Nodepool.
+    fn record_rtt(&self, worker_id: &str, rtt: Duration) {
+        if let Ok(mut perf) = self.perf.lock() {
+            let blended = blend(
+                perf.rtt_ms.get(worker_id).copied(),
+                rtt.as_secs_f64() * 1000.0,
+            );
+            perf.rtt_ms.insert(worker_id.to_owned(), blended);
+        }
+    }
+
+    /// Records a request a Worker could not serve, for its reputation.
+    fn record_drop(&self, worker_id: &str) {
+        if let Ok(mut reputation) = self.reputation.lock() {
+            reputation.record_drop(worker_id);
+        }
+    }
+
+    /// The caller must own the worker, and the worker must be enrolled on Nodepool.
+    async fn authenticate_enrolled_worker(
+        &self,
+        token: &str,
+        worker_id: &str,
+    ) -> Result<(String, WorkerNode), Status> {
+        let owner = self.authenticate_user(token).await?;
+        let worker = self
+            .state
+            .node_manager
+            .get_worker(worker_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::permission_denied("worker is not enrolled on Nodepool"))?;
+        if !worker.username.eq_ignore_ascii_case(&owner) {
+            return Err(Status::permission_denied(
+                "worker_id does not belong to authenticated account",
+            ));
+        }
+        Ok((owner, worker))
+    }
+
+    /// Picks the best worker that is not in `skip` and takes one of its slots in the same
+    /// step, so two dispatches cannot both take the last slot. Waits up to BUSY_WAIT while
+    /// every eligible worker is busy.
+    async fn acquire_target(
+        &self,
+        model: &ModelEntry,
+        criteria: &RoutingCriteria,
+        skip: &[String],
+    ) -> Result<(DispatchTarget, InFlightGuard), Status> {
+        let deadline = Instant::now() + BUSY_WAIT;
+        loop {
+            let candidates = self.load_candidates_for_model(model).await?;
+            let policy = self.state.node_manager.worker_address_policy();
+            let mut busy = 0usize;
+            for (candidate, lan_direct) in rank_inference_candidates(&candidates, criteria) {
+                if skip.contains(&candidate.worker_id) {
+                    continue;
+                }
+                let Some(worker) = self
+                    .state
+                    .node_manager
+                    .get_worker(&candidate.worker_id)
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                else {
+                    tracing::warn!(
+                        worker_id = %candidate.worker_id,
+                        "skipping a Worker that is no longer enrolled"
+                    );
+                    continue;
+                };
+                if let Err(reason) = policy.check(&worker.ip) {
+                    tracing::warn!(
+                        worker_id = %worker.worker_id,
+                        %reason,
+                        "skipping a Worker whose address Nodepool may not dial"
+                    );
+                    continue;
+                }
+                match self.in_flight.try_begin(
+                    &candidate.worker_id,
+                    &candidate.model_id,
+                    candidate.max_concurrent,
+                ) {
+                    Some(slot) => {
+                        let target = DispatchTarget {
+                            candidate,
+                            lan_direct,
+                            worker,
+                        };
+                        return Ok((target, slot));
+                    }
+                    None => busy += 1,
+                }
+            }
+            if busy == 0 {
+                return Err(Status::unavailable("no eligible worker online for model"));
+            }
+            if Instant::now() >= deadline {
+                return Err(Status::unavailable(
+                    "all eligible workers are busy; try again shortly",
+                ));
+            }
+            tokio::time::sleep(BUSY_POLL).await;
+        }
+    }
+
+    /// The caller's routing criteria, the model, the request id, and the clamped token limit.
+    async fn plan_request(
+        &self,
+        owner: &str,
+        req: &LlmInferRequest,
+    ) -> Result<(ModelEntry, RoutingCriteria, String, u32), Status> {
+        let (_, _, _, catalog) = self
+            .load_latest_catalog()
+            .await?
+            .ok_or_else(|| Status::failed_precondition("no model catalog published"))?;
+        let model = catalog
+            .model(&req.model_id)
+            .map_err(|e| Status::not_found(e.to_string()))?
+            .clone();
+        let criteria = routing_criteria(owner, req.routing.clone().unwrap_or_default());
+        // Only single-Worker execution exists. Accepting "distributed" and running it as single would hide that.
+        if criteria.route_mode == "distributed" {
+            return Err(Status::failed_precondition(
+                "distributed execution is not available yet; use route_mode \"auto\" or \"single\"",
+            ));
+        }
+        let request_id = if req.request_id.trim().is_empty() {
+            format!("llm-{}", uuid::Uuid::new_v4())
+        } else {
+            req.request_id.clone()
+        };
+        let max_tokens = req
+            .max_tokens
+            .clamp(1, model.context_length.saturating_sub(1).max(1));
+        Ok((model, criteria, request_id, max_tokens))
+    }
+
+    /// Signs the token that authorizes one call for `request_id` on the worker `worker_id`.
+    fn sign_worker_token(
+        &self,
+        owner: &str,
+        worker_id: &str,
+        request_id: &str,
+    ) -> Result<String, Status> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| Status::internal(format!("system clock is before 1970: {e}")))?
+            .as_secs();
+        let exp = usize::try_from(now + WORKER_TOKEN_TTL_SECONDS)
+            .map_err(|_| Status::internal("token expiry does not fit"))?;
+        let iat = usize::try_from(now).map_err(|_| Status::internal("token time does not fit"))?;
+        WorkerExecutionSigner::from_pem(&self.state.worker_execution_private_key_pem)
+            .map_err(|e| Status::internal(format!("worker execution signer is unavailable: {e}")))?
+            .encode_claims(&Claims {
+                sub: owner.to_owned(),
+                user_id: owner.to_owned(),
+                role: Some(WORKER_EXECUTION_ROLE.to_owned()),
+                task_id: Some(llm_infer_task_id(request_id)),
+                worker_id: Some(worker_id.to_owned()),
+                exp,
+                iat,
+            })
+            .map_err(|e| Status::internal(format!("could not sign the worker token: {e}")))
+    }
+
+    /// Opens the streaming inference call on the worker. Returns once the worker accepts it.
+    async fn open_worker_stream(
+        &self,
+        owner: &str,
+        worker: &WorkerNode,
+        request_id: &str,
+        model_id: &str,
+        req: &LlmInferRequest,
+        max_tokens: u32,
+    ) -> Result<tonic::Streaming<WorkerLlmInferChunk>, Status> {
+        let token = self.sign_worker_token(owner, &worker.worker_id, request_id)?;
+        let connecting = Instant::now();
+        let channel = connect_worker(&worker.ip).await?;
+        self.record_rtt(&worker.worker_id, connecting.elapsed());
+        let call = worker_call(token, request_id, model_id, req, max_tokens);
+        match tokio::time::timeout(
+            WORKER_CONNECT_TIMEOUT,
+            WorkerLlmServiceClient::new(channel).infer_stream(call),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::deadline_exceeded(
+                "worker did not start the stream in time",
+            )),
+        }
+    }
+
+    /// Runs a streamed request. It tries workers in turn and moves on only while no text has
+    /// reached the user. Each attempt settles its own admission exactly once.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_attempts(
+        &self,
+        owner: String,
+        criteria: RoutingCriteria,
+        model: ModelEntry,
+        req: LlmInferRequest,
+        request_id: String,
+        max_tokens: u32,
+        first: (DispatchTarget, InFlightGuard),
+        tx: mpsc::Sender<Result<LlmInferChunk, Status>>,
+    ) {
+        let mut tried: Vec<String> = Vec::new();
+        let mut last_error: Option<Status> = None;
+        let mut first = Some(first);
+        for attempt in 0..MAX_DISPATCH_ATTEMPTS {
+            let (target, _slot) = match first.take() {
+                Some(taken) => taken,
+                None => match self.acquire_target(&model, &criteria, &tried).await {
+                    Ok(taken) => taken,
+                    Err(status) => {
+                        let _ = tx.send(Err(last_error.unwrap_or(status))).await;
+                        return;
+                    }
+                },
+            };
+            tried.push(target.candidate.worker_id.clone());
+            let attempt_id = attempt_request_id(&request_id, attempt);
+            let tier = effective_tier(&owner, &target);
+            let attempt_max = target_output_limit(max_tokens, target.candidate.max_output_tokens);
+            let admitted = match admit_llm_request_tx(
+                &self.db_pool,
+                &attempt_id,
+                &owner,
+                &model,
+                attempt_max,
+                &target.candidate.worker_id,
+                &target.candidate.owner,
+                &criteria.route_mode,
+                tier,
+                "single",
+            )
+            .await
+            {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    let _ = tx.send(Err(admission_status(&error))).await;
+                    return;
+                }
+            };
+            let template = LlmInferChunk {
+                request_id: request_id.clone(),
+                model_id: model.model_id.clone(),
+                worker_id: target.candidate.worker_id.clone(),
+                worker_chain: vec![target.candidate.worker_id.clone()],
+                execution_mode: "single".to_owned(),
+                trust_tier: tier.as_str().to_owned(),
+                data_privacy: tier.privacy_disclosure_header().to_owned(),
+                lan_direct: target.lan_direct,
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let end = match self
+                .open_worker_stream(
+                    &owner,
+                    &target.worker,
+                    &request_id,
+                    &model.model_id,
+                    &req,
+                    attempt_max,
+                )
+                .await
+            {
+                Ok(stream) => relay_worker_stream(stream, &template, &tx).await,
+                Err(status) => StreamEnd::FailedBeforeOutput(status),
+            };
+            match end {
+                StreamEnd::Finished {
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason,
+                } => {
+                    self.record_completion(&target.candidate, completion_tokens, started.elapsed());
+                    if let Err(status) = settle_delivered_request(
+                        &self.db_pool,
+                        &attempt_id,
+                        u64::from(prompt_tokens),
+                        u64::from(completion_tokens),
+                        admitted.charged_cpt,
+                    )
+                    .await
+                    {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                    let _ = tx
+                        .send(Ok(LlmInferChunk {
+                            delta_content: String::new(),
+                            done: true,
+                            finish_reason: if finish_reason.is_empty() {
+                                "stop".to_owned()
+                            } else {
+                                finish_reason
+                            },
+                            prompt_tokens,
+                            completion_tokens,
+                            charged_cpt: admitted.charged_cpt,
+                            ..template
+                        }))
+                        .await;
+                    return;
+                }
+                StreamEnd::FailedBeforeOutput(status) => {
+                    refund_failed_request(&self.db_pool, &attempt_id, "worker_failed").await;
+                    if !worker_unable_to_serve(&status) {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                    self.record_drop(&target.candidate.worker_id);
+                    last_error = Some(status);
+                }
+                StreamEnd::Broken(status) => {
+                    settle_with_reservation(&self.db_pool, &attempt_id, &admitted).await;
+                    let _ = tx.send(Err(status)).await;
+                    return;
+                }
+            }
+        }
+        let status = last_error
+            .unwrap_or_else(|| Status::unavailable("no eligible worker online for model"));
+        let _ = tx.send(Err(status)).await;
+    }
+
+    /// Sends one inference call to the worker that hosts the model. The token is
+    /// bound to this request and this worker, and expires quickly.
+    async fn dispatch_to_worker(
+        &self,
+        owner: &str,
+        worker: &WorkerNode,
+        request_id: &str,
+        model_id: &str,
+        req: &LlmInferRequest,
+        max_tokens: u32,
+    ) -> Result<WorkerLlmInferResponse, Status> {
+        let token = self.sign_worker_token(owner, &worker.worker_id, request_id)?;
+        let connecting = Instant::now();
+        let channel = connect_worker(&worker.ip).await?;
+        self.record_rtt(&worker.worker_id, connecting.elapsed());
+        let call = worker_call(token, request_id, model_id, req, max_tokens);
+        match tokio::time::timeout(
+            WORKER_INFER_TIMEOUT,
+            WorkerLlmServiceClient::new(channel).infer(call),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::deadline_exceeded(
+                "worker did not finish the request in time",
+            )),
+        }
     }
 
     async fn authenticate_user(&self, token: &str) -> Result<String, Status> {
@@ -968,84 +1622,956 @@ impl GrpcLlmInferenceService {
     }
 
     async fn load_latest_catalog(&self) -> Result<Option<(u64, Vec<u8>, String, Catalog)>, Status> {
-        let row = sqlx::query(
-            "SELECT generation, catalog_json, signature_hex
-             FROM llm_model_catalogs
-             ORDER BY generation DESC
-             LIMIT 1",
-        )
-        .fetch_optional(&self.db_pool)
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let generation = row.get::<i64, _>("generation") as u64;
-        let bytes: Vec<u8> = row.get("catalog_json");
-        let sig: String = row.get("signature_hex");
-        let parsed: Catalog = serde_json::from_slice(&bytes)
-            .map_err(|e| Status::internal(format!("corrupt stored catalog: {e}")))?;
-        Ok(Some((generation, bytes, sig, parsed)))
+        let loaded = load_latest_catalog_from(&self.db_pool).await?;
+        // The swarm tracker accepts announces only for the infohashes of the catalog in force.
+        if let Some((_, _, _, catalog)) = &loaded {
+            self.tracker.allow(&catalog.swarm_infohashes());
+        }
+        Ok(loaded)
     }
 
+    /// The Workers that can serve `model` now: fresh reports of the model as loaded. Each candidate's seed status
+    /// comes from the swarm tracker, its round-trip time and token rate from what Nodepool measured, and its
+    /// reputation from the reputation tracker. What a Worker reports about itself is not used for any of those.
     async fn load_candidates_for_model(
         &self,
-        model_id: &str,
-        cost_cpt_per_million: i64,
+        model: &ModelEntry,
     ) -> Result<Vec<WorkerModelCandidate>, Status> {
         let rows = sqlx::query(
-            "SELECT wm.worker_id, wm.owner, wm.model_id, wm.state, wm.seeding_eligible,
-                    wm.hardware_type, wm.trust_tier, wm.lan_endpoint, wm.rtt_ms, wm.tokens_per_sec,
+            "SELECT wm.worker_id, wm.owner, wm.model_id, wm.state,
+                    wm.hardware_type, wm.trust_tier, wm.lan_endpoint, wm.max_concurrent,
+                    wm.backend_id, wm.quantization, wm.max_output_tokens,
                     COALESCE(dm.tags_json, '[]') AS tags_json,
                     COALESCE(dm.paused, FALSE) AS paused
              FROM llm_worker_models wm
              LEFT JOIN worker_device_metadata dm ON dm.worker_id = wm.worker_id
-             WHERE wm.model_id = $1 AND wm.state = 'loaded'",
+             WHERE wm.model_id = $1 AND wm.state = 'loaded'
+               AND wm.updated_at > NOW() - ($2::int * INTERVAL '1 second')",
         )
-        .bind(model_id)
+        .bind(&model.model_id)
+        .bind(MODEL_STATUS_FRESHNESS_SECONDS)
         .fetch_all(&self.db_pool)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
 
+        let infohash = parse_infohash_hex(&model.swarm.infohash).ok();
+        let now = Instant::now();
+        let perf = self
+            .perf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reputation = self
+            .reputation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(rows
             .into_iter()
             .map(|r| {
                 let tags_json: String = r.get("tags_json");
                 let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                 let tier_str: String = r.get("trust_tier");
+                let worker_id: String = r.get("worker_id");
+                let in_flight = self.in_flight.count(&worker_id, &model.model_id);
+                let max_concurrent = u32::try_from(r.get::<i32, _>("max_concurrent"))
+                    .unwrap_or(1)
+                    .max(1);
+                let seeding_eligible =
+                    infohash.is_some_and(|hash| self.tracker.is_live_seed(&hash, &worker_id, now));
+                let rtt_ms = perf
+                    .rtt_ms
+                    .get(&worker_id)
+                    .copied()
+                    .unwrap_or(DEFAULT_RTT_MS);
+                let tokens_per_sec = perf
+                    .tokens_per_sec
+                    .get(&(worker_id.clone(), model.model_id.clone()))
+                    .copied()
+                    .unwrap_or(DEFAULT_TOKENS_PER_SEC);
+                let max_output_tokens =
+                    u32::try_from(r.get::<i32, _>("max_output_tokens")).unwrap_or(0);
                 WorkerModelCandidate {
-                    worker_id: r.get("worker_id"),
+                    worker_id: worker_id.clone(),
                     owner: r.get("owner"),
                     model_id: r.get("model_id"),
                     state: r.get("state"),
-                    seeding_eligible: r.get("seeding_eligible"),
+                    seeding_eligible,
                     hardware_type: r.get("hardware_type"),
                     trust_tier: TrustTier::parse_str(&tier_str),
                     tags,
                     lan_endpoint: r.get("lan_endpoint"),
-                    rtt_ms: r.get("rtt_ms"),
-                    active_load: 0.1,
-                    tokens_per_sec: r.get("tokens_per_sec"),
-                    cost_cpt_per_million,
-                    reputation_weight: 0.9,
+                    rtt_ms,
+                    active_load: f64::from(in_flight) / f64::from(max_concurrent),
+                    max_concurrent,
+                    tokens_per_sec,
+                    cost_cpt_per_million: model.prices.output_cpt_per_million_tokens,
+                    reputation_weight: reputation.routing_weight(&worker_id),
                     paused: r.get("paused"),
+                    backend_id: r.get("backend_id"),
+                    quantization: r.get("quantization"),
+                    max_output_tokens,
                 }
             })
             .collect())
     }
 }
 
-fn estimate_prompt_tokens(req: &LlmInferRequest) -> u64 {
-    let chars: usize = if !req.messages.is_empty() {
-        req.messages
-            .iter()
-            .map(|m| m.role.len() + m.content.len() + 4)
-            .sum()
-    } else {
-        req.prompt.len()
+/// The latest published catalog, as it was stored after verification, or `None` when none was published yet.
+pub(crate) async fn load_latest_catalog_from(
+    pool: &PgPool,
+) -> Result<Option<(u64, Vec<u8>, String, Catalog)>, Status> {
+    let row = sqlx::query(
+        "SELECT generation, catalog_json, signature_hex
+         FROM llm_model_catalogs
+         ORDER BY generation DESC
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| Status::internal(e.to_string()))?;
+
+    let Some(row) = row else {
+        return Ok(None);
     };
-    ((chars / 4) as u64).max(1)
+    let generation = row.get::<i64, _>("generation") as u64;
+    let bytes: Vec<u8> = row.get("catalog_json");
+    let sig: String = row.get("signature_hex");
+    let parsed: Catalog = serde_json::from_slice(&bytes)
+        .map_err(|e| Status::internal(format!("corrupt stored catalog: {e}")))?;
+    Ok(Some((generation, bytes, sig, parsed)))
+}
+
+/// Verifies a catalog against the Nodepool catalog key before it is stored. The
+/// catalog sets the models, prices, and limits that billing and dispatch trust, so
+/// without a configured key nothing is published.
+fn verify_published_catalog(
+    public_key_hex: Option<&str>,
+    catalog_json: &[u8],
+    signature_hex: &str,
+) -> Result<Catalog, Status> {
+    let Some(public_key_hex) = public_key_hex else {
+        return Err(Status::failed_precondition(
+            "Nodepool has no LLM catalog signing key configured",
+        ));
+    };
+    let key = parse_public_key_hex(public_key_hex)
+        .map_err(|e| Status::internal(format!("configured LLM catalog key is invalid: {e}")))?;
+    Catalog::verify_and_parse(catalog_json, signature_hex, &key)
+        .map_err(|e| Status::invalid_argument(format!("catalog rejected: {e}")))
+}
+
+fn require_catalog_admin(owner: &str) -> Result<(), Status> {
+    require_catalog_admin_in(
+        &std::env::var("HIVEMIND_ADMIN_USERS").unwrap_or_default(),
+        owner,
+    )
+}
+
+/// The publishing rule over an explicit administrator list (the same list `is_admin` reads).
+fn require_catalog_admin_in(admins: &str, owner: &str) -> Result<(), Status> {
+    if crate::grpc::admin_list_contains(admins, owner) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "LLM model catalog publishing requires an administrator",
+        ))
+    }
+}
+
+/// A worker Nodepool may dispatch to, with the registration it was checked against.
+struct DispatchTarget {
+    candidate: WorkerModelCandidate,
+    lan_direct: bool,
+    worker: WorkerNode,
+}
+
+/// How one worker stream ended.
+enum StreamEnd {
+    /// The worker finished. The counts are final.
+    Finished {
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        finish_reason: String,
+    },
+    /// The worker failed before any text reached the user.
+    FailedBeforeOutput(Status),
+    /// The stream broke after text reached the user, or the user went away.
+    Broken(Status),
+}
+
+/// Forwards one worker stream to the user and reports how it ended.
+async fn relay_worker_stream(
+    mut stream: tonic::Streaming<WorkerLlmInferChunk>,
+    template: &LlmInferChunk,
+    tx: &mpsc::Sender<Result<LlmInferChunk, Status>>,
+) -> StreamEnd {
+    let mut delivered = false;
+    loop {
+        let next = match tokio::time::timeout(WORKER_INFER_TIMEOUT, stream.message()).await {
+            Ok(result) => result,
+            Err(_) => Err(Status::deadline_exceeded(
+                "worker went silent during the stream",
+            )),
+        };
+        match next {
+            Ok(Some(chunk)) if chunk.done => {
+                return StreamEnd::Finished {
+                    prompt_tokens: chunk.prompt_tokens,
+                    completion_tokens: chunk.completion_tokens,
+                    finish_reason: chunk.finish_reason,
+                };
+            }
+            Ok(Some(chunk)) => {
+                if chunk.delta_content.is_empty() {
+                    continue;
+                }
+                let piece = LlmInferChunk {
+                    delta_content: chunk.delta_content,
+                    ..template.clone()
+                };
+                if tx.send(Ok(piece)).await.is_err() {
+                    return StreamEnd::Broken(Status::cancelled(
+                        "the client went away during the stream",
+                    ));
+                }
+                delivered = true;
+            }
+            Ok(None) => {
+                let status = Status::unavailable("worker ended the stream without a final chunk");
+                return if delivered {
+                    StreamEnd::Broken(status)
+                } else {
+                    StreamEnd::FailedBeforeOutput(status)
+                };
+            }
+            Err(status) => {
+                return if delivered {
+                    StreamEnd::Broken(status)
+                } else {
+                    StreamEnd::FailedBeforeOutput(status)
+                };
+            }
+        }
+    }
+}
+
+/// A slot is free when fewer requests run on the worker than it accepts at once.
+fn has_free_slot(in_flight: u32, max_concurrent: u32) -> bool {
+    in_flight < max_concurrent.max(1)
+}
+
+/// Statuses that mean this worker could not serve the request. Another worker may still
+/// serve it, and nothing reached the user.
+fn worker_unable_to_serve(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unavailable | Code::ResourceExhausted | Code::DeadlineExceeded | Code::NotFound
+    )
+}
+
+/// The admission row of one attempt. The first attempt keeps the request id itself.
+fn attempt_request_id(request_id: &str, attempt: usize) -> String {
+    if attempt == 0 {
+        request_id.to_owned()
+    } else {
+        format!("{request_id}#{attempt}")
+    }
+}
+
+fn admission_status(error: &LlmBillingError) -> Status {
+    match error {
+        LlmBillingError::InsufficientBalance { .. } => {
+            Status::failed_precondition(error.to_string())
+        }
+        _ => Status::invalid_argument(error.to_string()),
+    }
+}
+
+/// The trust tier a reply is labelled with. A caller's own workers count as private. Any other Worker's reply is
+/// public, whatever tier that Worker declares: the prompt reaches a machine the caller does not own, and nothing
+/// verifies the declaration.
+fn effective_tier(owner: &str, target: &DispatchTarget) -> TrustTier {
+    if target.candidate.owner.eq_ignore_ascii_case(owner) {
+        TrustTier::Tier0Private
+    } else {
+        TrustTier::Tier1Public
+    }
+}
+
+fn routing_criteria(owner: &str, routing: LlmRoutingOptions) -> RoutingCriteria {
+    let target_worker_id = (!routing.target_worker_id.trim().is_empty())
+        .then(|| routing.target_worker_id.trim().to_owned());
+    let target_worker_ids = routing
+        .target_worker_ids
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    RoutingCriteria {
+        requester_owner: owner.to_owned(),
+        requester_lan_subnet: None,
+        route_mode: if routing.route_mode.is_empty() {
+            "auto".into()
+        } else {
+            routing.route_mode.clone()
+        },
+        target_worker_id,
+        target_worker_ids,
+        device_tag: (!routing.device_tag.is_empty()).then_some(routing.device_tag.clone()),
+        hardware_type: (!routing.hardware_type.is_empty()).then_some(routing.hardware_type.clone()),
+        own_devices_only: routing.own_devices_only,
+        requested_trust_tier: (!routing.trust_tier.is_empty())
+            .then(|| TrustTier::parse_str(&routing.trust_tier)),
+        overflow_policy: OverflowPolicy::parse_str(&routing.overflow_policy),
+    }
+}
+
+/// Opens a gRPC channel to a worker's registered address.
+async fn connect_worker(registered: &str) -> Result<tonic::transport::Channel, Status> {
+    let endpoint = worker_grpc_endpoint(registered)?;
+    Endpoint::from_shared(endpoint)
+        .map_err(|e| Status::internal(format!("worker address is invalid: {e}")))?
+        .connect_timeout(WORKER_CONNECT_TIMEOUT)
+        .connect()
+        .await
+        .map_err(|e| Status::unavailable(format!("worker is unreachable: {e}")))
+}
+
+fn worker_call(
+    token: String,
+    request_id: &str,
+    model_id: &str,
+    req: &LlmInferRequest,
+    max_tokens: u32,
+) -> WorkerLlmInferRequest {
+    WorkerLlmInferRequest {
+        token,
+        request_id: request_id.to_owned(),
+        model_id: model_id.to_owned(),
+        messages: req.messages.clone(),
+        prompt: req.prompt.clone(),
+        max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        stop: req.stop.clone(),
+    }
+}
+
+/// Settles an admission at its full reservation, for a stream whose usage is unknown.
+async fn settle_with_reservation(pool: &PgPool, attempt_id: &str, admitted: &AdmittedLlmRequest) {
+    if let Err(error) = settle_llm_request_tx(
+        pool,
+        attempt_id,
+        admitted.reserved_input_tokens,
+        admitted.reserved_output_tokens,
+        admitted.charged_cpt,
+        Some("stream_interrupted"),
+    )
+    .await
+    {
+        tracing::error!(attempt_id, %error, "could not settle an interrupted LLM stream");
+    }
+}
+
+/// Turns a Worker's registered address into a gRPC URL. The address must name a
+/// host the Nodepool can reach, not the wildcard address.
+fn worker_grpc_endpoint(registered: &str) -> Result<String, Status> {
+    let addr = registered.trim();
+    if addr.is_empty() {
+        return Err(Status::unavailable("worker has no registered address"));
+    }
+    if addr.starts_with("0.0.0.0:") || addr.starts_with("[::]:") {
+        return Err(Status::unavailable(
+            "worker registered a wildcard address that Nodepool cannot reach",
+        ));
+    }
+    if addr.starts_with("http://") || addr.starts_with("https://") {
+        Ok(addr.to_owned())
+    } else {
+        Ok(format!("http://{addr}"))
+    }
+}
+
+/// Returns the whole reservation of a request that produced no output.
+async fn refund_failed_request(pool: &PgPool, request_id: &str, reason: &str) {
+    if let Err(error) = settle_llm_request_tx(pool, request_id, 0, 0, 0, Some(reason)).await {
+        tracing::error!(request_id, %error, "could not refund a failed LLM request");
+    }
+}
+
+/// How many times a delivered request's settlement is tried in all.
+const SETTLE_ATTEMPTS: u32 = 3;
+/// How often the reconciler looks for admissions that were never settled.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+/// An admission this old has no live handler left: a dispatch takes at most
+/// WORKER_INFER_TIMEOUT, so its reservation can be returned safely.
+pub const STALE_ADMISSION_SECONDS: f64 = 900.0;
+
+/// Settles a request whose Worker answered. A database error is retried briefly.
+/// Settlement is fenced on the `admitted` status, so a retry cannot settle twice.
+async fn settle_delivered_request(
+    pool: &PgPool,
+    request_id: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    charged_cpt: i64,
+) -> Result<(), Status> {
+    let mut attempt: u32 = 1;
+    loop {
+        match settle_llm_request_tx(
+            pool,
+            request_id,
+            prompt_tokens,
+            completion_tokens,
+            charged_cpt,
+            None,
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(LlmBillingError::Database(error)) if attempt < SETTLE_ATTEMPTS => {
+                tracing::warn!(request_id, attempt, %error, "retrying an LLM settlement");
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(Status::internal(error.to_string())),
+        }
+    }
+}
+
+/// Returns the whole reservation of every admission still `admitted` after
+/// `older_than_seconds`. Such a request never delivered output, so the reservation goes
+/// back to the quota. Returns how many were refunded.
+pub async fn reconcile_stale_admissions(
+    pool: &PgPool,
+    older_than_seconds: f64,
+) -> Result<u64, LlmBillingError> {
+    let rows = sqlx::query(
+        "SELECT request_id FROM llm_inference_requests
+         WHERE status = 'admitted'
+           AND created_at < NOW() - ($1::float8 * INTERVAL '1 second')
+         ORDER BY created_at
+         LIMIT 500",
+    )
+    .bind(older_than_seconds)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| LlmBillingError::Database(e.to_string()))?;
+
+    let mut refunded = 0;
+    for row in rows {
+        let request_id: String = row.get("request_id");
+        match settle_llm_request_tx(pool, &request_id, 0, 0, 0, Some("expired_unsettled")).await {
+            Ok(_) => refunded += 1,
+            // A live handler settled it between the query and this call.
+            Err(LlmBillingError::AlreadySettled(..)) => {}
+            Err(error) => {
+                tracing::error!(%request_id, %error, "could not refund a stale LLM admission")
+            }
+        }
+    }
+    Ok(refunded)
+}
+
+/// Runs the reconciler for as long as this Nodepool runs.
+pub fn spawn_admission_reconciler(pool: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
+        loop {
+            ticker.tick().await;
+            match reconcile_stale_admissions(&pool, STALE_ADMISSION_SECONDS).await {
+                Ok(0) => {}
+                Ok(count) => tracing::warn!(count, "refunded stale LLM admissions"),
+                Err(error) => tracing::error!(%error, "LLM admission reconciliation failed"),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use hivemind_database::postgres::create_isolated_test_pool;
+
+    fn sample_model() -> ModelEntry {
+        ModelEntry {
+            artifact_format: hivemind_model_catalog::ArtifactFormat::Gguf,
+            model_id: "reconcile-model".to_owned(),
+            family: "reconcile-model".to_owned(),
+            display_name: "Reconcile Test Model".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            context_length: 8192,
+            ram_bytes: 6 * 1024 * 1024 * 1024,
+            gguf: hivemind_model_catalog::GgufPin {
+                file_name: "reconcile.gguf".to_owned(),
+                size_bytes: 4_000_000_000,
+                sha256: "a".repeat(64),
+            },
+            swarm: hivemind_model_catalog::SwarmPin {
+                metainfo_sha256: "b".repeat(64),
+                infohash: "c".repeat(40),
+                piece_length: 262_144,
+            },
+            license: hivemind_model_catalog::LicensePin {
+                spdx: "Apache-2.0".to_owned(),
+                text_sha256: "d".repeat(64),
+                text_source: "https://example.invalid/license".to_owned(),
+                model_card: "https://example.invalid/card".to_owned(),
+            },
+            prices: hivemind_model_catalog::PricePin {
+                input_cpt_per_million_tokens: 40,
+                output_cpt_per_million_tokens: 60,
+            },
+        }
+    }
+
+    async fn quota(pool: &PgPool) -> (i64, i64) {
+        let row = sqlx::query(
+            "SELECT input_available_tokens, output_available_tokens
+             FROM llm_block_quotas WHERE owner = 'rec_alice' AND model_id = 'reconcile-model'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("quota row exists");
+        (
+            row.get("input_available_tokens"),
+            row.get("output_available_tokens"),
+        )
+    }
+
+    async fn status(pool: &PgPool, request_id: &str) -> String {
+        let row = sqlx::query("SELECT status FROM llm_inference_requests WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(pool)
+            .await
+            .expect("request row exists");
+        row.get("status")
+    }
+
+    #[tokio::test]
+    async fn stale_admissions_are_refunded_and_fresh_ones_are_kept() {
+        let Ok(fixture) = create_isolated_test_pool("llm_reconcile").await else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        hivemind_database::postgres::run_migrations(&pool)
+            .await
+            .expect("run migrations in the isolated schema");
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, balance) VALUES ('rec_alice', 'h', 500)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed alice");
+        let model = sample_model();
+        let stale = admit_llm_request_tx(
+            &pool,
+            "rec-stale",
+            "rec_alice",
+            &model,
+            64,
+            "w-1",
+            "rec_bob",
+            "auto",
+            TrustTier::Tier0Private,
+            "single",
+        )
+        .await
+        .expect("stale admission");
+        admit_llm_request_tx(
+            &pool,
+            "rec-fresh",
+            "rec_alice",
+            &model,
+            64,
+            "w-1",
+            "rec_bob",
+            "auto",
+            TrustTier::Tier0Private,
+            "single",
+        )
+        .await
+        .expect("fresh admission");
+        sqlx::query(
+            "UPDATE llm_inference_requests SET created_at = NOW() - INTERVAL '2 hours'
+             WHERE request_id = 'rec-stale'",
+        )
+        .execute(&pool)
+        .await
+        .expect("age the stale request");
+        let before = quota(&pool).await;
+
+        let refunded = reconcile_stale_admissions(&pool, STALE_ADMISSION_SECONDS)
+            .await
+            .expect("reconcile");
+
+        assert_eq!(refunded, 1, "only the stale admission is refunded");
+        assert_eq!(status(&pool, "rec-stale").await, "failed_refunded");
+        assert_eq!(status(&pool, "rec-fresh").await, "admitted");
+        let after = quota(&pool).await;
+        assert_eq!(after.0, before.0 + stale.reserved_input_tokens as i64);
+        assert_eq!(after.1, before.1 + stale.reserved_output_tokens as i64);
+        assert_eq!(
+            reconcile_stale_admissions(&pool, STALE_ADMISSION_SECONDS)
+                .await
+                .expect("second pass"),
+            0,
+            "a second pass has nothing left to refund"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_helper_tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_has_a_free_slot_only_below_its_limit() {
+        assert!(has_free_slot(0, 1));
+        assert!(!has_free_slot(1, 1));
+        assert!(has_free_slot(3, 4));
+        assert!(has_free_slot(0, 0), "a zero limit is treated as one slot");
+        assert!(
+            !has_free_slot(1, 0),
+            "a zero limit admits one request at a time"
+        );
+    }
+
+    #[test]
+    fn only_capacity_and_routing_failures_move_a_request_to_another_worker() {
+        assert!(worker_unable_to_serve(&Status::unavailable("down")));
+        assert!(worker_unable_to_serve(&Status::resource_exhausted("busy")));
+        assert!(worker_unable_to_serve(&Status::deadline_exceeded("slow")));
+        assert!(worker_unable_to_serve(&Status::not_found("not hosted")));
+        assert!(!worker_unable_to_serve(&Status::invalid_argument(
+            "prompt too long"
+        )));
+        assert!(!worker_unable_to_serve(&Status::internal("bug")));
+        assert!(!worker_unable_to_serve(&Status::unauthenticated("token")));
+    }
+
+    #[test]
+    fn the_first_attempt_keeps_the_request_id_and_retries_get_their_own() {
+        assert_eq!(attempt_request_id("req-1", 0), "req-1");
+        assert_eq!(attempt_request_id("req-1", 1), "req-1#1");
+        assert_eq!(attempt_request_id("req-1", 2), "req-1#2");
+    }
+
+    #[test]
+    fn in_flight_counts_rise_per_worker_and_model_and_fall_when_the_guard_drops() {
+        let table = InFlight::default();
+        assert_eq!(table.count("w-1", "m"), 0);
+        let first = table.try_begin("w-1", "m", 10).expect("a free slot");
+        let second = table.try_begin("w-1", "m", 10).expect("a free slot");
+        let other = table.try_begin("w-2", "m", 10).expect("a free slot");
+        assert_eq!(table.count("w-1", "m"), 2);
+        assert_eq!(table.count("w-2", "m"), 1);
+        drop(first);
+        assert_eq!(table.count("w-1", "m"), 1);
+        drop(second);
+        drop(other);
+        assert_eq!(table.count("w-1", "m"), 0);
+        assert_eq!(table.count("w-2", "m"), 0);
+    }
+
+    #[test]
+    fn a_busy_model_does_not_take_the_slots_of_another_model_on_the_same_worker() {
+        let table = InFlight::default();
+        let _busy = table.try_begin("w-1", "a", 1).expect("a free slot");
+        assert!(table.try_begin("w-1", "a", 1).is_none());
+        assert!(table.try_begin("w-1", "b", 1).is_some());
+    }
+
+    #[test]
+    fn a_slot_is_never_taken_past_the_limit() {
+        let table = InFlight::default();
+        let handles: Vec<_> = (0..32)
+            .map(|_| {
+                let table = table.clone();
+                std::thread::spawn(move || table.try_begin("w-1", "m", 3))
+            })
+            .collect();
+        let guards: Vec<InFlightGuard> = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect();
+        assert_eq!(guards.len(), 3);
+        assert_eq!(table.count("w-1", "m"), 3);
+        drop(guards);
+        assert_eq!(table.count("w-1", "m"), 0);
+    }
+
+    #[test]
+    fn worker_endpoints_are_urls_and_reject_wildcards() {
+        assert_eq!(
+            worker_grpc_endpoint("172.16.100.148:50053").unwrap(),
+            "http://172.16.100.148:50053"
+        );
+        assert_eq!(
+            worker_grpc_endpoint(" http://10.0.0.5:50053 ").unwrap(),
+            "http://10.0.0.5:50053"
+        );
+        assert!(worker_grpc_endpoint("").is_err());
+        assert!(worker_grpc_endpoint("0.0.0.0:50053").is_err());
+        assert!(worker_grpc_endpoint("[::]:50053").is_err());
+    }
+
+    #[test]
+    fn publishing_is_refused_without_a_catalog_key() {
+        let status = verify_published_catalog(None, b"{}", &"00".repeat(64)).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn catalog_publishing_requires_an_admin() {
+        // Checked against an explicit list: the process environment is shared by parallel tests.
+        assert_eq!(
+            require_catalog_admin_in("alice,bob", "mallory")
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(require_catalog_admin_in("alice,bob", "alice").is_ok());
+        assert!(require_catalog_admin_in("alice,bob", "bob").is_ok());
+        // With no administrators configured, nobody may publish.
+        assert!(require_catalog_admin_in("", "alice").is_err());
+    }
+
+    /// B3 acceptance against a real database: a non-administrator's publish is refused and no
+    /// catalog row is stored. Runs on the isolated test database; with
+    /// `HIVEMIND_REQUIRE_TEST_DATABASE=1` a missing database fails the test instead of skipping it.
+    #[tokio::test]
+    async fn a_non_administrator_cannot_publish_a_catalog_and_nothing_is_stored() {
+        let Ok(fixture) =
+            hivemind_database::postgres::create_isolated_test_pool("b3_publish_gate").await
+        else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        hivemind_database::postgres::run_migrations(&pool)
+            .await
+            .expect("run migrations");
+
+        let username = format!("b3-publisher-{}", uuid::Uuid::new_v4().simple());
+        let password = "b3-test-password";
+        let password_hash = bcrypt::hash(password, 4).expect("hash the test password");
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, $2, 0)")
+            .bind(&username)
+            .bind(&password_hash)
+            .execute(&pool)
+            .await
+            .expect("seed the publisher");
+
+        let db = hivemind_database::DatabaseManager { pool: pool.clone() };
+        let config = hivemind_config::HivemindConfig::for_test();
+        let auth = hivemind_auth::AuthManager::new(&db, "b3-catalog-test-secret", 24);
+        let token = auth
+            .authenticate(&username, password)
+            .await
+            .expect("sign in")
+            .expect("the seeded account signs in");
+        let state = Arc::new(NodepoolState {
+            auth: auth.clone(),
+            worker_execution_private_key_pem: config.auth.worker_execution_private_key_pem.clone(),
+            worker_execution_public_key_pem: config.auth.worker_execution_public_key_pem.clone(),
+            managed_consensus_rollout_mode: config.managed_consensus.rollout_mode,
+            managed_consensus_replica_count: config.managed_consensus.replica_count,
+            managed_consensus_quorum: config.managed_consensus.quorum,
+            managed_consensus_max_replicas: config.managed_consensus.max_replicas,
+            managed_consensus_timeout_secs: config.managed_consensus.timeout_secs,
+            node_manager: Arc::new(crate::NodeManager::new(&config, db.clone())),
+            session_registry: hivemind_client_core::SessionRegistry::shared(Default::default()),
+            dispatcher: None,
+            scheduler: hivemind_task_scheduler::TaskScheduler::new(db.clone(), auth.clone()),
+            artifact_root: std::env::temp_dir().join("hivemind-b3-artifacts"),
+        });
+        let service = GrpcLlmInferenceService::new(state, pool.clone());
+
+        let refused = service
+            .publish_model_catalog(Request::new(PublishModelCatalogRequest {
+                token,
+                catalog_json: b"{}".to_vec(),
+                signature_hex: "00".repeat(64),
+            }))
+            .await
+            .expect_err("a non-administrator must not publish");
+        assert_eq!(refused.code(), Code::PermissionDenied);
+
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM llm_model_catalogs WHERE published_by = $1")
+                .bind(&username)
+                .fetch_one(&pool)
+                .await
+                .expect("count published catalogs");
+        assert_eq!(stored, 0, "a refused publish must not store a catalog row");
+
+        fixture.cleanup().await.expect("drop the isolated schema");
+    }
+
+    /// A catalog Nodepool accepts once it is signed with the test key: one model, generation 1.
+    const B3_CATALOG_JSON: &str = r#"{
+  "schema": "hivemind-model-catalog/v2",
+  "generation": 1,
+  "issued_at": "2026-12-01T00:00:00Z",
+  "backends": [{
+    "backend_id": "llamacpp-cpu",
+    "display_name": "llama.cpp CPU",
+    "platform": "win-x64",
+    "accelerators": ["cpu"],
+    "priority": 10,
+    "requires": { "min_ram_bytes": 1073741824, "min_accelerator_bytes": 0 },
+    "module": {
+      "abi_version": 1,
+      "engine": "llama.cpp",
+      "engine_version": "b12110",
+      "library_file": "hivemind_llm_backend_llamacpp.dll",
+      "engine_file": "llama-server.exe"
+    },
+    "package": {
+      "file_name": "llamacpp-cpu-win-x64-b12110.zip",
+      "size_bytes": 50000000,
+      "sha256": "98901e327c252875accaf2d1bf364e10e868843b0b63468baad1aa945cdc5da2",
+      "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "swarm": {
+        "metainfo_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "infohash": "3333333333333333333333333333333333333333",
+        "piece_length": 1048576
+      }
+    }
+  }],
+  "models": [{
+    "model_id": "smollm2-360m-instruct-q8_0",
+    "family": "smollm2-360m-instruct",
+    "display_name": "SmolLM2 360M Instruct",
+    "artifact_format": "gguf",
+    "quantization": "Q8_0",
+    "context_length": 8192,
+    "ram_bytes": 1073741824,
+    "gguf": {
+      "file_name": "smollm2-360m-instruct-q8_0.gguf",
+      "size_bytes": 386404992,
+      "sha256": "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201"
+    },
+    "swarm": {
+      "metainfo_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "infohash": "2222222222222222222222222222222222222222",
+      "piece_length": 1048576
+    },
+    "license": {
+      "spdx": "Apache-2.0",
+      "text_sha256": "c274f80372d90c012937370f0e1f15087d22e308ef98b27cea5dc0d2d088366c",
+      "text_source": "https://spdx.org/licenses/Apache-2.0.txt",
+      "model_card": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF"
+    },
+    "prices": {
+      "input_cpt_per_million_tokens": 50,
+      "output_cpt_per_million_tokens": 200
+    }
+  }]
+}"#;
+
+    /// The success path of the same gate: an administrator's signed catalog is stored.
+    #[tokio::test]
+    async fn an_administrator_publishes_a_signed_catalog_and_it_is_stored() {
+        let Ok(fixture) =
+            hivemind_database::postgres::create_isolated_test_pool("b3_publish_ok").await
+        else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        hivemind_database::postgres::run_migrations(&pool)
+            .await
+            .expect("run migrations");
+
+        let admin = format!("b3-admin-{}", uuid::Uuid::new_v4().simple());
+        let password = "b3-test-password";
+        let password_hash = bcrypt::hash(password, 4).expect("hash the test password");
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, $2, 0)")
+            .bind(&admin)
+            .bind(&password_hash)
+            .execute(&pool)
+            .await
+            .expect("seed the administrator");
+
+        let db = hivemind_database::DatabaseManager { pool: pool.clone() };
+        let config = hivemind_config::HivemindConfig::for_test();
+        let auth = hivemind_auth::AuthManager::new(&db, "b3-catalog-test-secret", 24);
+        let token = auth
+            .authenticate(&admin, password)
+            .await
+            .expect("sign in")
+            .expect("the seeded account signs in");
+        let state = Arc::new(NodepoolState {
+            auth: auth.clone(),
+            worker_execution_private_key_pem: config.auth.worker_execution_private_key_pem.clone(),
+            worker_execution_public_key_pem: config.auth.worker_execution_public_key_pem.clone(),
+            managed_consensus_rollout_mode: config.managed_consensus.rollout_mode,
+            managed_consensus_replica_count: config.managed_consensus.replica_count,
+            managed_consensus_quorum: config.managed_consensus.quorum,
+            managed_consensus_max_replicas: config.managed_consensus.max_replicas,
+            managed_consensus_timeout_secs: config.managed_consensus.timeout_secs,
+            node_manager: Arc::new(crate::NodeManager::new(&config, db.clone())),
+            session_registry: hivemind_client_core::SessionRegistry::shared(Default::default()),
+            dispatcher: None,
+            scheduler: hivemind_task_scheduler::TaskScheduler::new(db.clone(), auth.clone()),
+            artifact_root: std::env::temp_dir().join("hivemind-b3-artifacts"),
+        });
+
+        // The catalog key Nodepool trusts, and the catalog signed with it.
+        let signing =
+            hivemind_model_catalog::parse_secret_key_hex(&"07".repeat(32)).expect("test key");
+        let public_key_hex: String = signing
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let signature_hex =
+            hivemind_model_catalog::sign_catalog(B3_CATALOG_JSON.as_bytes(), &signing);
+        let service = GrpcLlmInferenceService::new(state, pool.clone())
+            .with_catalog_public_key_hex(Some(public_key_hex));
+
+        // The administrator list is process-wide, so the test takes the lock the gRPC tests take.
+        let lock = crate::grpc::tests::grpc_db_lock();
+        let _serialized = lock.lock().await;
+        let _admins = crate::grpc::tests::AdminUsersEnvGuard::set(&admin);
+
+        let response = service
+            .publish_model_catalog(Request::new(PublishModelCatalogRequest {
+                token,
+                catalog_json: B3_CATALOG_JSON.as_bytes().to_vec(),
+                signature_hex,
+            }))
+            .await
+            .expect("an administrator's signed catalog is published")
+            .into_inner();
+        assert!(response.success);
+        assert_eq!(response.generation, 1);
+        assert_eq!(response.model_count, 1);
+
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM llm_model_catalogs WHERE published_by = $1")
+                .bind(&admin)
+                .fetch_one(&pool)
+                .await
+                .expect("count published catalogs");
+        assert_eq!(stored, 1, "the published catalog is stored once");
+
+        fixture.cleanup().await.expect("drop the isolated schema");
+    }
+
+    #[test]
+    fn a_catalog_with_a_bad_signature_is_rejected() {
+        let secret = hivemind_model_catalog::parse_secret_key_hex(&"07".repeat(32)).unwrap();
+        let public_hex: String = secret
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let status =
+            verify_published_catalog(Some(&public_hex), b"{}", &"00".repeat(64)).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
 }
 
 #[tonic::async_trait]
@@ -1058,11 +2584,12 @@ impl LlmInferenceService for GrpcLlmInferenceService {
     ) -> Result<Response<PublishModelCatalogResponse>, Status> {
         let req = request.into_inner();
         let owner = self.authenticate_user(&req.token).await?;
-        let catalog: Catalog = serde_json::from_slice(&req.catalog_json)
-            .map_err(|e| Status::invalid_argument(format!("invalid catalog JSON: {e}")))?;
-        catalog
-            .validate()
-            .map_err(|e| Status::invalid_argument(format!("catalog validation failed: {e}")))?;
+        require_catalog_admin(&owner)?;
+        let catalog = verify_published_catalog(
+            self.catalog_public_key_hex.as_deref(),
+            &req.catalog_json,
+            &req.signature_hex,
+        )?;
 
         sqlx::query(
             "INSERT INTO llm_model_catalogs (generation, catalog_json, signature_hex, published_by)
@@ -1080,6 +2607,8 @@ impl LlmInferenceService for GrpcLlmInferenceService {
         .execute(&self.db_pool)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
+        // The tracker follows the latest generation, which is not always the one just posted.
+        self.load_latest_catalog().await?;
 
         Ok(Response::new(PublishModelCatalogResponse {
             success: true,
@@ -1129,38 +2658,32 @@ impl LlmInferenceService for GrpcLlmInferenceService {
 
         let mut models = Vec::with_capacity(catalog.models.len());
         for entry in &catalog.models {
-            let rows = sqlx::query(
-                "SELECT owner, hardware_type, artifact_format, start_layer, end_layer, total_layers
-                 FROM llm_worker_models
-                 WHERE model_id = $1 AND state = 'loaded'",
-            )
-            .bind(&entry.model_id)
-            .fetch_all(&self.db_pool)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-            let mut single_count = 0u32;
-            let mut hw_set = HashSet::new();
-            let mut fmt_set = HashSet::new();
-            for row in rows {
-                let row_owner: String = row.get("owner");
-                if req.own_devices_only && !row_owner.eq_ignore_ascii_case(&owner) {
-                    continue;
-                }
-                let total_layers: i32 = row.get("total_layers");
-                let start_l: i32 = row.get("start_layer");
-                let end_l: i32 = row.get("end_layer");
-                if total_layers == 0 || (start_l == 0 && end_l >= total_layers) {
-                    single_count += 1;
-                }
-                hw_set.insert(row.get::<String, _>("hardware_type"));
-                fmt_set.insert(row.get::<String, _>("artifact_format"));
+            // A Worker counts only when routing would use it: a fresh report of the model, not paused, with a
+            // reputation above zero, and seeding the file on the swarm.
+            let candidates = self.load_candidates_for_model(entry).await?;
+            let mut eligible: Vec<&WorkerModelCandidate> = candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.seeding_eligible
+                        && !candidate.paused
+                        && candidate.reputation_weight > 0.0
+                })
+                .collect();
+            if req.own_devices_only {
+                eligible.retain(|candidate| candidate.owner.eq_ignore_ascii_case(&owner));
             }
-
-            let mut available_hardware: Vec<String> = hw_set.into_iter().collect();
+            let single_count = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
+            let mut available_hardware: Vec<String> = eligible
+                .iter()
+                .map(|candidate| candidate.hardware_type.clone())
+                .collect();
             available_hardware.sort();
-            let mut available_formats: Vec<String> = fmt_set.into_iter().collect();
-            available_formats.sort();
+            available_hardware.dedup();
+            let max_output_tokens = eligible
+                .iter()
+                .map(|candidate| candidate.max_output_tokens)
+                .max()
+                .unwrap_or(0);
 
             models.push(OnlineModelInfo {
                 model_id: entry.model_id.clone(),
@@ -1173,7 +2696,9 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 distributed_layer_replicas: 0,
                 distributed_complete: single_count > 0,
                 available_hardware,
-                available_formats,
+                available_formats: vec![entry.artifact_format.as_str().to_owned()],
+                max_output_tokens,
+                artifact_format: entry.artifact_format.as_str().to_owned(),
             });
         }
 
@@ -1189,16 +2714,26 @@ impl LlmInferenceService for GrpcLlmInferenceService {
         request: Request<ReportWorkerModelStatusRequest>,
     ) -> Result<Response<ReportWorkerModelStatusResponse>, Status> {
         let req = request.into_inner();
-        let owner = self.authenticate_user(&req.token).await?;
+        let (owner, _worker) = self
+            .authenticate_enrolled_worker(&req.token, &req.worker_id)
+            .await?;
+        if req.backend_id.len() > 64 || req.quantization.len() > 16 {
+            return Err(Status::invalid_argument(
+                "backend_id is at most 64 characters and quantization at most 16",
+            ));
+        }
+        // What a Worker says about its own seeding, round trip, and token rate is not stored for routing: Nodepool
+        // measures the round trip and token rate, and the swarm tracker decides seeding. The model's backend,
+        // quantization, output limit, and window are stored as reported.
         sqlx::query(
             "INSERT INTO llm_worker_models (
-                worker_id, owner, model_id, state, seeding_eligible,
+                worker_id, owner, model_id, state,
                 start_layer, end_layer, total_layers, rtt_ms, tokens_per_sec,
-                hardware_type, trust_tier, lan_endpoint, artifact_format, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+                hardware_type, trust_tier, lan_endpoint, artifact_format, max_concurrent,
+                backend_id, quantization, max_output_tokens, context_size, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
              ON CONFLICT (worker_id, model_id) DO UPDATE SET
                 state = EXCLUDED.state,
-                seeding_eligible = EXCLUDED.seeding_eligible,
                 start_layer = EXCLUDED.start_layer,
                 end_layer = EXCLUDED.end_layer,
                 total_layers = EXCLUDED.total_layers,
@@ -1208,13 +2743,17 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 trust_tier = EXCLUDED.trust_tier,
                 lan_endpoint = EXCLUDED.lan_endpoint,
                 artifact_format = EXCLUDED.artifact_format,
+                max_concurrent = EXCLUDED.max_concurrent,
+                backend_id = EXCLUDED.backend_id,
+                quantization = EXCLUDED.quantization,
+                max_output_tokens = EXCLUDED.max_output_tokens,
+                context_size = EXCLUDED.context_size,
                 updated_at = NOW()",
         )
         .bind(&req.worker_id)
         .bind(&owner)
         .bind(&req.model_id)
         .bind(&req.state)
-        .bind(req.seeding_eligible)
         .bind(req.start_layer as i32)
         .bind(req.end_layer as i32)
         .bind(req.total_layers as i32)
@@ -1232,6 +2771,11 @@ impl LlmInferenceService for GrpcLlmInferenceService {
         } else {
             &req.artifact_format
         })
+        .bind(i32::try_from(req.max_concurrent.max(1)).unwrap_or(i32::MAX))
+        .bind(&req.backend_id)
+        .bind(&req.quantization)
+        .bind(i32::try_from(req.max_output_tokens).unwrap_or(i32::MAX))
+        .bind(i32::try_from(req.context_size).unwrap_or(i32::MAX))
         .execute(&self.db_pool)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -1248,164 +2792,119 @@ impl LlmInferenceService for GrpcLlmInferenceService {
     ) -> Result<Response<LlmInferResponse>, Status> {
         let req = request.into_inner();
         let owner = self.authenticate_user(&req.token).await?;
-        let (_, _, _, catalog) = self
-            .load_latest_catalog()
-            .await?
-            .ok_or_else(|| Status::failed_precondition("no model catalog published"))?;
-        let model = catalog
-            .model(&req.model_id)
-            .map_err(|e| Status::not_found(e.to_string()))?
-            .clone();
-
-        let routing = req.routing.clone().unwrap_or_default();
-        let criteria = RoutingCriteria {
-            requester_owner: owner.clone(),
-            requester_lan_subnet: None,
-            route_mode: if routing.route_mode.is_empty() {
-                "auto".into()
-            } else {
-                routing.route_mode.clone()
-            },
-            target_worker_id: (!routing.target_worker_id.is_empty())
-                .then_some(routing.target_worker_id.clone()),
-            device_tag: (!routing.device_tag.is_empty()).then_some(routing.device_tag.clone()),
-            hardware_type: (!routing.hardware_type.is_empty())
-                .then_some(routing.hardware_type.clone()),
-            own_devices_only: routing.own_devices_only,
-            requested_trust_tier: (!routing.trust_tier.is_empty())
-                .then(|| TrustTier::parse_str(&routing.trust_tier)),
-            overflow_policy: OverflowPolicy::parse_str(&routing.overflow_policy),
-        };
-
-        let candidates = self
-            .load_candidates_for_model(&model.model_id, model.prices.output_cpt_per_million_tokens)
-            .await?;
-        let ranked = rank_inference_candidates(&candidates, &criteria);
-        let (selected, lan_direct) = ranked
-            .first()
-            .cloned()
-            .ok_or_else(|| Status::unavailable("no eligible worker online for model"))?;
-
-        let request_id = if req.request_id.trim().is_empty() {
-            format!("llm-{}", uuid::Uuid::new_v4())
-        } else {
-            req.request_id.clone()
-        };
-        let max_tokens = req
-            .max_tokens
-            .clamp(1, model.context_length.saturating_sub(1).max(1));
-        let effective_tier = if selected.owner.eq_ignore_ascii_case(&owner) {
-            TrustTier::Tier0Private
-        } else {
-            selected.trust_tier
-        };
-
-        let admitted = admit_llm_request_tx(
-            &self.db_pool,
-            &request_id,
-            &owner,
-            &model,
-            max_tokens,
-            &selected.worker_id,
-            &selected.owner,
-            &criteria.route_mode,
-            effective_tier,
-            "single",
-        )
-        .await
-        .map_err(|e| match e {
-            LlmBillingError::InsufficientBalance { .. } => {
-                Status::failed_precondition(e.to_string())
+        let (model, criteria, request_id, max_tokens) = self.plan_request(&owner, &req).await?;
+        let mut tried: Vec<String> = Vec::new();
+        let mut last_error: Option<Status> = None;
+        for attempt in 0..MAX_DISPATCH_ATTEMPTS {
+            let (target, _slot) = match self.acquire_target(&model, &criteria, &tried).await {
+                Ok(taken) => taken,
+                Err(status) => return Err(last_error.unwrap_or(status)),
+            };
+            tried.push(target.candidate.worker_id.clone());
+            let attempt_id = attempt_request_id(&request_id, attempt);
+            let tier = effective_tier(&owner, &target);
+            // The Worker enforces its own output limit, so the reservation and the call use the smaller of the two.
+            let attempt_max = target_output_limit(max_tokens, target.candidate.max_output_tokens);
+            let admitted = admit_llm_request_tx(
+                &self.db_pool,
+                &attempt_id,
+                &owner,
+                &model,
+                attempt_max,
+                &target.candidate.worker_id,
+                &target.candidate.owner,
+                &criteria.route_mode,
+                tier,
+                "single",
+            )
+            .await
+            .map_err(|e| admission_status(&e))?;
+            let started = Instant::now();
+            match self
+                .dispatch_to_worker(
+                    &owner,
+                    &target.worker,
+                    &request_id,
+                    &model.model_id,
+                    &req,
+                    attempt_max,
+                )
+                .await
+            {
+                Ok(reply) if reply.success => {
+                    self.record_completion(
+                        &target.candidate,
+                        reply.completion_tokens,
+                        started.elapsed(),
+                    );
+                    settle_delivered_request(
+                        &self.db_pool,
+                        &attempt_id,
+                        u64::from(reply.prompt_tokens),
+                        u64::from(reply.completion_tokens),
+                        admitted.charged_cpt,
+                    )
+                    .await?;
+                    return Ok(Response::new(LlmInferResponse {
+                        success: true,
+                        status_message: "ok".into(),
+                        request_id,
+                        model_id: model.model_id.clone(),
+                        content: reply.content,
+                        finish_reason: reply.finish_reason,
+                        prompt_tokens: reply.prompt_tokens,
+                        completion_tokens: reply.completion_tokens,
+                        charged_cpt: admitted.charged_cpt,
+                        worker_id: target.candidate.worker_id.clone(),
+                        worker_chain: vec![target.candidate.worker_id.clone()],
+                        execution_mode: "single".into(),
+                        trust_tier: tier.as_str().into(),
+                        data_privacy: tier.privacy_disclosure_header().into(),
+                        lan_direct: target.lan_direct,
+                        quantization: target.candidate.quantization.clone(),
+                        backend_id: target.candidate.backend_id.clone(),
+                        max_output_tokens: attempt_max,
+                    }));
+                }
+                Ok(reply) => {
+                    refund_failed_request(&self.db_pool, &attempt_id, "worker_refused").await;
+                    self.record_drop(&target.candidate.worker_id);
+                    last_error = Some(Status::unavailable(format!(
+                        "worker refused the request: {}",
+                        reply.status_message
+                    )));
+                }
+                Err(status) => {
+                    refund_failed_request(&self.db_pool, &attempt_id, "worker_failed").await;
+                    if !worker_unable_to_serve(&status) {
+                        return Err(status);
+                    }
+                    self.record_drop(&target.candidate.worker_id);
+                    last_error = Some(status);
+                }
             }
-            _ => Status::invalid_argument(e.to_string()),
-        })?;
-
-        let prompt_tokens = estimate_prompt_tokens(&req).min(admitted.reserved_input_tokens);
-        let reply_text = format!(
-            "[hivemind:{}@{} via {}] acknowledged request ({} prompt tokens)",
-            model.model_id, selected.worker_id, selected.hardware_type, prompt_tokens
-        );
-        let completion_tokens = ((reply_text.len() / 4) as u64)
-            .max(1)
-            .min(admitted.reserved_output_tokens);
-
-        let _settled = settle_llm_request_tx(
-            &self.db_pool,
-            &request_id,
-            prompt_tokens,
-            completion_tokens,
-            admitted.charged_cpt,
-            None,
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(Response::new(LlmInferResponse {
-            success: true,
-            status_message: "ok".into(),
-            request_id,
-            model_id: model.model_id,
-            content: reply_text,
-            finish_reason: "stop".into(),
-            prompt_tokens: prompt_tokens as u32,
-            completion_tokens: completion_tokens as u32,
-            charged_cpt: admitted.charged_cpt,
-            worker_id: selected.worker_id.clone(),
-            worker_chain: vec![selected.worker_id],
-            execution_mode: "single".into(),
-            trust_tier: effective_tier.as_str().into(),
-            data_privacy: effective_tier.privacy_disclosure_header().into(),
-            lan_direct,
-        }))
+        }
+        Err(last_error
+            .unwrap_or_else(|| Status::unavailable("no eligible worker online for model")))
     }
 
     async fn llm_infer_stream(
         &self,
         request: Request<LlmInferRequest>,
     ) -> Result<Response<Self::LlmInferStreamStream>, Status> {
-        let resp = self.llm_infer(request).await?.into_inner();
-        let (tx, rx) = mpsc::channel(16);
+        let req = request.into_inner();
+        let owner = self.authenticate_user(&req.token).await?;
+        let (model, criteria, request_id, max_tokens) = self.plan_request(&owner, &req).await?;
+        // The first worker is chosen and its slot taken before the stream opens, so "no worker"
+        // and "busy" stay plain errors.
+        let first = self.acquire_target(&model, &criteria, &[]).await?;
+        let (tx, rx) = mpsc::channel(64);
+        let service = self.clone();
         tokio::spawn(async move {
-            let words: Vec<&str> = resp.content.split_inclusive(' ').collect();
-            for chunk_text in words {
-                let _ = tx
-                    .send(Ok(LlmInferChunk {
-                        request_id: resp.request_id.clone(),
-                        model_id: resp.model_id.clone(),
-                        delta_content: chunk_text.to_owned(),
-                        done: false,
-                        finish_reason: String::new(),
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        charged_cpt: 0,
-                        worker_id: resp.worker_id.clone(),
-                        worker_chain: resp.worker_chain.clone(),
-                        execution_mode: resp.execution_mode.clone(),
-                        trust_tier: resp.trust_tier.clone(),
-                        data_privacy: resp.data_privacy.clone(),
-                        lan_direct: resp.lan_direct,
-                        error_message: String::new(),
-                    }))
-                    .await;
-            }
-            let _ = tx
-                .send(Ok(LlmInferChunk {
-                    request_id: resp.request_id,
-                    model_id: resp.model_id,
-                    delta_content: String::new(),
-                    done: true,
-                    finish_reason: resp.finish_reason,
-                    prompt_tokens: resp.prompt_tokens,
-                    completion_tokens: resp.completion_tokens,
-                    charged_cpt: resp.charged_cpt,
-                    worker_id: resp.worker_id,
-                    worker_chain: resp.worker_chain,
-                    execution_mode: resp.execution_mode,
-                    trust_tier: resp.trust_tier,
-                    data_privacy: resp.data_privacy,
-                    lan_direct: resp.lan_direct,
-                    error_message: String::new(),
-                }))
+            service
+                .stream_attempts(
+                    owner, criteria, model, req, request_id, max_tokens, first, tx,
+                )
                 .await;
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
@@ -1651,10 +3150,14 @@ mod tests {
             lan_endpoint: lan.into(),
             rtt_ms: rtt,
             active_load: 0.1,
+            max_concurrent: 1,
             tokens_per_sec: 40.0,
             cost_cpt_per_million: 50,
             reputation_weight: 0.95,
             paused: false,
+            backend_id: "llamacpp-cpu".into(),
+            quantization: "Q4_K_M".into(),
+            max_output_tokens: 4096,
         }
     }
 
@@ -1731,6 +3234,96 @@ mod tests {
         );
         assert_eq!(tagged.len(), 1);
         assert_eq!(tagged[0].0.worker_id, "my-home-lan");
+    }
+
+    #[test]
+    fn multi_target_workers_act_as_candidate_whitelist_and_single_target_still_works() {
+        let pool = vec![
+            candidate(
+                "pub-fast",
+                "bob",
+                "gpu",
+                TrustTier::Tier1Public,
+                "203.0.113.10:50053",
+                5.0,
+                &[],
+            ),
+            candidate(
+                "my-home-lan",
+                "alice",
+                "gpu",
+                TrustTier::Tier0Private,
+                "192.168.1.20:50053",
+                12.0,
+                &["desk"],
+            ),
+            candidate(
+                "my-office-wan",
+                "alice",
+                "gpu",
+                TrustTier::Tier0Private,
+                "10.8.0.5:50053",
+                8.0,
+                &["office"],
+            ),
+        ];
+
+        // Multi-target list acts as whitelist (order in list does not override preference ranking).
+        let multi_criteria = routing_criteria(
+            "alice",
+            LlmRoutingOptions {
+                target_worker_ids: vec!["pub-fast".into(), "my-office-wan".into()],
+                ..Default::default()
+            },
+        );
+        let multi = rank_inference_candidates(&pool, &multi_criteria);
+        let multi_ids: Vec<&str> = multi.iter().map(|(c, _)| c.worker_id.as_str()).collect();
+        assert_eq!(multi_ids, vec!["my-office-wan", "pub-fast"]);
+
+        // Single target_worker_id behavior remains intact.
+        let single_criteria = routing_criteria(
+            "alice",
+            LlmRoutingOptions {
+                target_worker_id: "my-home-lan".into(),
+                ..Default::default()
+            },
+        );
+        let single = rank_inference_candidates(&pool, &single_criteria);
+        let single_ids: Vec<&str> = single.iter().map(|(c, _)| c.worker_id.as_str()).collect();
+        assert_eq!(single_ids, vec!["my-home-lan"]);
+
+        // Combining target_worker_id and target_worker_ids yields their union whitelist.
+        let merged_criteria = routing_criteria(
+            "alice",
+            LlmRoutingOptions {
+                target_worker_id: "my-home-lan".into(),
+                target_worker_ids: vec!["pub-fast".into()],
+                ..Default::default()
+            },
+        );
+        let merged = rank_inference_candidates(&pool, &merged_criteria);
+        let merged_ids: Vec<&str> = merged.iter().map(|(c, _)| c.worker_id.as_str()).collect();
+        assert_eq!(merged_ids, vec!["my-home-lan", "pub-fast"]);
+    }
+
+    #[test]
+    fn worker_call_forwards_top_p_and_stop_to_worker() {
+        let req = LlmInferRequest {
+            token: "user-jwt".into(),
+            request_id: "req-42".into(),
+            model_id: "smollm2".into(),
+            messages: Vec::new(),
+            prompt: "Hello".into(),
+            max_tokens: 64,
+            temperature: 0.7,
+            top_p: 0.85,
+            stop: vec!["END".into(), "\n\n".into()],
+            stream: false,
+            routing: None,
+        };
+        let call = worker_call("exec-jwt".into(), "req-42", "smollm2", &req, 64);
+        assert!((call.top_p - 0.85).abs() < 1e-6);
+        assert_eq!(call.stop, vec!["END".to_owned(), "\n\n".to_owned()]);
     }
 
     #[tokio::test]
@@ -1815,7 +3408,9 @@ mod tests {
             .expect("clean quotas");
 
         let model = ModelEntry {
+            artifact_format: hivemind_model_catalog::ArtifactFormat::Gguf,
             model_id: "qwen2.5-7b-test".to_owned(),
+            family: "qwen2.5-7b-test".to_owned(),
             display_name: "Qwen 2.5 7B Test".to_owned(),
             quantization: "Q4_K_M".to_owned(),
             context_length: 8192,

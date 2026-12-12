@@ -814,6 +814,56 @@ pub async fn report_task_usage_once(
     Ok(())
 }
 
+/// The Nodepool token that a Worker loop uses for each attempt.
+///
+/// A successful registration stores its token in the shared slot. A loop that reads the slot on each
+/// attempt uses the token of a later registration, so a Worker whose first token has expired recovers
+/// when it registers again, without restarting its loops.
+#[derive(Clone)]
+pub enum LoopToken {
+    /// One token for the whole life of the loop.
+    Fixed(String),
+    /// The token of the latest registration of `worker_id`. `initial` is used until the slot holds one.
+    Registered {
+        slot: crate::control_api::SharedRegisteredIdentity,
+        worker_id: String,
+        initial: String,
+    },
+}
+
+impl LoopToken {
+    pub fn fixed(token: impl Into<String>) -> Self {
+        Self::Fixed(token.into())
+    }
+
+    pub fn registered(
+        slot: crate::control_api::SharedRegisteredIdentity,
+        worker_id: &str,
+        initial: &str,
+    ) -> Self {
+        Self::Registered {
+            slot,
+            worker_id: worker_id.to_string(),
+            initial: initial.to_string(),
+        }
+    }
+
+    /// The token for the next attempt.
+    pub fn current(&self) -> String {
+        match self {
+            Self::Fixed(token) => token.clone(),
+            Self::Registered {
+                slot,
+                worker_id,
+                initial,
+            } => match crate::control_api::registered_identity_snapshot(slot) {
+                Some((token, registered_worker)) if registered_worker == *worker_id => token,
+                _ => initial.clone(),
+            },
+        }
+    }
+}
+
 pub struct RegistrationLoopConfig {
     pub nodepool_addr: Arc<std::sync::Mutex<String>>,
     pub worker_id: String,
@@ -821,7 +871,7 @@ pub struct RegistrationLoopConfig {
     pub worker_addr: Arc<std::sync::Mutex<String>>,
     pub worker_grpc_addr: String,
     pub location: String,
-    pub token: String,
+    pub token: LoopToken,
     pub interval: Duration,
     pub require_external_overlay: bool,
 }
@@ -878,6 +928,7 @@ pub fn start_registration_loop(
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    let token = registration.token.current();
                     let configured_addr = registration
                         .nodepool_addr
                         .lock()
@@ -974,7 +1025,7 @@ pub fn start_registration_loop(
                                     &worker_addr,
                                     executor.get_resource_spec(),
                                     &registration.location,
-                                    &registration.token,
+                                    &token,
                                     Some(capability_report.clone()),
                                     benchmark_report,
                                     resource_observation_to_proto(
@@ -1000,7 +1051,7 @@ pub fn start_registration_loop(
                                         // unreachable Nodepool never delays the registration
                                         // loop's first heartbeat.
                                         let endpoint = current_endpoint.clone();
-                                        let token = registration.token.clone();
+                                        let token = token.clone();
                                         let worker_id = registration.worker_id.clone();
                                         let executor = Arc::clone(&executor);
                                         tokio::spawn(async move {
@@ -1042,7 +1093,7 @@ pub fn start_registration_loop(
                             &registration.worker_id,
                             if availability.accepts_tasks { "IDLE" } else { "BUSY" },
                             usage,
-                            &registration.token,
+                            &token,
                             Some(capability_report),
                             benchmark_snapshot.filter(|_| current_payload != last_sent_benchmark),
                             resource_observation_to_proto(
@@ -1092,7 +1143,7 @@ pub struct SessionLoopConfig {
     pub worker_id: String,
     pub username: String,
     pub client_instance_id: String,
-    pub token: String,
+    pub token: LoopToken,
     pub interval: Duration,
     pub service: Arc<GrpcWorkerNodeService>,
     pub require_external_overlay: bool,
@@ -1103,6 +1154,100 @@ enum SessionRunOutcome {
     Reconnect,
     Terminal,
     Shutdown,
+    /// The hello carried no resume token and Nodepool refused it while a previous
+    /// session's record for this identity is still live. Retry after a wait.
+    ResumeWait,
+}
+
+/// Nodepool keeps a silent session's resume record for 240 s after its last
+/// heartbeat (client-core `DEFAULT_RESUME_TTL_SECS`). worker-executor does not
+/// depend on client-core, so that figure is restated here. The wait runs past it
+/// so a refused hello is retried until the stale record has expired.
+const TOKENLESS_RESUME_WAIT_WINDOW: Duration = Duration::from_secs(300);
+const TOKENLESS_RESUME_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// The part of Nodepool's refusal text that names a resume token (client-core
+/// `SessionError::InvalidResumeToken`). Authorization refusals do not contain it.
+const SERVER_RESUME_REJECTION_MARKER: &str = "resume token";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenRejection {
+    /// The hello carried no resume token and Nodepool still holds a live record
+    /// for this session identity, so the Worker waits for that record to expire.
+    ResumeWait,
+    Terminal,
+}
+
+fn classify_session_open_rejection(
+    code: tonic::Code,
+    message: &str,
+    sent_resume_token: bool,
+) -> OpenRejection {
+    if !sent_resume_token
+        && code == tonic::Code::PermissionDenied
+        && message.contains(SERVER_RESUME_REJECTION_MARKER)
+    {
+        OpenRejection::ResumeWait
+    } else {
+        OpenRejection::Terminal
+    }
+}
+
+/// The next wait after a refused hello, or `None` once the resume window has closed.
+fn resume_wait_after(elapsed: Duration, current: Duration) -> Option<Duration> {
+    if elapsed >= TOKENLESS_RESUME_WAIT_WINDOW {
+        None
+    } else {
+        Some((current * 2).min(TOKENLESS_RESUME_WAIT_MAX_BACKOFF))
+    }
+}
+
+/// Session loops running in this process, counted per Worker id from the moment
+/// they start until their task ends.
+fn live_session_loops() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Counts one running session loop for a Worker until it is dropped.
+struct LiveSessionLoop {
+    worker_id: String,
+}
+
+fn register_live_session_loop(worker_id: &str) -> LiveSessionLoop {
+    let mut loops = live_session_loops()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    *loops.entry(worker_id.to_string()).or_insert(0) += 1;
+    LiveSessionLoop {
+        worker_id: worker_id.to_string(),
+    }
+}
+
+impl Drop for LiveSessionLoop {
+    fn drop(&mut self) {
+        let mut loops = live_session_loops()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let remove = match loops.get_mut(&self.worker_id) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if remove {
+            loops.remove(&self.worker_id);
+        }
+    }
+}
+
+/// Whether a session loop for this Worker is already running in this process.
+pub(crate) fn has_live_session_loop(worker_id: &str) -> bool {
+    live_session_loops()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains_key(worker_id)
 }
 
 pub fn start_session_loop(
@@ -1110,10 +1255,15 @@ pub fn start_session_loop(
     config: SessionLoopConfig,
 ) -> watch::Sender<bool> {
     let (tx, mut shutdown) = watch::channel(false);
+    // Counted before the task runs, so a registration that arrives right after this
+    // call sees the loop instead of opening a second session for the same Worker.
+    let live = register_live_session_loop(&config.worker_id);
     tokio::spawn(async move {
+        let _live = live;
         let mut resume_token = None;
         let mut last_received_sequence = 0;
         let mut backoff = Duration::from_secs(1);
+        let mut resume_wait_started: Option<std::time::Instant> = None;
         loop {
             let result = run_worker_session(
                 executor.clone(),
@@ -1123,28 +1273,40 @@ pub fn start_session_loop(
                 &mut shutdown,
             )
             .await;
-            match result {
+            let wait = match result {
                 Ok(SessionRunOutcome::Shutdown) | Ok(SessionRunOutcome::Terminal) => break,
-                Ok(SessionRunOutcome::Reconnect) | Err(_) => {
-                    backoff = if matches!(result, Ok(SessionRunOutcome::Reconnect)) {
-                        Duration::from_secs(1)
-                    } else {
-                        if let Err(error) = result.as_ref() {
-                            warn!(
-                                worker_id = %config.worker_id,
-                                error = %error,
-                                "Worker outbound session attempt failed; retrying with backoff"
-                            );
-                        }
-                        (backoff + backoff).min(Duration::from_secs(30))
+                Ok(SessionRunOutcome::Reconnect) => {
+                    resume_wait_started = None;
+                    backoff = Duration::from_secs(1);
+                    backoff
+                }
+                Ok(SessionRunOutcome::ResumeWait) => {
+                    let started = *resume_wait_started.get_or_insert_with(std::time::Instant::now);
+                    let Some(next) = resume_wait_after(started.elapsed(), backoff) else {
+                        warn!(
+                            worker_id = %config.worker_id,
+                            "Worker outbound session was still refused when its resume window closed; stopping until the next registration"
+                        );
+                        break;
                     };
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {}
-                        changed = shutdown.changed() => {
-                            if changed.is_ok() && *shutdown.borrow() {
-                                break;
-                            }
-                        }
+                    backoff = next;
+                    backoff
+                }
+                Err(error) => {
+                    warn!(
+                        worker_id = %config.worker_id,
+                        error = %error,
+                        "Worker outbound session attempt failed; retrying with backoff"
+                    );
+                    backoff = (backoff + backoff).min(Duration::from_secs(30));
+                    backoff
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_ok() && *shutdown.borrow() {
+                        break;
                     }
                 }
             }
@@ -1204,13 +1366,14 @@ async fn run_worker_session(
         .max_encoding_message_size(hivemind_proto::WORKER_SESSION_FRAME_MAX_BYTES);
     let (sender, receiver) = mpsc::channel(64);
     let capability_report = capability_report_to_proto(&executor.dynamic_capability_report())?;
+    let sent_resume_token = resume_token.is_some();
     send_client_frame(
         &sender,
         WorkerSessionClientFrame {
             frame: Some(worker_session_client_frame::Frame::Hello(
                 WorkerSessionHello {
                     protocol_version: hivemind_proto::WORKER_SESSION_PROTOCOL_VERSION,
-                    token: config.token.clone(),
+                    token: config.token.current(),
                     worker_id: config.worker_id.clone(),
                     owner: config.username.clone(),
                     client_instance_id: config.client_instance_id.clone(),
@@ -1229,16 +1392,30 @@ async fn run_worker_session(
     .await
     {
         Ok(Ok(response)) => response,
-        Ok(Err(status)) if is_terminal_session_status(&status) => {
-            warn!(
-                worker_id = %config.worker_id,
-                code = ?status.code(),
-                reason = %sanitize_status_reason(status.message(), &config.token),
-                "Worker outbound session was rejected by Nodepool; not retrying"
-            );
-            return Ok(SessionRunOutcome::Terminal);
-        }
-        Ok(Err(status)) => anyhow::bail!("Worker session open failed: {status}"),
+        Ok(Err(status)) => match classify_session_open_rejection(
+            status.code(),
+            status.message(),
+            sent_resume_token,
+        ) {
+            OpenRejection::ResumeWait => {
+                warn!(
+                    worker_id = %config.worker_id,
+                    reason = %sanitize_status_reason(status.message(), &config.token.current()),
+                    "Worker outbound session was refused while Nodepool still holds its previous resume record; retrying after the window"
+                );
+                return Ok(SessionRunOutcome::ResumeWait);
+            }
+            OpenRejection::Terminal if is_terminal_session_status(&status) => {
+                warn!(
+                    worker_id = %config.worker_id,
+                    code = ?status.code(),
+                    reason = %sanitize_status_reason(status.message(), &config.token.current()),
+                    "Worker outbound session was rejected by Nodepool; not retrying"
+                );
+                return Ok(SessionRunOutcome::Terminal);
+            }
+            OpenRejection::Terminal => anyhow::bail!("Worker session open failed: {status}"),
+        },
         Err(_) => anyhow::bail!("Worker session open timed out"),
     };
     let mut inbound = response.into_inner();
@@ -2055,7 +2232,7 @@ mod tests {
                 worker_addr: Arc::new(Mutex::new("127.0.0.1:50053".into())),
                 worker_grpc_addr: "127.0.0.1:50053".into(),
                 location: "test".into(),
-                token: "issued-token".into(),
+                token: super::LoopToken::fixed("issued-token"),
                 interval: Duration::from_millis(100),
                 require_external_overlay: false,
             },
@@ -2529,6 +2706,327 @@ mod tests {
             executor.benchmark.threads(),
             1.min(available),
             "the coordinator adopts the contracted budget"
+        );
+    }
+}
+
+#[cfg(test)]
+mod resume_wait_tests {
+    use super::*;
+    use crate::grpc_server::WorkerGrpcState;
+    use hivemind_config::HivemindConfig;
+    use hivemind_proto::{
+        WorkerSessionServerFrame, WorkerSessionWelcome, WORKER_SESSION_PROTOCOL_VERSION,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The text Nodepool returns when a hello without a resume token meets a live
+    // resume record: client-core `SessionError::InvalidResumeToken`
+    // (crates/client-core/src/lib.rs), mapped to PermissionDenied by
+    // node-manager/src/outbound_session.rs `session_error_status`.
+    const SERVER_RESUME_REJECTION: &str = "session resume token is invalid or expired";
+
+    #[test]
+    fn a_tokenless_resume_refusal_waits_and_every_other_refusal_stays_terminal() {
+        assert_eq!(
+            classify_session_open_rejection(
+                tonic::Code::PermissionDenied,
+                SERVER_RESUME_REJECTION,
+                false
+            ),
+            OpenRejection::ResumeWait
+        );
+        // A worker that sent its own token and was refused has been taken over by
+        // another client; retrying with the same token cannot succeed.
+        assert_eq!(
+            classify_session_open_rejection(
+                tonic::Code::PermissionDenied,
+                SERVER_RESUME_REJECTION,
+                true
+            ),
+            OpenRejection::Terminal
+        );
+        // Authorization refusals from the same handshake are not resume refusals.
+        assert_eq!(
+            classify_session_open_rejection(
+                tonic::Code::PermissionDenied,
+                "Worker session owner does not match token",
+                false
+            ),
+            OpenRejection::Terminal
+        );
+        assert_eq!(
+            classify_session_open_rejection(
+                tonic::Code::Unauthenticated,
+                SERVER_RESUME_REJECTION,
+                false
+            ),
+            OpenRejection::Terminal
+        );
+    }
+
+    #[test]
+    fn the_resume_wait_doubles_up_to_thirty_seconds_then_gives_up_at_the_window() {
+        let window = TOKENLESS_RESUME_WAIT_WINDOW;
+        assert_eq!(
+            resume_wait_after(Duration::ZERO, Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            resume_wait_after(Duration::ZERO, Duration::from_secs(16)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resume_wait_after(Duration::ZERO, Duration::from_secs(30)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resume_wait_after(window - Duration::from_secs(1), Duration::from_secs(30)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(resume_wait_after(window, Duration::from_secs(30)), None);
+        assert_eq!(
+            resume_wait_after(window + Duration::from_secs(1), Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_wait_outlasts_the_servers_resume_window_and_stops_within_five_minutes() {
+        // Nodepool keeps a silent session's resume record for 240 s after its last
+        // heartbeat (client-core DEFAULT_RESUME_TTL_SECS). The wait must cover that
+        // and then stop, so a worker that never reconnects does not retry forever.
+        let mut elapsed = Duration::ZERO;
+        let mut backoff = Duration::from_secs(1);
+        let mut attempts = 0_u32;
+        while let Some(next) = resume_wait_after(elapsed, backoff) {
+            elapsed += next;
+            backoff = next;
+            attempts += 1;
+        }
+        assert!(
+            elapsed >= Duration::from_secs(240),
+            "waited {elapsed:?}, shorter than the server's resume window"
+        );
+        assert!(
+            elapsed < Duration::from_secs(330),
+            "waited {elapsed:?}, longer than the five-minute cap"
+        );
+        assert!(attempts <= 20, "too many retries: {attempts}");
+    }
+
+    #[test]
+    fn a_live_session_loop_is_visible_per_worker_until_its_last_guard_drops() {
+        let worker = "b4-registry-worker-a";
+        let other = "b4-registry-worker-b";
+        assert!(!has_live_session_loop(worker));
+        let first = register_live_session_loop(worker);
+        let second = register_live_session_loop(worker);
+        assert!(has_live_session_loop(worker));
+        assert!(!has_live_session_loop(other));
+        drop(first);
+        assert!(has_live_session_loop(worker));
+        drop(second);
+        assert!(!has_live_session_loop(worker));
+    }
+
+    /// A Nodepool stand-in for `OpenSession`. While `refusals_left` lasts it refuses
+    /// each tokenless hello with the text Nodepool uses for a live resume record, then
+    /// accepts the next hello with a valid welcome.
+    #[derive(Clone)]
+    struct ResumeRecordStandIn {
+        refusals_left: Arc<AtomicUsize>,
+        tokenless_hellos: Arc<AtomicUsize>,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl hivemind_proto::WorkerSessionService for ResumeRecordStandIn {
+        type OpenSessionStream = std::pin::Pin<
+            Box<
+                dyn tokio_stream::Stream<Item = Result<WorkerSessionServerFrame, tonic::Status>>
+                    + Send,
+            >,
+        >;
+
+        async fn open_session(
+            &self,
+            request: tonic::Request<tonic::Streaming<WorkerSessionClientFrame>>,
+        ) -> Result<tonic::Response<Self::OpenSessionStream>, tonic::Status> {
+            let mut inbound = request.into_inner();
+            let first = inbound.message().await?.and_then(|frame| frame.frame);
+            let Some(worker_session_client_frame::Frame::Hello(hello)) = first else {
+                return Err(tonic::Status::invalid_argument("a hello frame comes first"));
+            };
+            if hello.resume_token.is_empty() {
+                self.tokenless_hellos.fetch_add(1, Ordering::SeqCst);
+                let refused = self
+                    .refusals_left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                if refused {
+                    return Err(tonic::Status::permission_denied(SERVER_RESUME_REJECTION));
+                }
+            }
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<WorkerSessionServerFrame, tonic::Status>>(4);
+            let welcome = WorkerSessionServerFrame {
+                frame: Some(worker_session_server_frame::Frame::Welcome(
+                    WorkerSessionWelcome {
+                        success: true,
+                        status_message: String::new(),
+                        protocol_version: WORKER_SESSION_PROTOCOL_VERSION,
+                        session_id: "b4-session".into(),
+                        worker_id: hello.worker_id,
+                        owner: hello.owner,
+                        client_instance_id: hello.client_instance_id,
+                        resume_token: "b4-resume-token".into(),
+                        next_delivery_sequence: 1,
+                        resume_after_sequence: 0,
+                    },
+                )),
+            };
+            tx.send(Ok(welcome))
+                .await
+                .map_err(|_| tonic::Status::internal("the welcome could not be queued"))?;
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                // Keep the session open until the Worker closes its side.
+                while let Ok(Some(_)) = inbound.message().await {}
+                drop(tx);
+            });
+            let stream: Self::OpenSessionStream = Box::pin(ReceiverStream::new(rx));
+            Ok(tonic::Response::new(stream))
+        }
+    }
+
+    fn reserve_local_addr() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port is free");
+        listener
+            .local_addr()
+            .expect("the reserved port has an address")
+    }
+
+    async fn wait_until_listening(addr: std::net::SocketAddr) {
+        for _ in 0..200 {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the stand-in Nodepool never started listening on {addr}");
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the condition was not reached within {limit:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_tokenless_hello_waits_for_the_record_to_expire_and_then_connects() {
+        let worker_id = "b4-wiring-worker";
+        let addr = reserve_local_addr();
+        let standin = ResumeRecordStandIn {
+            refusals_left: Arc::new(AtomicUsize::new(1)),
+            tokenless_hellos: Arc::new(AtomicUsize::new(0)),
+            accepted: Arc::new(AtomicUsize::new(0)),
+        };
+        let server = standin.clone();
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(hivemind_proto::WorkerSessionServiceServer::new(server))
+                .serve(addr)
+                .await;
+        });
+        wait_until_listening(addr).await;
+
+        let executor = Arc::new(WorkerExecutor::new(HivemindConfig::default()));
+        let state = Arc::new(WorkerGrpcState::new(
+            HivemindConfig::default(),
+            executor.clone(),
+            worker_id.to_string(),
+        ));
+        let stop = start_session_loop(
+            executor,
+            SessionLoopConfig {
+                nodepool_addr: Arc::new(std::sync::Mutex::new(format!("http://{addr}"))),
+                worker_id: worker_id.to_string(),
+                username: "owner".to_string(),
+                client_instance_id: "b4-client".to_string(),
+                token: super::LoopToken::fixed("issued-token"),
+                interval: Duration::from_millis(50),
+                service: Arc::new(GrpcWorkerNodeService::new(state)),
+                require_external_overlay: false,
+            },
+        );
+        assert!(has_live_session_loop(worker_id));
+
+        let accepted = standin.accepted.clone();
+        wait_for(
+            || accepted.load(Ordering::SeqCst) == 1,
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(
+            standin.tokenless_hellos.load(Ordering::SeqCst),
+            2,
+            "one refused tokenless hello, then one accepted"
+        );
+        assert!(
+            has_live_session_loop(worker_id),
+            "a connected loop stays counted"
+        );
+
+        stop.send(true)
+            .expect("the session loop is still listening for shutdown");
+        wait_for(
+            || !has_live_session_loop(worker_id),
+            Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    #[test]
+    fn loop_token_follows_the_latest_registration_of_its_worker() {
+        let slot: crate::control_api::SharedRegisteredIdentity = Default::default();
+        crate::control_api::remember_registered_identity(
+            &slot,
+            "smoke-owner",
+            "worker-1",
+            "token-a",
+        );
+        let token = super::LoopToken::registered(slot.clone(), "worker-1", "token-a");
+        assert_eq!(token.current(), "token-a");
+
+        // A later registration of the same Worker is the token from the next attempt on.
+        crate::control_api::remember_registered_identity(
+            &slot,
+            "smoke-owner",
+            "worker-1",
+            "token-b",
+        );
+        assert_eq!(token.current(), "token-b");
+
+        // Another Worker's registration never hands this loop its token.
+        crate::control_api::remember_registered_identity(
+            &slot,
+            "smoke-owner",
+            "worker-2",
+            "token-c",
+        );
+        assert_ne!(token.current(), "token-c");
+
+        assert_eq!(
+            super::LoopToken::fixed("fixed-token").current(),
+            "fixed-token"
         );
     }
 }

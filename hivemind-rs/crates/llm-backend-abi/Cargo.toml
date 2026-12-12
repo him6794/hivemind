@@ -1,0 +1,12 @@
+[package]
+name = "hivemind-llm-backend-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI between the Hivemind Worker and an LLM backend module loaded from a verified package"
+
+[dependencies]
+libloading = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

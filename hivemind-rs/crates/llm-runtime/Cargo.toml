@@ -8,6 +8,10 @@ license.workspace = true
 name = "llm-local"
 path = "src/bin/llm-local.rs"
 
+[[bin]]
+name = "llm-sandbox-bridge"
+path = "src/bin/llm-sandbox-bridge.rs"
+
 [dependencies]
 anyhow.workspace = true
 hex.workspace = true
@@ -19,5 +23,20 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+hivemind-llm-backend-abi = { path = "../llm-backend-abi" }
 hivemind-model-catalog = { path = "../model-catalog" }
 hivemind-model-swarm = { path = "../model-swarm" }
+zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

@@ -32,6 +32,7 @@ hivemind-managed-consensus = { path = "../managed-consensus" }
 hivemind-client-core = { path = "../client-core" }
 hivemind-model-catalog = { path = "../model-catalog" }
 hivemind-model-swarm = { path = "../model-swarm" }
+hivemind-llm-verifier = { path = "../llm-verifier" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
 tokio-stream.workspace = true
 

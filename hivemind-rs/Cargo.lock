@@ -2052,6 +2052,7 @@ dependencies = [
  "hivemind-common",
  "hivemind-config",
  "hivemind-database",
+ "hivemind-llm-host",
  "hivemind-master-api",
  "hivemind-models",
  "hivemind-node-manager",
@@ -2095,6 +2096,7 @@ name = "hivemind-client-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "boringtun",
  "dirs 5.0.1",
  "ed25519-dalek",
@@ -2164,11 +2166,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "hivemind-llm-backend-abi"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "hivemind-llm-backend-llamacpp"
+version = "0.1.0"
+dependencies = [
+ "hivemind-llm-backend-abi",
+ "hivemind-llm-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "hivemind-llm-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "hex",
+ "hivemind-auth",
+ "hivemind-llm-backend-abi",
+ "hivemind-llm-runtime",
+ "hivemind-model-catalog",
+ "hivemind-model-swarm",
+ "hivemind-models",
+ "hivemind-proto",
+ "rand 0.8.7",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "zip",
+]
+
+[[package]]
 name = "hivemind-llm-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "hivemind-llm-backend-abi",
  "hivemind-model-catalog",
  "hivemind-model-swarm",
  "rand 0.8.7",
@@ -2179,6 +2227,8 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2288,6 +2338,7 @@ dependencies = [
  "hivemind-client-core",
  "hivemind-config",
  "hivemind-database",
+ "hivemind-llm-verifier",
  "hivemind-managed-consensus",
  "hivemind-model-catalog",
  "hivemind-model-swarm",

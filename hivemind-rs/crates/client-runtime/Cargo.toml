@@ -22,6 +22,7 @@ tracing.workspace = true
 boringtun.workspace = true
 rand.workspace = true
 hex.workspace = true
+base64 = "0.22"
 dirs = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]

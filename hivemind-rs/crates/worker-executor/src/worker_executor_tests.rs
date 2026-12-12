@@ -860,6 +860,7 @@ fn synthetic_resources(available_memory_gb: i32, vram_available_mb: i64) -> Syst
             vram_used_mb: 1024,
             vram_available_mb,
             gpu_utilization_percent: 10.0,
+            temperature_c: None,
         }]
     } else {
         Vec::new()
@@ -936,4 +937,97 @@ fn test_task(task_id: &str) -> Task {
         last_update: now,
         completed_at: None,
     }
+}
+
+fn nominal_host_sample() -> resource_policy::HostTelemetrySample {
+    resource_policy::HostTelemetrySample {
+        idle_secs: 600,
+        local_hour: 12,
+        on_ac_power: true,
+        battery_pct: None,
+        fullscreen_foreground: false,
+        external_gpu_util_pct: 0,
+        cpu_temp_c: None,
+        gpu_temp_c: None,
+        battery_temp_c: None,
+        vram_used_percent: None,
+    }
+}
+
+#[test]
+fn a_default_worker_takes_work_only_while_plugged_in() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        idle_secs: 0,
+        on_ac_power: false,
+        battery_pct: Some(80),
+        ..nominal_host_sample()
+    });
+    let on_battery = executor.sharing_status();
+    assert!(
+        !on_battery.accepts_tasks,
+        "a default Worker on battery takes no work: {on_battery:?}"
+    );
+    assert_eq!(
+        on_battery.paused_reason.as_deref(),
+        Some("on_battery_power")
+    );
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        idle_secs: 0,
+        on_ac_power: true,
+        battery_pct: None,
+        ..nominal_host_sample()
+    });
+    assert!(executor.sharing_status().accepts_tasks);
+}
+
+#[test]
+fn a_fullscreen_foreground_window_holds_new_work_and_says_why() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        fullscreen_foreground: true,
+        ..nominal_host_sample()
+    });
+    let status = executor.sharing_status();
+    assert!(!status.accepts_tasks);
+    assert_eq!(
+        status.paused_reason.as_deref(),
+        Some("fullscreen_foreground_active")
+    );
+}
+
+#[test]
+fn a_cpu_past_its_hard_temperature_limit_holds_new_work_and_says_why() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        cpu_temp_c: Some(95.0),
+        ..nominal_host_sample()
+    });
+    let status = executor.sharing_status();
+    assert!(!status.accepts_tasks);
+    assert!(status
+        .paused_reason
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("cpu_overtemp")));
+}
+
+#[test]
+fn the_settings_page_says_when_no_temperature_can_be_read() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_telemetry_for_test(nominal_host_sample());
+    assert!(!executor.resource_settings_view().temperature_detected);
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        cpu_temp_c: Some(55.0),
+        ..nominal_host_sample()
+    });
+    assert!(executor.resource_settings_view().temperature_detected);
+}
+
+#[test]
+fn the_settings_page_knows_whether_the_worker_has_a_gpu() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_sample_for_test(synthetic_resources(8, 0));
+    assert!(!executor.resource_settings_view().gpu_present);
+    executor.set_resource_sample_for_test(synthetic_resources(8, 6 * 1024));
+    assert!(executor.resource_settings_view().gpu_present);
 }

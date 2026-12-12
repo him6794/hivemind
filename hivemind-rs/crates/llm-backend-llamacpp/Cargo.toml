@@ -1,0 +1,15 @@
+[package]
+name = "hivemind-llm-backend-llamacpp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hivemind LLM backend module for llama.cpp on the CPU, loaded as a shared library from a verified backend package"
+
+[lib]
+name = "hivemind_llm_backend_llamacpp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hivemind-llm-backend-abi = { path = "../llm-backend-abi" }
+hivemind-llm-runtime = { path = "../llm-runtime" }
+tokio.workspace = true

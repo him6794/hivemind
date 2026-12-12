@@ -1,7 +1,8 @@
 use anyhow::Result;
 use axum::{
-    extract::State,
+    extract::{rejection::QueryRejection, Query, State},
     http::{header, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -10,6 +11,7 @@ use hivemind_config::{HivemindConfig, WorkerAdmissionMode};
 use hivemind_models::observations::HardwareBenchmarkReport;
 use hivemind_models::ResourceSpec;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 
@@ -18,6 +20,9 @@ use crate::nodepool_client::{
     self, capability_report_to_proto, login_to_nodepool, register_once_with_capability_report,
 };
 use crate::{ResourceSample, WorkerExecutor};
+use client_runtime::web_auth_slot::{
+    self as web_auth, CallbackDecision, WebAuthSlot, WebAuthStatus,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerProfile {
@@ -89,15 +94,80 @@ pub struct ControlApiState {
         std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     pub session_shutdown:
         std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    /// The Worker's single browser sign-in attempt and its outcome.
+    pub web_auth: std::sync::Arc<std::sync::Mutex<web_auth::WebAuthSlot>>,
+    /// The identity the latest successful registration used. Model status reports read it.
+    pub registered_identity: SharedRegisteredIdentity,
+}
+
+/// The Nodepool token, Worker ID and account that the latest successful registration used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredIdentity {
+    pub worker_id: String,
+    pub owner: String,
+    pub token: String,
+}
+
+/// Shared by the registration handler and the model status reporter.
+pub type SharedRegisteredIdentity = std::sync::Arc<std::sync::Mutex<Option<RegisteredIdentity>>>;
+
+/// The message a refused registration carries. The Worker UI shows its own translation of this exact text.
+pub const WORKER_BOUND_TO_OTHER_ACCOUNT_MESSAGE: &str = "This Worker is already connected to another account. Restart the Worker before signing in with a different account.";
+
+/// Records the identity that a Nodepool registration has just used.
+pub fn remember_registered_identity(
+    slot: &SharedRegisteredIdentity,
+    owner: &str,
+    worker_id: &str,
+    token: &str,
+) {
+    let mut guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+    *guard = Some(RegisteredIdentity {
+        worker_id: worker_id.to_string(),
+        owner: owner.to_string(),
+        token: token.to_string(),
+    });
+}
+
+/// A Worker process keeps the identity of its first successful registration until it restarts, because the
+/// registration and session loops keep running with that identity. A registration for another account, or for
+/// another Worker ID, would leave those loops and the dashboard on different identities, so it is refused.
+pub fn registration_switches_identity(
+    current: Option<&RegisteredIdentity>,
+    owner: &str,
+    worker_id: &str,
+) -> bool {
+    current.is_some_and(|identity| {
+        identity.worker_id != worker_id || (!identity.owner.is_empty() && identity.owner != owner)
+    })
+}
+
+/// Returns `(token, worker_id)` of the latest registration, or `None` before the first one.
+pub fn registered_identity_snapshot(slot: &SharedRegisteredIdentity) -> Option<(String, String)> {
+    slot.lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .map(|identity| (identity.token.clone(), identity.worker_id.clone()))
 }
 
 impl ControlApiState {
+    fn web_auth_slot(&self) -> std::sync::MutexGuard<'_, WebAuthSlot> {
+        self.web_auth.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn set_worker_addr(&self, addr: impl Into<String>) {
         let mut guard = self
             .worker_addr
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         *guard = addr.into();
+    }
+
+    fn worker_addr_snapshot(&self) -> String {
+        self.worker_addr
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     fn nodepool_addr(&self) -> String {
@@ -148,7 +218,11 @@ impl ControlApiState {
                 worker_addr: self.worker_addr.clone(),
                 worker_grpc_addr: self.config.server.worker_grpc_addr.clone(),
                 location: self.profile.location.clone(),
-                token: token.to_string(),
+                token: nodepool_client::LoopToken::registered(
+                    self.registered_identity.clone(),
+                    worker_id,
+                    token,
+                ),
                 interval: std::time::Duration::from_secs(10),
                 require_external_overlay: client_runtime::external_overlay_required(
                     &self.config,
@@ -171,7 +245,11 @@ impl ControlApiState {
             .session_shutdown
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if guard.as_ref().is_some_and(|shutdown| !shutdown.is_closed()) {
+        // A loop started at process startup is not in this slot, so the slot alone
+        // cannot tell that the Worker is already connected. Count loops per Worker.
+        if guard.as_ref().is_some_and(|shutdown| !shutdown.is_closed())
+            || nodepool_client::has_live_session_loop(worker_id)
+        {
             return;
         }
         let Some(worker_service) = self.worker_service.clone() else {
@@ -189,7 +267,11 @@ impl ControlApiState {
                 worker_id: worker_id.to_string(),
                 username: username.to_string(),
                 client_instance_id,
-                token: token.to_string(),
+                token: nodepool_client::LoopToken::registered(
+                    self.registered_identity.clone(),
+                    worker_id,
+                    token,
+                ),
                 interval: std::time::Duration::from_secs(10),
                 service: worker_service,
                 require_external_overlay: client_runtime::external_overlay_required(
@@ -342,6 +424,8 @@ pub fn router(profile: WorkerProfile) -> Router {
             ))),
             registration_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            web_auth: std::sync::Arc::new(std::sync::Mutex::new(WebAuthSlot::default())),
+            registered_identity: Default::default(),
         },
         &config.server.worker_control_cors_allowed_origins,
     )
@@ -372,6 +456,8 @@ pub fn router_with_profile_and_allowed_origins(
             ))),
             registration_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            web_auth: std::sync::Arc::new(std::sync::Mutex::new(WebAuthSlot::default())),
+            registered_identity: Default::default(),
         },
         allowed_origins,
     )
@@ -390,10 +476,17 @@ pub fn router_with_ui_dir(
         .route("/api/benchmark", get(benchmark_status))
         .route("/api/benchmark/rerun", post(benchmark_rerun))
         .route("/api/sharing", get(sharing_status).post(update_sharing))
+        .route(
+            "/api/resource-settings",
+            get(resource_settings_status).post(update_resource_settings),
+        )
         .route("/api/vpn/bootstrap", post(bootstrap_vpn))
         .route("/api/vpn/status", get(vpn_status))
         .route("/api/login", post(login))
         .route("/api/register-worker", post(register_worker))
+        .route("/api/auth/start", post(web_auth_start))
+        .route("/api/auth/callback", get(web_auth_callback))
+        .route("/api/auth/status", get(web_auth_status))
         .with_state(state)
         .layer(cors);
     match ui_dir.filter(|dir| std::path::Path::new(dir).is_dir()) {
@@ -434,6 +527,8 @@ pub async fn serve(addr: &str, profile: WorkerProfile) -> Result<()> {
             ))),
             registration_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            web_auth: std::sync::Arc::new(std::sync::Mutex::new(WebAuthSlot::default())),
+            registered_identity: Default::default(),
         },
         &config.server.worker_control_cors_allowed_origins,
         Some(&config.server.worker_ui_dir),
@@ -574,6 +669,56 @@ async fn update_sharing(
             )
         })?;
     Ok(Json(state.executor.sharing_status()))
+}
+
+type ResourceSettingsResponse = std::result::Result<
+    Json<crate::resource_settings::ResourceSettingsView>,
+    (StatusCode, Json<StatusResponse>),
+>;
+
+async fn resource_settings_status(
+    State(state): State<ControlApiState>,
+    headers: axum::http::HeaderMap,
+) -> ResourceSettingsResponse {
+    authorize_sharing(&state, &headers).await?;
+    Ok(Json(state.executor.resource_settings_view()))
+}
+
+async fn update_resource_settings(
+    State(state): State<ControlApiState>,
+    headers: axum::http::HeaderMap,
+    Json(settings): Json<crate::resource_settings::ResourceSettings>,
+) -> ResourceSettingsResponse {
+    use crate::resource_settings::ResourceSettingsError;
+    authorize_sharing(&state, &headers).await?;
+    state
+        .executor
+        .apply_resource_settings(settings)
+        .await
+        .map_err(|error| {
+            let (status, message) = match &error {
+                ResourceSettingsError::Invalid(_) => (StatusCode::BAD_REQUEST, error.to_string()),
+                ResourceSettingsError::Save(_) => {
+                    tracing::warn!(error = %error, "Worker resource settings could not be saved");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Worker resource settings could not be saved".to_owned(),
+                    )
+                }
+                ResourceSettingsError::Models(_) => {
+                    tracing::warn!(error = %error, "hosted models could not be changed");
+                    (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+                }
+            };
+            (
+                status,
+                Json(StatusResponse {
+                    success: false,
+                    status_message: message,
+                }),
+            )
+        })?;
+    Ok(Json(state.executor.resource_settings_view()))
 }
 
 async fn worker_dashboard(
@@ -1077,186 +1222,228 @@ fn vpn_bootstrap_http_status(state: client_runtime::VpnBootstrapState) -> Status
     }
 }
 
+const WEB_AUTH_SUCCESS_TEXT: &str = "授權完成。可以回到 Worker 視窗，並關閉此頁面。";
+const WEB_AUTH_NOT_FOUND_MESSAGE: &str =
+    "This sign-in link is invalid or was already used. Return to the Worker window and start again.";
+
+#[derive(Serialize)]
+struct WebAuthStartResponse {
+    success: bool,
+    message: String,
+    authorize_url: String,
+}
+
+#[derive(Serialize)]
+struct WebAuthErrorResponse {
+    success: bool,
+    message: String,
+    /// A stable code the Worker UI can act on. Omitted for errors the UI only shows as text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+}
+
+/// Tells the Worker UI that this Worker is not connected to the website, so it can say so
+/// instead of asking the user to open the Worker app, which is already open.
+const WEBSITE_SIGN_IN_DISABLED_CODE: &str = "website_sign_in_disabled";
+
+#[derive(Serialize)]
+struct WebAuthStatusResponse {
+    success: bool,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl WebAuthStatusResponse {
+    fn new(state: &'static str) -> Self {
+        Self {
+            success: true,
+            state,
+            username: None,
+            token: None,
+            message: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WebAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// Starts a browser sign-in and returns the website page the user opens.
+async fn web_auth_start(State(state): State<ControlApiState>) -> Response {
+    let Some(website_base) = client_runtime::website_api_base(&state.config, ClientRole::Worker)
+    else {
+        return web_auth_disabled_response();
+    };
+    let Some(port) = web_auth::control_callback_port(&state.config.server.worker_control_http_addr)
+    else {
+        return web_auth_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The Worker control port is not valid for website sign-in.",
+        );
+    };
+    let attempt_state = client_runtime::web_auth_random_token(24);
+    let code_verifier = client_runtime::web_auth_random_token(32);
+    let code_challenge = client_runtime::web_auth_code_challenge(&code_verifier);
+    let authorize_url = web_auth::authorize_url(
+        &website_base,
+        web_auth::AUTHORIZE_WORKER_PAGE,
+        &web_auth::loopback_redirect_uri(port),
+        &attempt_state,
+        &code_challenge,
+    );
+    state
+        .web_auth_slot()
+        .begin(Instant::now(), attempt_state, code_verifier);
+    Json(WebAuthStartResponse {
+        success: true,
+        message: "Continue the sign-in in your browser.".into(),
+        authorize_url,
+    })
+    .into_response()
+}
+
+/// Receives the browser redirect from the website. The response is HTML because
+/// the browser navigates here directly.
+async fn web_auth_callback(
+    State(state): State<ControlApiState>,
+    query: Result<Query<WebAuthCallbackQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return web_auth_html(StatusCode::BAD_REQUEST, WEB_AUTH_NOT_FOUND_MESSAGE);
+    };
+    let decision = state.web_auth_slot().accept_callback(
+        Instant::now(),
+        query.state.as_deref().unwrap_or_default(),
+        query.code.as_deref(),
+        query.error.is_some(),
+    );
+    let exchange = match decision {
+        CallbackDecision::NoMatch => {
+            return web_auth_html(StatusCode::BAD_REQUEST, WEB_AUTH_NOT_FOUND_MESSAGE);
+        }
+        CallbackDecision::Failed { message } => {
+            return web_auth_html(StatusCode::BAD_REQUEST, message);
+        }
+        CallbackDecision::Exchange(exchange) => exchange,
+    };
+    // The lock is released before the network exchange starts.
+    let authorization = match client_runtime::website_api_base(&state.config, ClientRole::Worker) {
+        Some(base) => match client_runtime::website_exchange_worker_code(
+            &base,
+            &exchange.code,
+            &exchange.code_verifier,
+        )
+        .await
+        {
+            Ok(authorization) => Some(authorization),
+            Err(err) => {
+                tracing::warn!("Worker browser sign-in code exchange failed: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+    let succeeded = authorization.is_some();
+    let applied = state
+        .web_auth_slot()
+        .finish_exchange(exchange.attempt_id, authorization);
+    match (applied, succeeded) {
+        (false, _) => web_auth_html(StatusCode::BAD_REQUEST, WEB_AUTH_NOT_FOUND_MESSAGE),
+        (true, true) => web_auth_html(StatusCode::OK, WEB_AUTH_SUCCESS_TEXT),
+        (true, false) => web_auth_html(StatusCode::BAD_GATEWAY, web_auth::WEB_AUTH_FAILED_MESSAGE),
+    }
+}
+
+/// Reports the sign-in state to the Worker UI. An authorized token is returned
+/// once; the next read reports the slot as idle.
+async fn web_auth_status(State(state): State<ControlApiState>) -> Json<WebAuthStatusResponse> {
+    let status = state.web_auth_slot().poll_status(Instant::now());
+    Json(match status {
+        WebAuthStatus::Idle => WebAuthStatusResponse::new("idle"),
+        WebAuthStatus::Pending => WebAuthStatusResponse::new("pending"),
+        WebAuthStatus::Authorized { token, username } => WebAuthStatusResponse {
+            username: Some(username),
+            token: Some(token),
+            ..WebAuthStatusResponse::new("authorized")
+        },
+        WebAuthStatus::Failed { message } => WebAuthStatusResponse {
+            message: Some(message),
+            ..WebAuthStatusResponse::new("failed")
+        },
+    })
+}
+
+fn web_auth_json_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(WebAuthErrorResponse {
+            success: false,
+            message: message.to_owned(),
+            code: None,
+        }),
+    )
+        .into_response()
+}
+
+fn web_auth_disabled_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(WebAuthErrorResponse {
+            success: false,
+            message: "Website sign-in is disabled.".to_owned(),
+            code: Some(WEBSITE_SIGN_IN_DISABLED_CODE),
+        }),
+    )
+        .into_response()
+}
+
+fn web_auth_html(status: StatusCode, message: &str) -> Response {
+    let body = web_auth::callback_page_html("Hivemind Worker", message);
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn login(
     State(state): State<ControlApiState>,
     Json(body): Json<LoginBody>,
 ) -> (StatusCode, Json<LoginResponse>) {
     let require_external_overlay =
         client_runtime::external_overlay_required(&state.config, ClientRole::Worker);
-    // Prefer automatic website-api VPN bootstrap for remote workers. Local
-    // compose can disable it with WORKER_DISABLE_WEBSITE_VPN=1.
-    let bootstrap_endpoint = match client_runtime::ensure_user_vpn(
-        &state.config,
-        ClientRole::Worker,
-        &body.username,
-        &body.password,
-        None,
-    )
-    .await
-    {
-        Ok(Some(endpoint)) => {
-            state.set_nodepool_addr(endpoint.clone());
-            tracing::info!("Worker VPN bootstrap succeeded before nodepool login");
-            Some(endpoint)
-        }
-        Ok(None) if require_external_overlay => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(LoginResponse {
-                    success: false,
-                    message: "External overlay enrollment is required before Worker login".into(),
-                    token: None,
-                }),
-            );
-        }
-        Ok(None) => None,
-        Err(err) => {
-            let message = err.to_string();
-            tracing::warn!("Worker VPN bootstrap before login failed: {}", message);
-            if require_external_overlay
-                || message.contains("nodepool endpoint")
-                || message.contains("VPN bootstrap")
-                || message.contains("tailscale")
-                || message.contains("website-api")
-            {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(LoginResponse {
-                        success: false,
-                        message: format!("VPN/nodepool bootstrap failed: {message}"),
-                        token: None,
-                    }),
-                );
-            }
-            None
-        }
-    };
+    // Strict mode reaches Nodepool only through the enrolled overlay.
+    let vpn_state = client_runtime::current_vpn_status(ClientRole::Worker).state;
+    if require_external_overlay && vpn_state != client_runtime::VpnBootstrapState::Ready {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(LoginResponse {
+                success: false,
+                message: "External overlay enrollment is required before Worker login".into(),
+                token: None,
+            }),
+        );
+    }
 
+    // The password is checked with Nodepool only; the website never receives it.
     let nodepool_addr = state.nodepool_addr();
-    match login_to_nodepool(&nodepool_addr, &body.username, &body.password).await {
-        Ok(token) => {
-            // If nodepool was already reachable, still ensure VPN for subsequent
-            // overlay-only control-plane operations when website-api is configured.
-            match client_runtime::ensure_user_vpn(
-                &state.config,
-                ClientRole::Worker,
-                &body.username,
-                &body.password,
-                Some(token.as_str()),
-            )
-            .await
-            {
-                Ok(Some(endpoint)) => state.set_nodepool_addr(endpoint),
-                Ok(None) if require_external_overlay => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(LoginResponse {
-                            success: false,
-                            message: "External overlay enrollment was lost after Worker login"
-                                .into(),
-                            token: None,
-                        }),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) if require_external_overlay => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(LoginResponse {
-                            success: false,
-                            message: format!("VPN/nodepool bootstrap failed after login: {err}"),
-                            token: None,
-                        }),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("Worker VPN bootstrap after login failed: {}", err);
-                }
-            }
-            (
-                StatusCode::OK,
-                Json(LoginResponse {
-                    success: true,
-                    message: "Login successful".into(),
-                    token: Some(token),
-                }),
-            )
-        }
+    let token = match login_to_nodepool(&nodepool_addr, &body.username, &body.password).await {
+        Ok(token) => token,
         Err(err) => {
-            // VPN bootstrap already completed. Retry the configured endpoint
-            // directly instead of issuing another website login/VPN config,
-            // which previously added another 15-30 seconds to every failure.
-            if let Some(endpoint) = bootstrap_endpoint {
-                state.set_nodepool_addr(endpoint);
-                let retry_addr = state.nodepool_addr();
-                if let Err(retry_err) =
-                    login_to_nodepool(&retry_addr, &body.username, &body.password).await
-                {
-                    let message = retry_err.to_string();
-                    let status = if message.contains("invalid credentials")
-                        || message.contains("nodepool login failed")
-                    {
-                        StatusCode::UNAUTHORIZED
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    return (
-                        status,
-                        Json(LoginResponse {
-                            success: false,
-                            message: format!("nodepool unavailable after VPN bootstrap: {message}"),
-                            token: None,
-                        }),
-                    );
-                }
-            }
-
-            // Common remote path: website-api is public, nodepool is VPN-only.
-            if let Ok(Some(endpoint)) = client_runtime::ensure_user_vpn(
-                &state.config,
-                ClientRole::Worker,
-                &body.username,
-                &body.password,
-                None,
-            )
-            .await
-            {
-                state.set_nodepool_addr(endpoint);
-                let nodepool_addr = state.nodepool_addr();
-                match login_to_nodepool(&nodepool_addr, &body.username, &body.password).await {
-                    Ok(token) => {
-                        return (
-                            StatusCode::OK,
-                            Json(LoginResponse {
-                                success: true,
-                                message: "Login successful".into(),
-                                token: Some(token),
-                            }),
-                        );
-                    }
-                    Err(retry_err) => {
-                        let message = retry_err.to_string();
-                        let status = if message.contains("invalid credentials")
-                            || message.contains("nodepool login failed")
-                        {
-                            StatusCode::UNAUTHORIZED
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        };
-                        return (
-                            status,
-                            Json(LoginResponse {
-                                success: false,
-                                message: format!(
-                                    "nodepool unavailable after VPN bootstrap: {message}"
-                                ),
-                                token: None,
-                            }),
-                        );
-                    }
-                }
-            }
-
             let message = err.to_string();
             let status = if message.contains("invalid credentials")
                 || message.contains("nodepool login failed")
@@ -1265,16 +1452,55 @@ async fn login(
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            (
+            return (
                 status,
                 Json(LoginResponse {
                     success: false,
                     message,
                     token: None,
                 }),
-            )
+            );
+        }
+    };
+
+    // The issued token enrolls the VPN, as registration does. A reachable Nodepool needs none.
+    match client_runtime::ensure_user_vpn_for_token(&state.config, ClientRole::Worker, &token).await
+    {
+        Ok(Some(endpoint)) => state.set_nodepool_addr(endpoint),
+        Ok(None) if require_external_overlay => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(LoginResponse {
+                    success: false,
+                    message: "External overlay enrollment was lost after Worker login".into(),
+                    token: None,
+                }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) if require_external_overlay => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(LoginResponse {
+                    success: false,
+                    message: format!("VPN/nodepool bootstrap failed after login: {err}"),
+                    token: None,
+                }),
+            );
+        }
+        Err(err) => {
+            tracing::warn!("Worker VPN bootstrap after login failed: {}", err);
         }
     }
+
+    (
+        StatusCode::OK,
+        Json(LoginResponse {
+            success: true,
+            message: "Login successful".into(),
+            token: Some(token),
+        }),
+    )
 }
 
 async fn register_worker(
@@ -1360,27 +1586,40 @@ async fn register_worker(
         }
     }
 
-    let endpoint = match body
+    // Nodepool dials this address for model inference, so every registration needs one. A request that
+    // names none uses the address this Worker already advertises.
+    let requested_ip = body
         .ip
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        Some(requested) => match effective_worker_advertise_addr(&state, requested).await {
-            Ok(endpoint) => Some(endpoint),
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(StatusResponse {
-                        success: false,
-                        status_message: err.to_string(),
-                    }),
-                )
-            }
-        },
-        // Session-only registration: the outbound session carries task
-        // delivery and results, so no inbound callback address is required.
-        None => None,
+        .map(str::to_owned)
+        .or_else(|| {
+            fallback_registration_addr(
+                state.config.server.worker_advertise_addr.as_deref(),
+                &state.worker_addr_snapshot(),
+            )
+        });
+    let Some(requested_ip) = requested_ip else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(StatusResponse {
+                success: false,
+                status_message: "ip is required: set WORKER_ADVERTISE_ADDR to the address Nodepool can reach this Worker on".into(),
+            }),
+        );
+    };
+    let endpoint = match effective_worker_advertise_addr(&state, &requested_ip).await {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(StatusResponse {
+                    success: false,
+                    status_message: err.to_string(),
+                }),
+            )
+        }
     };
 
     let owner = if let Some(enrollment) = server_enrollment.as_ref() {
@@ -1418,12 +1657,10 @@ async fn register_worker(
             }
         }
     } else {
-        body.worker_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(&owner)
-            .to_string()
+        let machine_identity = state
+            .current_worker_identity()
+            .unwrap_or_else(|| state.profile.worker_id.clone());
+        registration_worker_id(body.worker_id.as_deref(), &machine_identity)
     };
     if !is_safe_worker_id(&worker_id) {
         return (
@@ -1431,6 +1668,22 @@ async fn register_worker(
             Json(StatusResponse {
                 success: false,
                 status_message: "Invalid worker_id".into(),
+            }),
+        );
+    }
+
+    // Refused before Nodepool is called, so a refused account never gets a Worker row.
+    let current_identity = state
+        .registered_identity
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    if registration_switches_identity(current_identity.as_ref(), &owner, &worker_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(StatusResponse {
+                success: false,
+                status_message: WORKER_BOUND_TO_OTHER_ACCOUNT_MESSAGE.into(),
             }),
         );
     }
@@ -1469,10 +1722,8 @@ async fn register_worker(
 
     let profile = WorkerProfile {
         worker_id: worker_id.to_string(),
-        // An empty address marks a session-only registration; Nodepool keeps
-        // the previous callback address for re-registrations of an existing
-        // Worker and the dispatcher relies on the outbound session instead.
-        ip: endpoint.unwrap_or_default(),
+        // The callback address Nodepool dials for model inference.
+        ip: endpoint,
         location: body
             .location
             .as_deref()
@@ -1534,6 +1785,12 @@ async fn register_worker(
     {
         Ok(()) => {
             state.set_worker_identity(&profile.worker_id);
+            remember_registered_identity(
+                &state.registered_identity,
+                &owner,
+                &profile.worker_id,
+                &token,
+            );
             if !profile.ip.is_empty() {
                 state.set_worker_addr(profile.ip.clone());
             }
@@ -1569,6 +1826,16 @@ async fn register_worker(
             )
         }
     }
+}
+
+/// The address a registration uses when its request names none: the configured advertise address, else the
+/// address this Worker already uses. `None` when neither is set.
+fn fallback_registration_addr(configured: Option<&str>, current: &str) -> Option<String> {
+    [configured.unwrap_or_default(), current]
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 async fn effective_worker_advertise_addr(
@@ -1666,10 +1933,22 @@ fn is_safe_worker_id(worker_id: &str) -> bool {
         && !worker_id.contains("..")
 }
 
+/// The worker_id a registration uses: the id the caller sent, else this Worker's machine identity
+/// (the id its profile reports and the UI sends). Never the owner's account name: Nodepool keys
+/// `worker_nodes` by worker_id alone, so an account's second machine would overwrite the first.
+fn registration_worker_id(requested: Option<&str>, machine_identity: &str) -> String {
+    requested
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(machine_identity)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
+    use hivemind_client_runtime::web_auth_slot::WebAuthSlot;
     use hivemind_config::HivemindConfig;
     use hivemind_models::ResourceSpec;
     use serde_json::Value;
@@ -1705,7 +1984,178 @@ mod tests {
             worker_identity: std::sync::Arc::new(std::sync::Mutex::new(Some("worker-1".into()))),
             registration_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            web_auth: std::sync::Arc::new(std::sync::Mutex::new(WebAuthSlot::default())),
+            registered_identity: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn web_auth_start_returns_authorize_url_and_marks_attempt_pending() {
+        let mut state = sample_state();
+        state.config.server.worker_control_http_addr = "0.0.0.0:19081".into();
+        let slot = state.web_auth.clone();
+        let app = super::router_with_allowed_origins(state, &[]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["success"], true);
+        let url = body["authorize_url"].as_str().unwrap();
+        // The callback host is always 127.0.0.1, even when the control API binds 0.0.0.0.
+        assert!(url.contains(
+            "/authorize-worker?redirect_uri=http%3A%2F%2F127.0.0.1%3A19081%2Fapi%2Fauth%2Fcallback&state="
+        ));
+        assert!(url.contains("&code_challenge="));
+        let status = slot.lock().unwrap().poll_status(std::time::Instant::now());
+        assert_eq!(status, super::WebAuthStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn web_auth_start_rejects_an_unusable_control_port() {
+        let mut state = sample_state();
+        state.config.server.worker_control_http_addr = "not-a-port".into();
+        let app = super::router_with_allowed_origins(state, &[]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn web_auth_disabled_answer_carries_the_code_the_ui_reads() {
+        let response = super::web_auth_disabled_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["message"], "Website sign-in is disabled.");
+        assert_eq!(body["code"], "website_sign_in_disabled");
+    }
+
+    #[tokio::test]
+    async fn web_auth_callback_with_unknown_state_returns_html_and_keeps_attempt() {
+        let state = sample_state();
+        let slot = state.web_auth.clone();
+        slot.lock().unwrap().begin(
+            std::time::Instant::now(),
+            "expected-state".into(),
+            "verifier-value".into(),
+        );
+        let app = super::router_with_allowed_origins(state, &[]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/callback?code=code-secret&state=forged-state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let headers = response.headers();
+        assert_eq!(
+            headers[axum::http::header::CONTENT_TYPE].to_str().unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            headers[axum::http::header::CACHE_CONTROL].to_str().unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            headers[axum::http::header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            "default-src 'none'"
+        );
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("<html"));
+        for secret in [
+            "code-secret",
+            "forged-state",
+            "expected-state",
+            "verifier-value",
+        ] {
+            assert!(!body.contains(secret));
+        }
+        let status = slot.lock().unwrap().poll_status(std::time::Instant::now());
+        assert_eq!(status, super::WebAuthStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn web_auth_status_hands_over_the_authorized_token_once() {
+        let state = sample_state();
+        let slot = state.web_auth.clone();
+        {
+            let mut guard = slot.lock().unwrap();
+            guard.begin(
+                std::time::Instant::now(),
+                "expected-state".into(),
+                "verifier-value".into(),
+            );
+            assert!(guard.finish_exchange(
+                1,
+                Some(hivemind_client_runtime::WebAuthorization {
+                    token: "account-token-value".into(),
+                    username: "alice".into(),
+                }),
+            ));
+        }
+        let app = super::router_with_allowed_origins(state, &[]);
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let first: Value =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(first["state"], "authorized");
+        assert_eq!(first["token"], "account-token-value");
+        assert_eq!(first["username"], "alice");
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let second: Value =
+            serde_json::from_slice(&to_bytes(second.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(second["state"], "idle");
+        assert!(second.get("token").is_none());
     }
 
     #[tokio::test]
@@ -1780,6 +2230,7 @@ mod tests {
                     vram_used_mb: 0,
                     vram_available_mb: 0,
                     gpu_utilization_percent: 0.0,
+                    temperature_c: None,
                 }],
                 gpu_inventory_supported: true,
                 gpu_utilization_supported: false,
@@ -2363,6 +2814,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn registration_without_an_address_uses_the_configured_then_current_address() {
+        assert_eq!(
+            super::fallback_registration_addr(Some(" 172.16.100.148:18253 "), "10.0.0.2:18253")
+                .as_deref(),
+            Some("172.16.100.148:18253")
+        );
+        assert_eq!(
+            super::fallback_registration_addr(Some("  "), "10.0.0.2:18253").as_deref(),
+            Some("10.0.0.2:18253")
+        );
+        assert_eq!(super::fallback_registration_addr(None, ""), None);
+    }
+
+    #[test]
+    fn registration_without_a_worker_id_uses_the_machine_identity() {
+        assert_eq!(
+            super::registration_worker_id(None, "DESKTOP-A"),
+            "DESKTOP-A"
+        );
+        assert_eq!(
+            super::registration_worker_id(Some("  "), "DESKTOP-A"),
+            "DESKTOP-A"
+        );
+        assert_eq!(
+            super::registration_worker_id(Some(" custom-1 "), "DESKTOP-A"),
+            "custom-1"
+        );
+    }
+
+    #[test]
+    fn model_reports_use_the_identity_of_the_latest_registration() {
+        let slot: super::SharedRegisteredIdentity = Default::default();
+        assert_eq!(super::registered_identity_snapshot(&slot), None);
+
+        super::remember_registered_identity(&slot, "smoke-owner", "worker-0", "token-a");
+        super::remember_registered_identity(&slot, "smoke-owner", "worker-1", "token-b");
+
+        assert_eq!(
+            super::registered_identity_snapshot(&slot),
+            Some(("token-b".to_string(), "worker-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_registration_for_another_account_or_worker_id_is_refused_until_restart() {
+        let slot: super::SharedRegisteredIdentity = Default::default();
+        assert!(!super::registration_switches_identity(
+            None,
+            "smoke-owner",
+            "worker-1"
+        ));
+
+        super::remember_registered_identity(&slot, "smoke-owner", "worker-1", "token-a");
+        let current = slot.lock().unwrap().clone();
+
+        // The same account and Worker ID may register again, for example with a refreshed token.
+        assert!(!super::registration_switches_identity(
+            current.as_ref(),
+            "smoke-owner",
+            "worker-1"
+        ));
+        // Another account, or the same account with another Worker ID, would split the loops from the dashboard.
+        assert!(super::registration_switches_identity(
+            current.as_ref(),
+            "test",
+            "worker-1"
+        ));
+        assert!(super::registration_switches_identity(
+            current.as_ref(),
+            "smoke-owner",
+            "worker-2"
+        ));
     }
 
     #[test]

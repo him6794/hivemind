@@ -7,8 +7,11 @@
 //!   an isolated empty network namespace (no external network), cgroup v2
 //!   memory/CPU/PID limits, `noNewPrivileges`, and a default-deny seccomp
 //!   syscall allowlist.
-//! - On non-Linux hosts (Windows / macOS), native rootless OCI container
-//!   isolation is not provided and `IsolationPolicy::Required` fails closed.
+//! - On Windows, `IsolationPolicy::Required` runs the server and its bridge in an
+//!   AppContainer (no network capability, explicit grants only, a job object, and
+//!   process mitigations). See `sandbox_windows`. Native rootless OCI is not
+//!   provided on Windows, and the Linux policy is not reinterpreted there.
+//! - On other hosts (macOS), `IsolationPolicy::Required` fails closed.
 //!   See `docs/PUBLIC_NETWORK_LIMITATIONS.md` and `AGENT.md`.
 //!
 //! `IsolationPolicy::UnsafeDevelopmentHost` runs directly on the host without
@@ -319,9 +322,8 @@ pub fn verify_no_symlink(path: &Path) -> Result<(), RuntimeError> {
 pub enum IsolationPolicy {
     /// Required for production providers.
     ///
-    /// On Linux, requires a valid `OciSandboxConfig` pointing at an installed
-    /// rootless OCI runtime (`crun`/`runc`) and rootfs. Without a sandbox
-    /// config (or on non-Linux hosts), startup fails closed.
+    /// On Windows, runs the server in an AppContainer (see `sandbox_windows`). On Linux, a
+    /// `RequiredOci` config is needed, and this variant alone fails closed. Other hosts fail closed.
     Required,
     /// Required production isolation with an explicit rootless OCI sandbox config.
     RequiredOci(Box<OciSandboxConfig>),
@@ -329,12 +331,24 @@ pub enum IsolationPolicy {
     UnsafeDevelopmentHost,
 }
 
+/// Where the server runs once a policy is checked against this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    /// Directly on the host. Development and tests only.
+    Host,
+    /// A rootless OCI container on Linux.
+    Oci(Box<OciSandboxConfig>),
+    /// An AppContainer on Windows.
+    WindowsAppContainer,
+}
+
 impl IsolationPolicy {
     /// Fails unless the policy has an execution backend available on this host.
-    pub fn require_backend(&self) -> Result<Option<&OciSandboxConfig>, RuntimeError> {
+    pub fn require_backend(&self) -> Result<ExecutionBackend, RuntimeError> {
         match self {
+            Self::Required if cfg!(windows) => Ok(ExecutionBackend::WindowsAppContainer),
             Self::Required => Err(RuntimeError::IsolationUnavailable(
-                "IsolationPolicy::Required needs a configured Linux rootless OCI sandbox (use IsolationPolicy::RequiredOci on Linux)",
+                "IsolationPolicy::Required needs a Windows AppContainer or a configured Linux rootless OCI sandbox (use IsolationPolicy::RequiredOci on Linux)",
             )),
             Self::RequiredOci(config) => {
                 config.validate()?;
@@ -354,10 +368,10 @@ impl IsolationPolicy {
                             "OCI rootfs path must be a directory",
                         ));
                     }
-                    Ok(Some(config))
+                    Ok(ExecutionBackend::Oci(config.clone()))
                 }
             }
-            Self::UnsafeDevelopmentHost => Ok(None),
+            Self::UnsafeDevelopmentHost => Ok(ExecutionBackend::Host),
         }
     }
 
@@ -393,11 +407,18 @@ mod tests {
     }
 
     #[test]
-    fn required_without_oci_config_fails_closed() {
-        assert!(matches!(
-            IsolationPolicy::Required.require_backend(),
-            Err(RuntimeError::IsolationUnavailable(_))
-        ));
+    fn required_is_the_windows_appcontainer_and_fails_closed_elsewhere() {
+        if cfg!(windows) {
+            assert!(matches!(
+                IsolationPolicy::Required.require_backend(),
+                Ok(ExecutionBackend::WindowsAppContainer)
+            ));
+        } else {
+            assert!(matches!(
+                IsolationPolicy::Required.require_backend(),
+                Err(RuntimeError::IsolationUnavailable(_))
+            ));
+        }
     }
 
     #[test]

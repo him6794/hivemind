@@ -16,6 +16,7 @@ use hivemind_managed_consensus::{
     digest_hex, evaluate_quorum, ConsensusBinding, ConsensusObservation, QuorumPolicy,
     CONSENSUS_PROTOCOL_VERSION,
 };
+use hivemind_models::worker_address::WorkerAddressPolicy;
 use hivemind_models::{Claims, Task, TaskStatus, WorkerNode};
 use hivemind_proto::{
     general_compute_chunk_service_client::GeneralComputeChunkServiceClient,
@@ -107,6 +108,7 @@ pub struct Dispatcher {
     managed_consensus_max_result_bytes: usize,
     managed_consensus_owner_rule: scheduler::OwnerRule,
     session_registry: Option<SharedSessionRegistry>,
+    worker_address_policy: WorkerAddressPolicy,
 }
 
 struct WorkerExecutionOptions {
@@ -145,6 +147,25 @@ fn classify_managed_task_dispatch(
     // route. Keep it closed until policy creation succeeds; never send it to the
     // legacy single-Worker path.
     ManagedTaskDispatchMode::AwaitingPolicy
+}
+
+/// The workers whose registered address the policy allows.
+fn allowed_worker_list(policy: &WorkerAddressPolicy, workers: &[WorkerNode]) -> Vec<WorkerNode> {
+    workers
+        .iter()
+        .filter(|worker| match policy.check(&worker.ip) {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::debug!(
+                    worker_id = %worker.worker_id,
+                    %reason,
+                    "skipping a Worker whose address Nodepool may not dial"
+                );
+                false
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn eligible_managed_consensus_workers(workers: &[WorkerNode]) -> Vec<WorkerNode> {
@@ -188,6 +209,7 @@ impl Dispatcher {
             managed_consensus_max_result_bytes: 256 * 1024,
             managed_consensus_owner_rule: scheduler::OwnerRule::Distinct,
             session_registry: None,
+            worker_address_policy: WorkerAddressPolicy::local(),
         }
     }
 
@@ -215,6 +237,18 @@ impl Dispatcher {
             scheduler::OwnerRule::Shared
         };
         self
+    }
+
+    /// Sets which Worker addresses this dispatcher may send work to.
+    pub fn with_worker_address_policy(mut self, policy: WorkerAddressPolicy) -> Self {
+        self.worker_address_policy = policy;
+        self
+    }
+
+    /// Drops workers whose registered address Nodepool may not dial, so a refused address
+    /// never receives a task payload.
+    fn address_allowed_workers(&self, workers: &[WorkerNode]) -> Vec<WorkerNode> {
+        allowed_worker_list(&self.worker_address_policy, workers)
     }
 
     pub fn with_session_registry(mut self, session_registry: SharedSessionRegistry) -> Self {
@@ -610,6 +644,8 @@ impl Dispatcher {
     }
 
     pub async fn dispatch_pending(&self, workers: &[WorkerNode]) -> Result<u64> {
+        let allowed = self.address_allowed_workers(workers);
+        let workers = allowed.as_slice();
         let terminalized = self.repo.terminalize_exhausted_pending().await?;
         if terminalized > 0 {
             warn!(
@@ -665,7 +701,8 @@ impl Dispatcher {
                 terminalized
             );
         }
-        let workers = self.registered_workers().await?;
+        let registered = self.registered_workers().await?;
+        let workers = self.address_allowed_workers(&registered);
         let mut available_workers = self.repo.trusted_workers(&workers).await?;
         let pending = self.repo.find_pending().await?;
         let mut dispatched = 0u64;
@@ -7700,6 +7737,24 @@ mod tests {
         assert!(scheduler::find_best_worker(&selection_task, &[worker])
             .await
             .is_some());
+    }
+
+    #[test]
+    fn strict_address_policy_keeps_only_overlay_workers_for_dispatch() {
+        let mut overlay = make_worker("overlay-worker", 4, 8, WorkerStatus::Idle);
+        overlay.ip = "100.64.1.14:50053".into();
+        let mut lan = make_worker("lan-worker", 4, 8, WorkerStatus::Idle);
+        lan.ip = "172.16.100.148:50053".into();
+        let strict = WorkerAddressPolicy::from_settings(true, "100.64.0.0/10");
+        let kept = allowed_worker_list(&strict, &[overlay.clone(), lan.clone()]);
+        assert_eq!(
+            kept.iter()
+                .map(|worker| worker.worker_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["overlay-worker"]
+        );
+        let local = WorkerAddressPolicy::local();
+        assert_eq!(allowed_worker_list(&local, &[overlay, lan]).len(), 2);
     }
 
     fn make_worker(id: &str, cpu: i32, mem: i32, status: WorkerStatus) -> WorkerNode {

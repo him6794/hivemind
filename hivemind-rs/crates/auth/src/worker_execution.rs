@@ -53,6 +53,19 @@ impl WorkerExecutionIdentity {
     }
 }
 
+/// Role claim carried by every Nodepool-issued worker-execution token.
+pub const WORKER_EXECUTION_ROLE: &str = "worker-execution";
+
+/// Task-id prefix for LLM inference calls. A token with this prefix is valid for
+/// exactly one request and cannot authorize a task.
+pub const LLM_INFER_TASK_ID_PREFIX: &str = "llm-infer:";
+
+/// Task id that binds a worker-execution token to one LLM inference request.
+#[must_use]
+pub fn llm_infer_task_id(request_id: &str) -> String {
+    format!("{LLM_INFER_TASK_ID_PREFIX}{request_id}")
+}
+
 /// Extended claims remain backward-compatible with legacy execution tokens;
 /// general-compute consumers must require every optional identity field.
 #[derive(Debug, Clone, Serialize, Deserialize)]

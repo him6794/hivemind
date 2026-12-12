@@ -5,6 +5,7 @@ pub mod middleware;
 pub mod openai;
 pub mod routes;
 pub mod vpn_bootstrap;
+pub mod web_auth;
 
 #[cfg(test)]
 mod integration_tests;

@@ -1097,10 +1097,12 @@ fn vpn_bootstrap_http_status(state: hivemind_client_runtime::VpnBootstrapState) 
 
 /// POST /api/login
 ///
-/// User-deployed master requestor login:
-/// 1. Optionally auto-issue VPN config from website-api and join Headscale.
-/// 2. Login to nodepool over the (now reachable) control-plane path.
-/// 3. Return the nodepool-issued user JWT for subsequent task APIs.
+/// User-deployed master requestor login. The password is checked with Nodepool
+/// only; the website never receives it. Once Nodepool issues the user JWT, that
+/// token enrolls the VPN through the same token-only path the middleware gate
+/// uses. A remote Master whose Nodepool is reachable only over the VPN must
+/// already hold an enrolled overlay, which website sign-in provides. Without
+/// one, this returns 502 and the caller signs in through the website first.
 pub async fn login(
     State(state): State<AppState>,
     Json(body): Json<LoginBody>,
@@ -1109,217 +1111,81 @@ pub async fn login(
         &state.config,
         hivemind_client_runtime::ClientRole::Master,
     );
-    // Prefer automatic website-api VPN bootstrap for remote masters. Local
-    // compose deployments leave MASTER_WEBSITE_API_BASE unset and skip this.
-    match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-        &state.config,
-        &body.username,
-        &body.password,
-        None,
-    )
-    .await
-    {
-        Ok(Some(endpoint)) => {
-            // VPN may have just come up; point gRPC at the discovered VIP/IP.
-            state.grpc_client.set_endpoint(endpoint).await;
-        }
-        Ok(None) if require_external_overlay => {
+    // Strict mode reaches Nodepool only through the enrolled overlay.
+    let vpn_state =
+        hivemind_client_runtime::current_vpn_status(hivemind_client_runtime::ClientRole::Master)
+            .state;
+    if require_external_overlay && vpn_state != hivemind_client_runtime::VpnBootstrapState::Ready {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(LoginResponse {
+                success: false,
+                message: "External overlay enrollment is required before Master login".into(),
+                token: None,
+            }),
+        );
+    }
+
+    let mut grpc = state.grpc_client.clone();
+    let token = match grpc.login(&body.username, &body.password).await {
+        Ok(resp) if resp.success => resp.token,
+        Ok(resp) => {
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::UNAUTHORIZED,
                 Json(LoginResponse {
                     success: false,
-                    message: "External overlay enrollment is required before Master login".into(),
+                    message: resp.status_message,
                     token: None,
                 }),
             );
         }
-        Ok(None) => {}
-        Err(err) => {
-            let message = err.to_string();
-            tracing::warn!("Master VPN bootstrap before login failed: {}", message);
-            // Strict mode has no direct Nodepool fallback. Local compose keeps
-            // its direct endpoint compatibility when the Website API is absent.
-            if require_external_overlay
-                || message.contains("nodepool endpoint")
-                || message.contains("VPN bootstrap")
-                || message.contains("tailscale")
-                || message.contains("website-api")
-            {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(LoginResponse {
-                        success: false,
-                        message: format!("VPN/nodepool bootstrap failed: {message}"),
-                        token: None,
-                    }),
-                );
-            }
-            // Continue: nodepool may already be reachable without VPN (local).
-        }
-    }
-
-    let mut grpc = state.grpc_client.clone();
-    match grpc.login(&body.username, &body.password).await {
-        Ok(resp) if resp.success => {
-            // If login succeeded without VPN earlier, still attempt bootstrap so
-            // subsequent nodepool calls can move onto the overlay when configured.
-            match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                &state.config,
-                &body.username,
-                &body.password,
-                Some(resp.token.as_str()),
-            )
-            .await
-            {
-                Ok(Some(endpoint)) => state.grpc_client.set_endpoint(endpoint).await,
-                Ok(None) if require_external_overlay => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(LoginResponse {
-                            success: false,
-                            message: "External overlay enrollment was lost after Master login"
-                                .into(),
-                            token: None,
-                        }),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("Master VPN bootstrap after login failed: {}", err);
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(LoginResponse {
-                            success: false,
-                            message: format!("VPN/nodepool bootstrap failed after login: {err}"),
-                            token: None,
-                        }),
-                    );
-                }
-            }
-
-            (
-                StatusCode::OK,
-                Json(LoginResponse {
-                    success: true,
-                    message: "Login successful".into(),
-                    token: Some(resp.token),
-                }),
-            )
-        }
-        Ok(resp) => (
-            StatusCode::UNAUTHORIZED,
-            Json(LoginResponse {
-                success: false,
-                message: resp.status_message,
-                token: None,
-            }),
-        ),
         Err(e) => {
-            if require_external_overlay {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(LoginResponse {
-                        success: false,
-                        message: format!(
-                            "nodepool login failed after external overlay bootstrap: {e}"
-                        ),
-                        token: None,
-                    }),
-                );
-            }
-            // One more VPN attempt, then retry nodepool login once. This covers
-            // the common remote path: website-api is public, nodepool is VPN-only.
-            if let Ok(Some(endpoint)) = crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                &state.config,
-                &body.username,
-                &body.password,
-                None,
-            )
-            .await
-            {
-                state.grpc_client.set_endpoint(endpoint).await;
-                match grpc.login(&body.username, &body.password).await {
-                    Ok(resp) if resp.success => {
-                        if require_external_overlay {
-                            match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                                &state.config,
-                                &body.username,
-                                &body.password,
-                                Some(resp.token.as_str()),
-                            )
-                            .await
-                            {
-                                Ok(Some(endpoint)) => {
-                                    state.grpc_client.set_endpoint(endpoint).await
-                                }
-                                Ok(None) => {
-                                    return (
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        Json(LoginResponse {
-                                            success: false,
-                                            message: "External overlay enrollment was not ready after Master login".into(),
-                                            token: None,
-                                        }),
-                                    );
-                                }
-                                Err(err) => {
-                                    return (
-                                        StatusCode::BAD_GATEWAY,
-                                        Json(LoginResponse {
-                                            success: false,
-                                            message: format!(
-                                                "VPN/nodepool bootstrap failed after login: {err}"
-                                            ),
-                                            token: None,
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                        return (
-                            StatusCode::OK,
-                            Json(LoginResponse {
-                                success: true,
-                                message: "Login successful".into(),
-                                token: Some(resp.token),
-                            }),
-                        );
-                    }
-                    Ok(resp) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(LoginResponse {
-                                success: false,
-                                message: resp.status_message,
-                                token: None,
-                            }),
-                        );
-                    }
-                    Err(retry_err) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(LoginResponse {
-                                success: false,
-                                message: format!(
-                                    "nodepool unavailable after VPN bootstrap: {retry_err}"
-                                ),
-                                token: None,
-                            }),
-                        );
-                    }
-                }
-            }
-
-            (
+            return (
                 StatusCode::BAD_GATEWAY,
                 Json(LoginResponse {
                     success: false,
                     message: format!("nodepool unavailable: {e}"),
                     token: None,
                 }),
-            )
+            );
+        }
+    };
+
+    // The issued token enrolls the VPN. A directly reachable Nodepool needs no enrollment.
+    match crate::vpn_bootstrap::ensure_master_vpn_for_token(&state.config, &token).await {
+        Ok(Some(endpoint)) => state.grpc_client.set_endpoint(endpoint).await,
+        Ok(None) if require_external_overlay => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(LoginResponse {
+                    success: false,
+                    message: "External overlay enrollment was lost after Master login".into(),
+                    token: None,
+                }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!("Master VPN bootstrap after login failed: {}", err);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(LoginResponse {
+                    success: false,
+                    message: format!("VPN/nodepool bootstrap failed after login: {err}"),
+                    token: None,
+                }),
+            );
         }
     }
+
+    (
+        StatusCode::OK,
+        Json(LoginResponse {
+            success: true,
+            message: "Login successful".into(),
+            token: Some(token),
+        }),
+    )
 }
 
 /// POST /api/register
@@ -2519,6 +2385,41 @@ pub async fn remove_worker(
     }
 }
 
+/// The HTTP status for a refusal that nodepool sends in a successful gRPC answer. Nodepool reports a
+/// task that belongs to someone else as "Not authorized" and a task it cannot find as "Not found", both
+/// with success set to false. Any other message keeps the status the route already uses.
+fn task_refusal_status(message: &str) -> Option<StatusCode> {
+    match message {
+        "Not authorized" => Some(StatusCode::FORBIDDEN),
+        "Not found" => Some(StatusCode::NOT_FOUND),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod task_refusal_status_tests {
+    use super::task_refusal_status;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn nodepool_refusals_become_forbidden_or_not_found() {
+        assert_eq!(
+            task_refusal_status("Not authorized"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            task_refusal_status("Not found"),
+            Some(StatusCode::NOT_FOUND)
+        );
+        // Any other answer keeps the status its route uses, such as 409 for a finished task.
+        assert_eq!(
+            task_refusal_status("Task has already finished (status: COMPLETED)"),
+            None
+        );
+        assert_eq!(task_refusal_status(""), None);
+    }
+}
+
 /// GET /api/tasks/:task_id/log
 pub async fn get_task_log(
     State(state): State<AppState>,
@@ -2533,10 +2434,17 @@ pub async fn get_task_log(
     };
     let mut grpc = state.grpc_client.clone();
     match grpc.get_tasklog(&task_id, &token).await {
-        Ok(resp) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"success":resp.success,"task_id":task_id,"log":resp.log})),
-        ),
+        Ok(resp) => {
+            let status = if resp.success {
+                StatusCode::OK
+            } else {
+                task_refusal_status(&resp.log).unwrap_or(StatusCode::OK)
+            };
+            (
+                status,
+                Json(serde_json::json!({"success":resp.success,"task_id":task_id,"log":resp.log})),
+            )
+        }
         Err(e) => (
             if e.code() == tonic::Code::Unauthenticated {
                 StatusCode::UNAUTHORIZED
@@ -2564,8 +2472,13 @@ pub async fn get_task_result(
     match grpc.get_task_result(&task_id, &token).await {
         Ok(resp) => {
             if resp.managed_gpu_result_json.is_empty() {
+                let status = if resp.success {
+                    StatusCode::OK
+                } else {
+                    task_refusal_status(&resp.status_message).unwrap_or(StatusCode::OK)
+                };
                 return (
-                    StatusCode::OK,
+                    status,
                     Json(serde_json::json!({
                         "success": resp.success,
                         "task_id": task_id,
@@ -2644,7 +2557,7 @@ pub async fn stop_task(
             Json(serde_json::json!({"success":true,"message":resp.status_message})),
         ),
         Ok(resp) => (
-            StatusCode::CONFLICT,
+            task_refusal_status(&resp.status_message).unwrap_or(StatusCode::CONFLICT),
             Json(serde_json::json!({"success":false,"message":resp.status_message})),
         ),
         Err(e) => (

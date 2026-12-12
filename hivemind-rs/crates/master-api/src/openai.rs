@@ -223,6 +223,15 @@ fn attach_disclosure_headers(
     );
 }
 
+/// Sets one response header when the value is not empty and is a valid header value.
+fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if !value.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(value) {
+            headers.insert(HeaderName::from_static(name), val);
+        }
+    }
+}
+
 fn unix_now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -310,9 +319,11 @@ pub async fn list_models(
     {
         Ok(resp) => {
             let now = unix_now_secs();
+            // Only models a Worker can serve right now are listed, so a client never picks a model routing cannot reach.
             let data = resp
                 .models
                 .into_iter()
+                .filter(|m| m.online_single_workers > 0)
                 .map(|m| {
                     serde_json::json!({
                         "id": m.model_id,
@@ -321,7 +332,9 @@ pub async fn list_models(
                         "owned_by": "hivemind",
                         "display_name": m.display_name,
                         "quantization": m.quantization,
+                        "artifact_format": m.artifact_format,
                         "context_length": m.context_length,
+                        "max_output_tokens": m.max_output_tokens,
                         "input_cpt_per_million": m.input_cpt_per_million,
                         "output_cpt_per_million": m.output_cpt_per_million,
                         "online_workers": m.online_single_workers,
@@ -505,6 +518,9 @@ pub async fn chat_completions(
                             "trust_tier": res.trust_tier,
                             "data_privacy": res.data_privacy,
                             "lan_direct": res.lan_direct,
+                            "quantization": res.quantization,
+                            "backend_id": res.backend_id,
+                            "max_output_tokens": res.max_output_tokens,
                         }
                     })),
                 )
@@ -516,6 +532,11 @@ pub async fn chat_completions(
                     &res.execution_mode,
                     &res.worker_id,
                     res.lan_direct,
+                );
+                insert_header(
+                    resp.headers_mut(),
+                    "x-hivemind-quantization",
+                    &res.quantization,
                 );
                 resp
             }

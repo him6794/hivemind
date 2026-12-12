@@ -1724,6 +1724,10 @@ message OnlineModelInfo {
     bool distributed_complete = 9;
     repeated string available_hardware = 10;
     repeated string available_formats = 11;
+    // The most output a request may ask for, the largest any eligible Worker allows.
+    uint32 max_output_tokens = 12;
+    // The artifact format of the model, such as `gguf`.
+    string artifact_format = 13;
 }
 
 message ListOnlineModelsRequest {
@@ -1755,6 +1759,15 @@ message ReportWorkerModelStatusRequest {
     string trust_tier = 12;
     string lan_endpoint = 13;
     string artifact_format = 14;
+    // Requests the Worker runs at once for this model. Nodepool never dispatches past it.
+    uint32 max_concurrent = 15;
+    // The backend module the model runs in, and the GGUF quantization of the model file.
+    string backend_id = 16;
+    string quantization = 17;
+    // The most output a request may ask for on this Worker, after the memory plan.
+    uint32 max_output_tokens = 18;
+    // The window each request slot holds, in tokens.
+    uint32 context_size = 19;
 }
 
 message ReportWorkerModelStatusResponse {
@@ -1816,6 +1829,11 @@ message LlmInferResponse {
     // "private-tier0" or "public-unencrypted-to-worker" or "confidential-tee"
     string data_privacy = 14;
     bool lan_direct = 15;
+    // The GGUF quantization the answer was produced with, and the backend that ran it.
+    string quantization = 16;
+    string backend_id = 17;
+    // The output limit this request was held to on the serving Worker, after the memory plan.
+    uint32 max_output_tokens = 18;
 }
 
 message LlmInferChunk {
@@ -1955,4 +1973,51 @@ message GetModelPeersResponse {
 service ModelSwarmTrackerService {
     rpc AnnounceModelPeer(AnnounceModelPeerRequest) returns (AnnounceModelPeerResponse);
     rpc GetModelPeers(GetModelPeersRequest) returns (GetModelPeersResponse);
+}
+
+// Nodepool -> Worker: one inference call on a model the Worker hosts. The token
+// is a Nodepool-issued worker-execution token whose task_id is
+// "llm-infer:<request_id>" and whose worker_id names the receiving Worker.
+message WorkerLlmInferRequest {
+    string token = 1;
+    string request_id = 2;
+    string model_id = 3;
+    // Exactly one of messages (rendered with the model's chat template) or prompt.
+    repeated LlmChatMessage messages = 4;
+    string prompt = 5;
+    uint32 max_tokens = 6;
+    float temperature = 7;
+    float top_p = 8;
+    repeated string stop = 9;
+}
+
+message WorkerLlmInferResponse {
+    bool success = 1;
+    string status_message = 2;
+    string request_id = 3;
+    string model_id = 4;
+    string content = 5;
+    // "stop" or "length"
+    string finish_reason = 6;
+    uint32 prompt_tokens = 7;
+    uint32 completion_tokens = 8;
+    string worker_id = 9;
+    // The GGUF quantization the answer was produced with, and the backend that ran it.
+    string quantization = 10;
+    string backend_id = 11;
+}
+
+// One piece of a streamed answer. The last chunk has done set and carries the counts.
+message WorkerLlmInferChunk {
+    string delta_content = 1;
+    bool done = 2;
+    string finish_reason = 3;
+    uint32 prompt_tokens = 4;
+    uint32 completion_tokens = 5;
+    string worker_id = 6;
+}
+
+service WorkerLlmService {
+    rpc Infer(WorkerLlmInferRequest) returns (WorkerLlmInferResponse);
+    rpc InferStream(WorkerLlmInferRequest) returns (stream WorkerLlmInferChunk);
 }

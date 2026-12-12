@@ -12,6 +12,13 @@
 pub mod local_instance;
 pub mod update;
 pub mod update_loop;
+mod web_auth;
+pub mod web_auth_slot;
+
+pub use web_auth::{
+    web_auth_code_challenge, web_auth_random_token, website_exchange_master_code,
+    website_exchange_worker_code, WebAuthorization,
+};
 
 use anyhow::{bail, Context, Result};
 use hivemind_config::{ExternalOverlayMode, HivemindConfig};
@@ -149,14 +156,6 @@ impl VpnBootstrapStatus {
             message,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct WebsiteLoginResponse {
-    success: bool,
-    #[serde(default)]
-    message: String,
-    token: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1314,23 +1313,6 @@ async fn ensure_env_vpn_for_endpoint_with_worker_addr_locked(
     }
 }
 
-/// Automatic VPN join for a logged-in user using the official website-api.
-///
-/// This compatibility wrapper accepts credentials for the initial login path,
-/// then delegates the actual enrollment to the token-only helper. Passwords
-/// never enter the VPN config request.
-pub async fn ensure_user_vpn(
-    config: &HivemindConfig,
-    role: ClientRole,
-    username: &str,
-    password: &str,
-    existing_token: Option<&str>,
-) -> Result<Option<String>> {
-    let lock = bootstrap_lock(role);
-    let _guard = lock.lock().await;
-    ensure_user_vpn_inner(config, role, username, password, existing_token).await
-}
-
 /// Rehydrate or enroll a role using an already-issued Nodepool JWT.
 ///
 /// The JWT is sent only to the protected Website API. The returned Headscale
@@ -1381,48 +1363,6 @@ pub async fn ensure_client_enrollment(
         bail!("worker enrollment did not return a server-assigned worker identity");
     }
     Ok(enrollment)
-}
-
-async fn ensure_user_vpn_inner(
-    config: &HivemindConfig,
-    role: ClientRole,
-    username: &str,
-    password: &str,
-    existing_token: Option<&str>,
-) -> Result<Option<String>> {
-    let require_external_overlay = external_overlay_required(config, role);
-    if require_external_overlay {
-        validate_external_overlay_configuration(config, role)?;
-    }
-    if env_auth_key_present(role) {
-        let endpoint = ensure_env_vpn_for_endpoint_with_worker_addr_locked(
-            config,
-            role,
-            &resolve_nodepool_grpc_endpoint(config),
-            worker_grpc_addr_for_role(config, role),
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("explicit VPN auth key disappeared during bootstrap"))?;
-        return Ok(Some(endpoint));
-    }
-
-    let Some(website_base) = website_api_base(config, role) else {
-        set_vpn_status(
-            role,
-            VpnBootstrapStatus::new(VpnBootstrapState::Disabled, None),
-        );
-        tracing::debug!(
-            "{} website-api base disabled; skipping automatic website VPN bootstrap",
-            role.as_str()
-        );
-        return Ok(None);
-    };
-
-    let token = match existing_token.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(token) => token.to_string(),
-        None => website_login(&website_base, username, password).await?,
-    };
-    ensure_user_vpn_for_token_inner(config, role, &token).await
 }
 
 async fn ensure_user_vpn_for_token_inner(
@@ -2500,33 +2440,6 @@ fn env_auth_key_present(role: ClientRole) -> bool {
     .is_some()
 }
 
-async fn website_login(base: &str, username: &str, password: &str) -> Result<String> {
-    let client = website_http_client()?;
-    let response = client
-        .post(format!("{base}/api/login"))
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-        }))
-        .send()
-        .await
-        .context("website-api login request failed")?;
-    let status = response.status();
-    let raw = response.text().await?;
-    let body: WebsiteLoginResponse = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "website-api login returned HTTP {} with invalid JSON: {}",
-            status,
-            truncate_response_body(&raw)
-        )
-    })?;
-    if !status.is_success() || !body.success {
-        bail!("website-api login failed: {}", body.message);
-    }
-    body.token
-        .ok_or_else(|| anyhow::anyhow!("login succeeded but no token returned"))
-}
-
 async fn website_issue_enrollment_credential(
     base: &str,
     token: &str,
@@ -2626,15 +2539,6 @@ async fn website_issue_vpn_config(
         bail!("website-api VPN config failed with HTTP {status}");
     }
     Ok(body)
-}
-
-fn truncate_response_body(body: &str) -> String {
-    let compact = body.trim().replace(['\r', '\n'], " ");
-    if compact.chars().count() > 240 {
-        format!("{}…", compact.chars().take(240).collect::<String>())
-    } else {
-        compact
-    }
 }
 
 fn website_http_client() -> Result<reqwest::Client> {

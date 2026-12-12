@@ -20,7 +20,7 @@ nodepool = [
     "dep:hivemind-task-scheduler",
     "dep:hivemind-vpn-service",
 ]
-worker = ["dep:hivemind-worker-executor", "dep:axum", "dep:tower", "dep:tower-http"]
+worker = ["dep:hivemind-worker-executor", "dep:hivemind-llm-host", "dep:axum", "dep:tower", "dep:tower-http"]
 local-ui = [
     "dep:tauri",
     "dep:tauri-build",
@@ -97,6 +97,7 @@ hivemind-task-scheduler = { path = "../task-scheduler", optional = true }
 hivemind-master-api = { path = "../master-api", optional = true }
 hivemind-website-api = { path = "../website-api", optional = true }
 hivemind-worker-executor = { path = "../worker-executor", optional = true }
+hivemind-llm-host = { path = "../llm-host", optional = true }
 hivemind-vpn-service = { path = "../vpn-service", optional = true }
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))'.dependencies]

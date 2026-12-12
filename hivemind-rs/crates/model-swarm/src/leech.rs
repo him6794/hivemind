@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::metainfo::Metainfo;
+use crate::throttle::Throttle;
 use crate::wire::{self, BlockRef, Handshake, Message, WireError, BLOCK_LEN};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -52,6 +53,9 @@ pub struct DownloadOptions {
     pub pipeline_depth: usize,
     /// Pieces claimed concurrently on a single peer connection (clamped to 1..=8).
     pub concurrent_pieces_per_peer: usize,
+    /// Most bytes per second this download takes from its peers, across all connections. `None` is
+    /// no limit.
+    pub max_bytes_per_sec: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -68,6 +72,7 @@ impl Default for DownloadOptions {
             idle_wait: Duration::from_secs(3),
             pipeline_depth: 32,
             concurrent_pieces_per_peer: 2,
+            max_bytes_per_sec: None,
         }
     }
 }
@@ -115,6 +120,7 @@ struct Shared {
     options: DownloadOptions,
     state: Mutex<State>,
     file: tokio::sync::Mutex<File>,
+    throttle: Throttle,
 }
 
 impl Shared {
@@ -232,9 +238,11 @@ pub async fn download(
         });
     }
 
+    let throttle = Throttle::new(options.max_bytes_per_sec);
     let shared = Arc::new(Shared {
         metainfo: metainfo.clone(),
         options,
+        throttle,
         state: Mutex::new(State {
             done,
             claimed: vec![false; count],
@@ -553,6 +561,7 @@ async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(),
         state.rejected += 1;
         return Err(WireError::BadPiece);
     }
+    shared.throttle.pass(data.len()).await;
     {
         let mut file = shared.file.lock().await;
         file.seek(SeekFrom::Start(shared.metainfo.piece_offset(index)))
@@ -582,6 +591,7 @@ mod tests {
             idle_wait: Duration::from_secs(2),
             pipeline_depth: 16,
             concurrent_pieces_per_peer: 2,
+            max_bytes_per_sec: None,
         }
     }
 
@@ -622,6 +632,79 @@ mod tests {
         assert_eq!(report.rejected_pieces, 0);
         assert_eq!(std::fs::read(&destination).expect("read"), original);
         assert!(!part_path(&destination).exists(), "no .part file remains");
+    }
+
+    /// Starts a seed that sends at most `max_bytes_per_sec` bytes a second.
+    async fn spawn_limited_seed(
+        metainfo: Metainfo,
+        file: std::path::PathBuf,
+        max_bytes_per_sec: u64,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let seed = SeedServer::with_upload_limit(
+            metainfo,
+            file,
+            [2; 20],
+            DEFAULT_MAX_CONNECTIONS,
+            Some(max_bytes_per_sec),
+        )
+        .expect("seed");
+        tokio::spawn(async move {
+            let _ = seed.serve(listener).await;
+        });
+        addr
+    }
+
+    /// A 54,152-byte file at 16 KiB a second: the first 16 KiB is burst, and the rest waits about
+    /// 2.3 seconds. The limit must hold the transfer back, and the bytes must still match.
+    #[tokio::test]
+    async fn a_download_limit_holds_the_transfer_back_and_still_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = content(3 * BLOCK_LEN as usize + 5_000, 9);
+        let source = dir.path().join("model.gguf");
+        std::fs::write(&source, &original).expect("write");
+        let metainfo = Metainfo::from_file(&source, BLOCK_LEN).expect("metainfo");
+        let addr = spawn_seed(metainfo.clone(), source.clone()).await;
+
+        let destination = dir.path().join("out").join("model.gguf");
+        std::fs::create_dir_all(destination.parent().expect("parent")).expect("mkdir");
+        let options = DownloadOptions {
+            max_bytes_per_sec: Some(16 * 1024),
+            ..fast_options()
+        };
+        let started = Instant::now();
+        download(&metainfo, &[addr], &destination, options)
+            .await
+            .expect("download");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the download limit must hold the transfer back"
+        );
+        assert_eq!(std::fs::read(&destination).expect("read"), original);
+    }
+
+    /// The same limit on the seed side: the bytes served are paced, and the download still matches.
+    #[tokio::test]
+    async fn an_upload_limit_paces_the_seed_and_the_download_still_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = content(3 * BLOCK_LEN as usize + 5_000, 11);
+        let source = dir.path().join("model.gguf");
+        std::fs::write(&source, &original).expect("write");
+        let metainfo = Metainfo::from_file(&source, BLOCK_LEN).expect("metainfo");
+        let addr = spawn_limited_seed(metainfo.clone(), source.clone(), 16 * 1024).await;
+
+        let destination = dir.path().join("out").join("model.gguf");
+        std::fs::create_dir_all(destination.parent().expect("parent")).expect("mkdir");
+        let started = Instant::now();
+        download(&metainfo, &[addr], &destination, fast_options())
+            .await
+            .expect("download");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the upload limit must pace the seed"
+        );
+        assert_eq!(std::fs::read(&destination).expect("read"), original);
     }
 
     #[tokio::test]

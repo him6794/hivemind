@@ -3,17 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactFormat {
-    Gguf,
-    Onnx,
-    CoreMlPackage,
-    QnnContextBinary,
-    LiteRt,
-    OpenVinoIr,
-    Rknn,
-}
+// The format vocabulary is shared with the catalog's model entries.
+use crate::artifact::ArtifactFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

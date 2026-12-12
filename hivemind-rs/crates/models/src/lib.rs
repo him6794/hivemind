@@ -1,4 +1,5 @@
 pub mod observations;
+pub mod worker_address;
 
 /// Username of the system account that holds the CPT pool. It never signs in.
 pub const SYSTEM_ACCOUNT_USERNAME: &str = "system";

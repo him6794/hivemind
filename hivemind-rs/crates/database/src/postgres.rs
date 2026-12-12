@@ -2171,6 +2171,23 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "ALTER TABLE llm_worker_models
+         ADD COLUMN IF NOT EXISTS max_concurrent INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrent >= 1);",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // What a Worker runs a model with: the backend module, the GGUF quantization, the output limit its memory
+    // allows, and the window each slot holds. Reported by the Worker; the output limit caps each request.
+    sqlx::query(
+        "ALTER TABLE llm_worker_models
+         ADD COLUMN IF NOT EXISTS backend_id VARCHAR(64) NOT NULL DEFAULT '',
+         ADD COLUMN IF NOT EXISTS quantization VARCHAR(16) NOT NULL DEFAULT '',
+         ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_output_tokens >= 0),
+         ADD COLUMN IF NOT EXISTS context_size INTEGER NOT NULL DEFAULT 0 CHECK (context_size >= 0);",
+    )
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS llm_block_quotas (

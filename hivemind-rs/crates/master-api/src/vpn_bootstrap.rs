@@ -34,26 +34,6 @@ pub async fn ensure_master_vpn(
         .await
 }
 
-/// Automatic VPN join for a logged-in user using the official website-api.
-///
-/// Returns the discovered nodepool endpoint when bootstrap made (or found) a
-/// reachable overlay control plane.
-pub async fn ensure_master_vpn_for_user(
-    config: &HivemindConfig,
-    username: &str,
-    password: &str,
-    existing_token: Option<&str>,
-) -> Result<Option<String>> {
-    client_runtime::ensure_user_vpn(
-        config,
-        ClientRole::Master,
-        username,
-        password,
-        existing_token,
-    )
-    .await
-}
-
 /// Bootstrap an already-authenticated local session without accepting or
 /// storing a password. The raw JWT is forwarded only to the protected
 /// Website API by the shared runtime helper.

@@ -10,11 +10,12 @@ pub mod bencode;
 pub mod leech;
 pub mod metainfo;
 pub mod seed;
+mod throttle;
 pub mod tracker;
 pub mod wire;
 
 pub use leech::{download, DownloadError, DownloadOptions, DownloadReport};
 pub use metainfo::{Metainfo, MetainfoError};
-pub use seed::{SeedServer, DEFAULT_MAX_CONNECTIONS};
-pub use tracker::{Registry, RegistryError, DEFAULT_TTL};
+pub use seed::{SeedHub, SeedServer, DEFAULT_MAX_CONNECTIONS};
+pub use tracker::{PeerEntry, Registry, RegistryError, DEFAULT_TTL};
 pub use wire::{WireError, BLOCK_LEN};

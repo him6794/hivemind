@@ -14,6 +14,8 @@ pub const JOB_CREATE_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn create_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.server.master_cors_allowed_origins);
+    // Browser sign-in keeps its own state: the browser holds no token until the flow completes.
+    let web_auth = super::web_auth::router(state.config.clone());
 
     let public = Router::new()
         .route("/health", get(super::handlers::health_check))
@@ -169,6 +171,7 @@ pub fn create_router(state: AppState) -> Router {
         .merge(protected)
         .layer(cors)
         .with_state(state)
+        .merge(web_auth)
 }
 
 pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {

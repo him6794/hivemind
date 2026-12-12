@@ -1,20 +1,19 @@
 //! Development CLI for the local model path: keys, catalog signing, metainfo,
-//! private-swarm seed and fetch, and one completion through a local server.
+//! private-swarm seed and fetch, backend packaging, and one completion through a backend module.
 //!
-//! Nothing here is a production control plane. `run` refuses to start a server
-//! unless the operator passes `--isolation unsafe-dev-host`, and `required` is
-//! the default. That default fails until a Linux rootless OCI sandbox is configured.
+//! Nothing here is a production control plane. `run` refuses to load a model unless the operator passes
+//! `--isolation unsafe-dev-host`, and `required` is the default. That default fails until a sandbox backend exists.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hivemind_llm_runtime::{
-    generate_manifest, parse_pinned, sha256_file, CompletionRequest, GpuBackend, GpuOffloadPolicy,
-    IsolationPolicy, LlamaServer, ServerConfig,
-};
+use hivemind_llm_backend_abi::{BackendModule, GenerateOutcome, GenerateRequest, LoadRequest};
+use hivemind_llm_runtime::memory::{plan_context, usable_for_model};
+use hivemind_llm_runtime::{file_type_label, generate_manifest, read_summary, sha256_file};
 use hivemind_model_catalog::{
     parse_public_key_hex, parse_secret_key_hex, sha256_hex, sign_catalog, BlockQuota, Catalog,
     ModelEntry, TOKENS_PER_BLOCK,
@@ -37,6 +36,7 @@ async fn main() -> Result<()> {
         "keygen" => keygen(&flags),
         "runtime-manifest" => runtime_manifest(&flags),
         "make-metainfo" => make_metainfo(&flags),
+        "package-backend" => package_backend(&flags),
         "sign-catalog" => sign_catalog_command(&flags),
         "verify-catalog" => verify_catalog_command(&flags),
         "seed" => seed(&flags).await,
@@ -49,12 +49,13 @@ async fn main() -> Result<()> {
 const USAGE: &str = "usage:
   llm-local keygen --secret <file> --public <file>
   llm-local runtime-manifest --dir <dir> --out <file>
-  llm-local make-metainfo --file <gguf> --piece-length <bytes> --out <file>
+  llm-local package-backend --module <library> --engine-dir <dir> --out <zip>
+  llm-local make-metainfo --file <file> --piece-length <bytes> --out <file>
   llm-local sign-catalog --catalog <file> --secret <file> --out <file>
   llm-local verify-catalog --catalog <file> --signature <file> --public <file>
-  llm-local seed --catalog <file> --signature <file> --public <file> --model-id <id> --file <gguf> --metainfo <file> --listen <addr> [--seconds <n>]
-  llm-local fetch --catalog <file> --signature <file> --public <file> --model-id <id> --metainfo <file> --peer <addr[,addr]> --out-dir <dir>
-  llm-local run --catalog <file> --signature <file> --public <file> --model-id <id> --models-dir <dir> --runtime-dir <dir> --runtime-manifest <file> --prompt <text> --max-tokens <n> [--temperature <f>] [--seed <n>] [--threads <n>] [--context <n>] [--gpu-backend auto|cpu|cuda|metal|vulkan|rocm] [--gpu-layers auto|all|<n>] [--isolation required|unsafe-dev-host]";
+  llm-local seed --catalog <file> --signature <file> --public <file> --model-id <id> --file <gguf> --metainfo <file> --listen <addr> [--seconds <n>] [--max-upload-mbps <n>]
+  llm-local fetch --catalog <file> --signature <file> --public <file> --model-id <id> --metainfo <file> --peer <addr[,addr]> --out-dir <dir> [--max-download-mbps <n>]
+  llm-local run --catalog <file> --signature <file> --public <file> --model-id <id> --models-dir <dir> --module <library> --engine <executable> --prompt <text> --max-tokens <n> [--temperature <f>] [--seed <n>] [--threads <n>] [--slots <n>] [--context <n>] [--ram-mb <n>] [--isolation unsafe-dev-host]";
 
 type Flags = HashMap<String, String>;
 
@@ -85,6 +86,26 @@ fn required<'a>(flags: &'a Flags, name: &str) -> Result<&'a str> {
 
 fn optional<'a>(flags: &'a Flags, name: &str, default: &'a str) -> &'a str {
     flags.get(name).map_or(default, String::as_str)
+}
+
+/// The most bytes per second a `--max-…-mbps` flag allows, or `None` when the flag is not given.
+/// The range matches the Worker's resource settings.
+fn bytes_per_sec_flag(flags: &Flags, name: &str) -> Result<Option<u64>> {
+    let Some(value) = flags.get(name) else {
+        return Ok(None);
+    };
+    let mbps: u64 = value
+        .parse()
+        .with_context(|| format!("--{name} must be a whole number of megabits per second"))?;
+    if !(1..=100_000).contains(&mbps) {
+        bail!("--{name} must be from 1 to 100000 megabits per second");
+    }
+    Ok(Some(mbps_to_bytes_per_sec(mbps)))
+}
+
+/// Megabits per second as bytes per second.
+fn mbps_to_bytes_per_sec(mbps: u64) -> u64 {
+    mbps * 1_000_000 / 8
 }
 
 fn random_peer_id() -> [u8; 20] {
@@ -207,11 +228,12 @@ async fn seed(flags: &Flags) -> Result<()> {
         .parse()
         .context("--listen must be host:port")?;
     let listener = TcpListener::bind(listen).await?;
-    let seed = SeedServer::new(
+    let seed = SeedServer::with_upload_limit(
         metainfo.clone(),
         file,
         random_peer_id(),
         DEFAULT_MAX_CONNECTIONS,
+        bytes_per_sec_flag(flags, "max-upload-mbps")?,
     )?;
     println!(
         "{}",
@@ -253,7 +275,11 @@ async fn fetch(flags: &Flags) -> Result<()> {
     std::fs::create_dir_all(&out_dir)?;
     let destination = out_dir.join(&model.gguf.file_name);
     let started = Instant::now();
-    let report = download(&metainfo, &peers, &destination, DownloadOptions::default()).await?;
+    let options = DownloadOptions {
+        max_bytes_per_sec: bytes_per_sec_flag(flags, "max-download-mbps")?,
+        ..DownloadOptions::default()
+    };
+    let report = download(&metainfo, &peers, &destination, options).await?;
     let seconds = started.elapsed().as_secs_f64();
     let (size, digest) = sha256_file(&destination)?;
     if size != model.gguf.size_bytes || digest != model.gguf.sha256 {
@@ -277,9 +303,11 @@ async fn fetch(flags: &Flags) -> Result<()> {
     Ok(())
 }
 
+/// Loads one model through a backend module and runs one completion. The model file is checked against the
+/// catalog and its own header before it is loaded, and the window is planned from `--ram-mb`.
 async fn run(flags: &Flags) -> Result<()> {
     let catalog = load_catalog(flags)?;
-    let model = catalog.model(required(flags, "model-id")?)?;
+    let model: ModelEntry = catalog.model(required(flags, "model-id")?)?.clone();
 
     let models_dir = PathBuf::from(required(flags, "models-dir")?);
     let model_path = models_dir.join(&model.gguf.file_name);
@@ -292,112 +320,134 @@ async fn run(flags: &Flags) -> Result<()> {
     if size != model.gguf.size_bytes || digest != model.gguf.sha256 {
         bail!("model file does not match the catalog digest");
     }
+    let summary = read_summary(&model_path).context("the model header cannot be read")?;
+    if let Some(label) = summary.file_type.and_then(file_type_label) {
+        if label != model.quantization {
+            bail!(
+                "the file's header says {label}, but the catalog says {}",
+                model.quantization
+            );
+        }
+    }
 
-    let manifest_bytes = std::fs::read(required(flags, "runtime-manifest")?)?;
-    let manifest = parse_pinned(&manifest_bytes, &catalog.runtime.manifest_sha256)?;
-    let runtime_dir = PathBuf::from(required(flags, "runtime-dir")?);
-    manifest.verify_dir(&runtime_dir)?;
-    let binary_name = if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
-
-    let policy = match optional(flags, "isolation", "required") {
-        "required" => IsolationPolicy::Required,
+    let isolation = match optional(flags, "isolation", "required") {
+        "required" => bail!(
+            "isolation `required` cannot run: no sandbox backend exists yet; pass --isolation unsafe-dev-host for development"
+        ),
         "unsafe-dev-host" => {
-            eprintln!("warning: running the model server without isolation; development only");
-            IsolationPolicy::UnsafeDevelopmentHost
+            eprintln!("warning: running the model without isolation; development only");
+            "unsafe-dev-host"
         }
         other => bail!("unknown --isolation `{other}`"),
     };
-
-    let gpu_backend = match optional(flags, "gpu-backend", "auto") {
-        "auto" => GpuBackend::Auto,
-        "cpu" => GpuBackend::Cpu,
-        "cuda" => GpuBackend::Cuda,
-        "metal" => GpuBackend::Metal,
-        "vulkan" => GpuBackend::Vulkan,
-        "rocm" => GpuBackend::Rocm,
-        other => bail!("unknown --gpu-backend `{other}`"),
-    };
-    let gpu_layers = match optional(flags, "gpu-layers", "auto") {
-        "auto" => GpuOffloadPolicy::Auto,
-        "all" => GpuOffloadPolicy::All,
-        num => GpuOffloadPolicy::Fixed(
-            num.parse()
-                .context("--gpu-layers must be auto, all, or an integer")?,
-        ),
-    };
-
-    let max_tokens: u32 = required(flags, "max-tokens")?
+    let slots: u32 = optional(flags, "slots", "1")
         .parse()
-        .context("--max-tokens must be a number")?;
-    let request = CompletionRequest {
-        prompt: required(flags, "prompt")?.to_owned(),
-        max_new_tokens: max_tokens,
-        temperature: optional(flags, "temperature", "0")
-            .parse()
-            .context("--temperature must be a number")?,
-        seed: optional(flags, "seed", "1")
-            .parse()
-            .context("--seed must be a number")?,
-    };
-    let context_size: u32 = optional(flags, "context", "2048")
-        .parse()
-        .context("--context must be a number")?;
-    // The input reservation is the catalog's context window. A larger server
-    // window would let a prompt exceed what was reserved.
-    if context_size > model.context_length {
-        bail!(
-            "--context {context_size} is above the model's context window of {}",
-            model.context_length
-        );
-    }
+        .context("--slots must be a number")?;
     let threads: u32 = optional(flags, "threads", "4")
         .parse()
         .context("--threads must be a number")?;
-    let mut config = ServerConfig::new(
-        runtime_dir.join(binary_name),
-        model_path,
-        context_size,
-        threads,
-    );
-    config.gpu_backend = gpu_backend;
-    config.gpu_layers = gpu_layers;
-    config.model_bytes = Some(model.gguf.size_bytes);
-    config.max_catalog_context = Some(model.context_length);
+    let ram_mb: u64 = optional(flags, "ram-mb", "8192")
+        .parse()
+        .context("--ram-mb must be a number")?;
+    let requested_context: u32 = optional(flags, "context", &model.context_length.to_string())
+        .parse()
+        .context("--context must be a number")?;
+    let max_tokens: u32 = required(flags, "max-tokens")?
+        .parse()
+        .context("--max-tokens must be a number")?;
+    let plan = plan_context(
+        model.gguf.size_bytes,
+        &summary,
+        requested_context,
+        model.context_length,
+        slots,
+        usable_for_model(ram_mb * 1024 * 1024, false),
+        4096,
+    )
+    .context("the model does not fit the memory given with --ram-mb")?;
+    if max_tokens > plan.max_output_tokens {
+        bail!(
+            "--max-tokens {max_tokens} is above this host's limit of {} for this model",
+            plan.max_output_tokens
+        );
+    }
 
     // This development run has no account balance, so the debit always succeeds.
     let mut quota = BlockQuota::default();
-    let admission = quota.admit(model, max_tokens, |_| true)?;
+    let admission = quota.admit(&model, max_tokens, |_| true)?;
     let input_blocks = admission.input_blocks();
     let output_blocks = admission.output_blocks();
     let charge_cpt = admission.charge_cpt();
     let reserved_input = admission.reserved_input_tokens();
     let reserved_output = admission.reserved_output_tokens();
+
+    let module = BackendModule::open(Path::new(required(flags, "module")?))
+        .map_err(|error| anyhow!("the backend module cannot be loaded: {error}"))?;
+    let description = module
+        .describe()
+        .map_err(|error| anyhow!("the backend module does not describe itself: {error}"))?;
+    let load = LoadRequest {
+        model_path: model_path.to_string_lossy().into_owned(),
+        engine_binary: required(flags, "engine")?.to_owned(),
+        device_id: "cpu".to_owned(),
+        context_size: plan.context_per_slot,
+        parallel_slots: slots,
+        threads,
+        gpu_layers: 0,
+        isolation: isolation.to_owned(),
+        startup_timeout_ms: 120_000,
+    };
+    let prompt = required(flags, "prompt")?.to_owned();
+    let temperature: f32 = optional(flags, "temperature", "0")
+        .parse()
+        .context("--temperature must be a number")?;
+    let seed: u32 = optional(flags, "seed", "1")
+        .parse()
+        .context("--seed must be a number")?;
+
     let started = Instant::now();
-    let server = LlamaServer::start(&config, policy.clone()).await?;
-    let outcome = server.complete(&request).await;
-    server.shutdown().await?;
-    let response = outcome?;
-    quota.settle(
-        admission,
-        response.prompt_tokens,
-        response.completion_tokens,
-    )?;
+    // The module runs its engine on its own runtime, so it is called off the async thread.
+    let (content, outcome, loaded_context) =
+        tokio::task::spawn_blocking(move || -> Result<(String, GenerateOutcome, u32)> {
+            let loaded = module
+                .load(&load)
+                .map_err(|error| anyhow!("the model does not load: {error}"))?;
+            let request = GenerateRequest {
+                handle: loaded.handle,
+                prompt,
+                max_new_tokens: max_tokens,
+                temperature,
+                top_p: None,
+                stop: Vec::new(),
+                seed,
+            };
+            let mut content = String::new();
+            let outcome = module.generate(&request, &mut |piece: &str| {
+                content.push_str(piece);
+                true
+            });
+            module.unload(loaded.handle);
+            let outcome = outcome.map_err(|error| anyhow!("generation failed: {error}"))?;
+            Ok((content, outcome, loaded.context_size))
+        })
+        .await
+        .context("the model task stopped")??;
+    quota.settle(admission, outcome.prompt_tokens, outcome.completion_tokens)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "model_id": model.model_id,
             "catalog_generation": catalog.generation,
-            "runtime_version": catalog.runtime.version,
-            "isolation": policy.label(),
-            "gpu_backend": gpu_backend.label(),
-            "content": response.content,
-            "stop_type": response.stop_type,
-            "prompt_tokens": response.prompt_tokens,
-            "completion_tokens": response.completion_tokens,
+            "backend_id": description.backend_id,
+            "engine_version": description.engine_version,
+            "quantization": model.quantization,
+            "isolation": isolation,
+            "context_per_slot": loaded_context,
+            "max_output_tokens": plan.max_output_tokens,
+            "content": content,
+            "stop_type": outcome.stop_type,
+            "prompt_tokens": outcome.prompt_tokens,
+            "completion_tokens": outcome.completion_tokens,
             "billing": {
                 "block_tokens": TOKENS_PER_BLOCK,
                 "input_blocks_charged": input_blocks,
@@ -410,10 +460,103 @@ async fn run(flags: &Flags) -> Result<()> {
                 "input_cpt_per_million_tokens": model.prices.input_cpt_per_million_tokens,
                 "output_cpt_per_million_tokens": model.prices.output_cpt_per_million_tokens,
             },
-            "prompt_tokens_per_second": response.prompt_per_second,
-            "completion_tokens_per_second": response.predicted_per_second,
             "wall_seconds_including_load": started.elapsed().as_secs_f64(),
         }))?
     );
     Ok(())
+}
+
+/// Builds a backend package: a zip of the module library, the engine files, and a manifest that lists them with
+/// their sizes and SHA-256 digests. Prints the digests the catalog pins. The swarm pin comes from `make-metainfo`
+/// on the zip.
+fn package_backend(flags: &Flags) -> Result<()> {
+    let module_path = PathBuf::from(required(flags, "module")?);
+    let engine_dir = PathBuf::from(required(flags, "engine-dir")?);
+    let out = PathBuf::from(required(flags, "out")?);
+    let module_name = module_path
+        .file_name()
+        .ok_or_else(|| anyhow!("--module has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+
+    // The manifest is generated from the staged bytes, so it cannot drift from what the zip holds.
+    let staging = std::env::temp_dir().join(format!("llm-local-package-{}", std::process::id()));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+    std::fs::copy(&module_path, staging.join(&module_name)).context("copy the module library")?;
+    for entry in std::fs::read_dir(&engine_dir).context("read --engine-dir")? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), staging.join(entry.file_name()))
+                .context("copy an engine file")?;
+        }
+    }
+    let manifest = generate_manifest(&staging)?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&out).context("create --out")?);
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("manifest.json", options)?;
+    writer.write_all(&manifest_bytes)?;
+    for name in manifest.files.keys() {
+        writer.start_file(name.as_str(), options)?;
+        let mut file = std::fs::File::open(staging.join(name))?;
+        std::io::copy(&mut file, &mut writer)?;
+    }
+    writer.finish()?;
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let (size, digest) = sha256_file(&out)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "package_file": out.display().to_string(),
+            "size_bytes": size,
+            "sha256": digest,
+            "manifest_sha256": sha256_hex(&manifest_bytes),
+            "module_library_file": module_name,
+            "files": manifest.files.len(),
+        })
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod bandwidth_flag_tests {
+    use super::*;
+
+    fn flags(pairs: &[(&str, &str)]) -> Flags {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_megabit_limit_becomes_bytes_per_second() {
+        assert_eq!(mbps_to_bytes_per_sec(8), 1_000_000);
+        assert_eq!(mbps_to_bytes_per_sec(100), 12_500_000);
+    }
+
+    #[test]
+    fn the_limit_flag_is_optional_and_checked() {
+        assert_eq!(
+            bytes_per_sec_flag(&flags(&[]), "max-upload-mbps").expect("optional"),
+            None
+        );
+        assert_eq!(
+            bytes_per_sec_flag(&flags(&[("max-upload-mbps", "8")]), "max-upload-mbps")
+                .expect("a valid limit"),
+            Some(1_000_000)
+        );
+        for invalid in ["0", "100001", "fast"] {
+            assert!(
+                bytes_per_sec_flag(&flags(&[("max-upload-mbps", invalid)]), "max-upload-mbps")
+                    .is_err(),
+                "{invalid} is not a limit"
+            );
+        }
+    }
 }

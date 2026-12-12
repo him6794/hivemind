@@ -15,6 +15,8 @@ pub struct SharingStatus {
     pub accepts_tasks: bool,
     pub source: &'static str,
     pub idle_for_seconds: Option<u64>,
+    /// Why the resource settings hold new work back, when they do.
+    pub paused_reason: Option<String>,
 }
 
 struct SharingState {
@@ -123,6 +125,7 @@ impl SharingController {
             settings,
             source,
             idle_for_seconds: idle_for.map(|value| value.as_secs()),
+            paused_reason: None,
         }
     }
 }

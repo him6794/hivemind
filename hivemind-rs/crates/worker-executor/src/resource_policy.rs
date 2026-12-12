@@ -7,6 +7,8 @@
 //! - Thermal & battery safety throttling / automatic pause
 //! - Auto-recommended vs manually pinned model hosting
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +42,9 @@ pub struct ResourceProtectionPolicy {
 impl Default for ResourceProtectionPolicy {
     fn default() -> Self {
         Self {
-            schedule: SharingSchedule::IdleOnly { min_idle_secs: 300 },
+            // Plugged in only, by default: a Worker on battery takes no new work until the user
+            // chooses otherwise.
+            schedule: SharingSchedule::AcPowerOnly,
             max_cpu_percent: 70,
             max_vram_percent: 80,
             max_disk_gb: 30,
@@ -70,6 +74,9 @@ pub struct HostTelemetrySample {
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub battery_temp_c: Option<f32>,
+    /// The fraction of the GPU's total VRAM that is in use (0.0–100.0), when a GPU reports it.
+    /// On a CPU-only Worker this is `None` and the VRAM rule does not apply.
+    pub vram_used_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +204,19 @@ pub fn evaluate_sharing_decision(
         };
     }
 
+    // 6. VRAM pressure: used VRAM over the configured limit throttles sharing.
+    if let Some(vram_used) = sample.vram_used_percent {
+        if vram_used >= f64::from(policy.max_vram_percent) {
+            let throttled_vram =
+                ((f64::from(policy.max_vram_percent) * 3.0 / 4.0).round() as u8).clamp(25, 100);
+            return SharingDecision::Throttle {
+                effective_cpu_percent: policy.max_cpu_percent,
+                effective_vram_percent: throttled_vram,
+                reason: format!("vram_limit_pct_{vram_used:.0}"),
+            };
+        }
+    }
+
     SharingDecision::Allow {
         effective_cpu_percent: policy.max_cpu_percent.clamp(10, 100),
         effective_vram_percent: policy.max_vram_percent.clamp(10, 100),
@@ -206,6 +226,8 @@ pub fn evaluate_sharing_decision(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCandidate {
     pub model_id: String,
+    /// The model this size belongs to. The sizes of one model are alternatives: a Worker hosts one of them.
+    pub family: String,
     pub size_mb: u64,
     pub min_vram_mb: u64,
     pub demand_score: u32,
@@ -252,9 +274,18 @@ pub fn select_models_to_host(
                     .cmp(&a.demand_score)
                     .then_with(|| a.size_mb.cmp(&b.size_mb))
             });
+            // The sizes of one model share one disk cost: the largest of them, since a Worker hosts one size.
+            // Counting each size on its own would let the order decide which size fits.
+            let mut family_disk_mb: HashMap<&str, u64> = HashMap::new();
             for entry in eligible {
-                if used_disk_mb + entry.size_mb <= max_disk_mb {
-                    used_disk_mb += entry.size_mb;
+                let counted = family_disk_mb
+                    .get(entry.family.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                let increase = entry.size_mb.saturating_sub(counted);
+                if used_disk_mb + increase <= max_disk_mb {
+                    used_disk_mb += increase;
+                    family_disk_mb.insert(entry.family.as_str(), counted.max(entry.size_mb));
                     selected.push(entry.model_id.clone());
                 }
             }
@@ -279,7 +310,34 @@ mod tests {
             cpu_temp_c: Some(55.0),
             gpu_temp_c: Some(50.0),
             battery_temp_c: Some(30.0),
+            vram_used_percent: Some(40.0),
         }
+    }
+
+    #[test]
+    fn vram_over_limit_throttles_and_cpu_only_worker_skips_the_rule() {
+        let policy = ResourceProtectionPolicy::default();
+        let mut s = nominal_sample();
+        s.vram_used_percent = Some(85.0);
+        assert!(matches!(
+            evaluate_sharing_decision(&policy, &s),
+            SharingDecision::Throttle { reason, .. } if reason.starts_with("vram_limit_pct")
+        ));
+
+        let mut s2 = nominal_sample();
+        s2.vram_used_percent = Some(79.0);
+        assert!(matches!(
+            evaluate_sharing_decision(&policy, &s2),
+            SharingDecision::Allow { .. }
+        ));
+
+        // A CPU-only worker reports no VRAM: the VRAM rule must not apply.
+        let mut s3 = nominal_sample();
+        s3.vram_used_percent = None;
+        assert!(matches!(
+            evaluate_sharing_decision(&policy, &s3),
+            SharingDecision::Allow { .. }
+        ));
     }
 
     #[test]
@@ -346,22 +404,64 @@ mod tests {
     }
 
     #[test]
+    fn two_sizes_of_one_model_cost_the_disk_of_the_larger_one() {
+        let catalog = vec![
+            ModelCandidate {
+                model_id: "qwen-7b-q4".to_string(),
+                family: "qwen-7b".to_string(),
+                size_mb: 4700,
+                min_vram_mb: 0,
+                demand_score: 1,
+            },
+            ModelCandidate {
+                model_id: "qwen-7b-q8".to_string(),
+                family: "qwen-7b".to_string(),
+                size_mb: 8000,
+                min_vram_mb: 0,
+                demand_score: 1,
+            },
+        ];
+        // The larger size alone fills 8,000 MB, so the smaller size adds nothing on top of it.
+        let both = select_models_to_host(
+            &ModelHostingPolicy::AutoRecommended,
+            &catalog,
+            u64::MAX,
+            8000,
+        );
+        assert_eq!(
+            both,
+            vec!["qwen-7b-q4".to_string(), "qwen-7b-q8".to_string()]
+        );
+        // Below the larger size, it is not offered, and the smaller size is still offered.
+        let tight = select_models_to_host(
+            &ModelHostingPolicy::AutoRecommended,
+            &catalog,
+            u64::MAX,
+            7000,
+        );
+        assert_eq!(tight, vec!["qwen-7b-q4".to_string()]);
+    }
+
+    #[test]
     fn auto_and_manual_model_hosting_respect_vram_and_disk_caps() {
         let catalog = vec![
             ModelCandidate {
                 model_id: "qwen-7b".to_string(),
+                family: "qwen-7b".to_string(),
                 size_mb: 4500,
                 min_vram_mb: 6000,
                 demand_score: 90,
             },
             ModelCandidate {
                 model_id: "qwen-3b".to_string(),
+                family: "qwen-3b".to_string(),
                 size_mb: 2000,
                 min_vram_mb: 3000,
                 demand_score: 80,
             },
             ModelCandidate {
                 model_id: "llama-70b".to_string(),
+                family: "llama-70b".to_string(),
                 size_mb: 40000,
                 min_vram_mb: 48000,
                 demand_score: 99,
@@ -381,5 +481,27 @@ mod tests {
             7000,
         );
         assert_eq!(manual, vec!["qwen-3b".to_string()]);
+    }
+
+    #[test]
+    fn the_default_policy_takes_work_only_while_plugged_in() {
+        // Plugged in only, by default: on battery the Worker holds work back whatever the idle time.
+        let policy = ResourceProtectionPolicy::default();
+        assert_eq!(policy.schedule, SharingSchedule::AcPowerOnly);
+        assert!(policy.require_ac_power);
+        let mut on_battery = nominal_sample();
+        on_battery.idle_secs = 0;
+        on_battery.on_ac_power = false;
+        on_battery.battery_pct = Some(90);
+        assert!(matches!(
+            evaluate_sharing_decision(&policy, &on_battery),
+            SharingDecision::Pause { reason } if reason == "on_battery_power"
+        ));
+        let mut plugged_in = nominal_sample();
+        plugged_in.idle_secs = 0;
+        assert!(matches!(
+            evaluate_sharing_decision(&policy, &plugged_in),
+            SharingDecision::Allow { .. }
+        ));
     }
 }

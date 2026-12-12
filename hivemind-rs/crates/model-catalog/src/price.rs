@@ -194,7 +194,9 @@ mod tests {
     fn model(input: i64, output: i64) -> ModelEntry {
         ModelEntry {
             model_id: "test-model".to_owned(),
+            family: "test-model".to_owned(),
             display_name: "Test".to_owned(),
+            artifact_format: crate::artifact::ArtifactFormat::Gguf,
             quantization: "Q8_0".to_owned(),
             context_length: WINDOW,
             ram_bytes: 1 << 30,

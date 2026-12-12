@@ -2019,6 +2019,21 @@ impl NodeManagerService for GrpcNodeManagerService {
                 worker_policy_generation: 0,
             }));
         }
+        // Nodepool dials this address with inference requests and task payloads, so it
+        // must pass the address policy before anything is stored.
+        if let Err(reason) = self
+            .state
+            .node_manager
+            .worker_address_policy()
+            .check(&req.ip)
+        {
+            return Ok(Response::new(StatusResponse {
+                success: false,
+                status_message: format!("Worker address refused: {reason}"),
+                effective_cpu_threads: None,
+                worker_policy_generation: 0,
+            }));
+        }
         let admin = is_admin(&claims.sub);
         if !admin && username != claims.sub {
             return Ok(Response::new(StatusResponse {
@@ -3153,6 +3168,25 @@ impl GrpcMasterNodeService {
                 return Ok(Response::new(StopTaskResponse {
                     success: false,
                     status_message: "Not authorized".into(),
+                }));
+            }
+            // A finished task has nothing left to stop. Say so, instead of passing the storage error from the
+            // cancellation on to the user.
+            Ok(Some(t))
+                if matches!(
+                    t.status,
+                    TaskStatus::Completed
+                        | TaskStatus::Failed
+                        | TaskStatus::Cancelled
+                        | TaskStatus::TimedOut
+                ) =>
+            {
+                return Ok(Response::new(StopTaskResponse {
+                    success: false,
+                    status_message: format!(
+                        "Task has already finished (status: {})",
+                        t.status.as_str()
+                    ),
                 }));
             }
             Ok(Some(_)) => {}
@@ -5446,17 +5480,20 @@ fn quote_breakdown(
 }
 
 // Admin helpers
-fn is_admin(sub: &str) -> bool {
-    std::env::var("HIVEMIND_ADMIN_USERS")
-        .ok()
-        .map(|users| {
-            users
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .any(|s| s == sub)
-        })
-        .unwrap_or(false)
+pub(crate) fn is_admin(sub: &str) -> bool {
+    admin_list_contains(
+        &std::env::var("HIVEMIND_ADMIN_USERS").unwrap_or_default(),
+        sub,
+    )
+}
+
+/// Whether `sub` is one of the comma-separated administrator names in `users`.
+pub(crate) fn admin_list_contains(users: &str, sub: &str) -> bool {
+    users
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s == sub)
 }
 
 fn resource_usage_is_finite(usage: &hivemind_proto::ResourceUsage) -> bool {
@@ -5667,7 +5704,7 @@ async fn request_worker_stop(
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("hcode_artifact_tests.rs");
 
     use super::*;
@@ -5688,18 +5725,18 @@ mod tests {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    fn grpc_db_lock() -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn grpc_db_lock() -> Arc<tokio::sync::Mutex<()>> {
         static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
         LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    struct AdminUsersEnvGuard {
+    pub(crate) struct AdminUsersEnvGuard {
         previous: Option<std::ffi::OsString>,
     }
 
     impl AdminUsersEnvGuard {
-        fn set(value: &str) -> Self {
+        pub(crate) fn set(value: &str) -> Self {
             let previous = std::env::var_os("HIVEMIND_ADMIN_USERS");
             std::env::set_var("HIVEMIND_ADMIN_USERS", value);
             Self { previous }
@@ -9950,6 +9987,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_worker_node_refuses_a_lan_address_in_strict_overlay_mode() {
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let mut config = HivemindConfig::for_test();
+        config.vpn.external_overlay_mode = hivemind_config::ExternalOverlayMode::Strict;
+        let (master_service, task_id, _other_token, owner) =
+            match test_service_with_config_and_owner(config, None).await {
+                Some(parts) => parts,
+                None => return,
+            };
+        let node_service = GrpcNodeManagerService::new(master_service.state.clone());
+        let worker_id = format!("grpc-strict-lan-{task_id}");
+        let owner_token = token_for(&master_service.state.auth, &owner);
+
+        let response = node_service
+            .register_worker_node(Request::new(RegisterWorkerNodeRequest {
+                capability_report: None,
+                benchmark_report: None,
+                resource_observation: None,
+                username: owner.clone(),
+                worker_id: worker_id.clone(),
+                ip: "172.16.100.148:50053".into(),
+                resources: Some(ProtoResourceSpec {
+                    cpu_cores: 4,
+                    memory_mb: 16 * 1024,
+                    gpu_count: 0,
+                    gpu_name: String::new(),
+                    vram_mb: 0,
+                    cpu_score: 200,
+                    gpu_score: 0,
+                    storage_total_gb: 500,
+                    storage_available_gb: 250,
+                    score_suite: None,
+                }),
+                location: "local".into(),
+                token: owner_token,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(!response.success);
+        assert!(
+            response
+                .status_message
+                .starts_with("Worker address refused"),
+            "unexpected refusal: {}",
+            response.status_message
+        );
+        let stored = master_service
+            .state
+            .node_manager
+            .get_worker(&worker_id)
+            .await
+            .unwrap();
+        assert!(stored.is_none(), "a refused Worker is not stored");
+    }
+
+    #[tokio::test]
     async fn register_worker_node_rejects_an_invalid_benchmark_report() {
         let lock = grpc_db_lock();
         let _guard = lock.lock().await;
@@ -10648,6 +10744,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.status, TaskStatus::Cancelled);
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_stop_task_on_a_finished_task_says_so_instead_of_a_storage_error() {
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let (service, task_id, _other_token, owner) = match test_service().await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let owner_token = token_for(&service.state.auth, &owner);
+        sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE task_id = $1")
+            .bind(&task_id)
+            .execute(&service.state.scheduler.database().pool)
+            .await
+            .expect("completion is recorded");
+
+        let response = service
+            .stop_task(Request::new(StopTaskRequest {
+                token: owner_token,
+                task_id: task_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(!response.success);
+        assert_eq!(
+            response.status_message,
+            "Task has already finished (status: COMPLETED)"
+        );
         cleanup(&service.state.scheduler, &task_id, &owner).await;
     }
 

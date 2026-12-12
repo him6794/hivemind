@@ -7,7 +7,7 @@ Master is **not** the official public account service. It:
 - serves the local master UI and requestor HTTP API
 - logs the operator into nodepool and forwards the resulting user JWT
 - does **not** require or hold the platform `JWT_SECRET`
-- optionally auto-joins the platform VPN via website-api on login
+- optionally auto-joins the platform VPN via website-api, using the user JWT; nodepool alone checks the password
 
 ## Runtime model
 
@@ -28,7 +28,7 @@ master-ui ── HTTP /api/* ──▶ master (:8082)
 Public:
 
 - `GET /health`
-- `POST /api/login` — login through nodepool; may auto-issue VPN config first
+- `POST /api/login` — login through nodepool only; the website never receives the password. The issued JWT then enrolls the VPN when website enrollment is configured
 - `POST /api/register` — disabled; register on the official website
 
 Authenticated (Bearer user JWT from login):
@@ -47,7 +47,7 @@ Authenticated (Bearer user JWT from login):
 | `MASTER_HTTP_ADDR` | Local HTTP bind (default `0.0.0.0:8082`) |
 | `NODEPOOL_GRPC_ENDPOINT` | Reachable nodepool gRPC host:port (usually over VPN) |
 | `MASTER_UI_DIR` | Bundled master-ui asset directory |
-| `MASTER_WEBSITE_API_BASE` / `WEBSITE_API_BASE` | HTTPS origin of the deployed Rust Website API; must expose `/api/login` and protected `/api/vpn/config` for automatic enrollment |
+| `MASTER_WEBSITE_API_BASE` / `WEBSITE_API_BASE` | HTTPS origin of the deployed Rust Website API; must expose the protected `/api/vpn/config` for automatic enrollment |
 | `MASTER_VPN_AUTHKEY` | Optional role-scoped Headscale preauth key; keyed startup joins before Nodepool-dependent work proceeds |
 | `MASTER_VPN_LOGIN_SERVER` / `HEADSCALE_LOGIN_SERVER` | Headscale login server for VPN join |
 | `MASTER_VPN_HOSTNAME` | Optional Tailscale hostname |
@@ -74,19 +74,22 @@ For an operator-provisioned remote Master:
    handshake, and only then exposes the startup path that depends on Nodepool.
 4. Master uses the validated effective endpoint; on Windows this can be the
    localhost bridge exposed by the embedded `libtailscale.dll` client.
-5. Log in with website credentials when the Nodepool application token is not
-   pre-provisioned. User-driven enrollment remains available in this mode.
+5. Log in with your account (`POST /api/login`). Nodepool checks the password;
+   the website does not receive it.
 
 For interactive enrollment without `MASTER_VPN_AUTHKEY`, configure
 `MASTER_WEBSITE_API_BASE` or `WEBSITE_API_BASE` with the HTTPS origin of the
-deployed Rust Website API. That service must expose `POST /api/login` and the
-protected `POST /api/vpn/config`; the official Next BFF is not a substitute
-unless it explicitly serves that route. After login, the local `/api/vpn/bootstrap`
-route forwards the bearer JWT to the Website API, consumes the one-time
-Headscale key in process memory, joins the overlay, and waits for Nodepool
-protocol readiness before updating the Master gRPC endpoint. The same flow is
-used for a restored session; persisted libtailscale state is attempted before
-issuing a new key. An expired JWT requires login again.
+deployed Rust Website API. That service must expose the protected
+`POST /api/vpn/config`; the official Next BFF is not a substitute unless it
+explicitly serves that route. Enrollment uses the user JWT from website sign-in:
+the local `/api/vpn/bootstrap` route, and the gate on protected routes, forward
+the bearer JWT to the Website API, consume the one-time Headscale key in process
+memory, join the overlay, and wait for Nodepool protocol readiness before
+updating the Master gRPC endpoint. Password login never sends the password to the
+website, but it needs Nodepool to be reachable first: when Nodepool is reachable
+only over the VPN, enroll through website sign-in, and then `POST /api/login`
+succeeds. The same flow is used for a restored session; persisted libtailscale
+state is attempted before issuing a new key. An expired JWT requires login again.
 
 If `MASTER_VPN_AUTHKEY` is absent, Master keeps the local UI available while
 remote operations remain gated until authenticated enrollment is ready. The
