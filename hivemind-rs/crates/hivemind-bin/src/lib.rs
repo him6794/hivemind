@@ -499,7 +499,7 @@ fn intel_integrated_accelerator_from_sysfs(
     )
 }
 
-#[cfg(not(all(feature = "worker", target_os = "linux")))]
+#[cfg(all(feature = "worker", not(target_os = "linux")))]
 fn intel_integrated_accelerator_from_sysfs(
     _ram_total_bytes: u64,
     _ram_available_bytes: u64,
@@ -508,7 +508,7 @@ fn intel_integrated_accelerator_from_sysfs(
 }
 
 /// The accelerator for an Intel display device at the integrated address, from its PCI vendor and class.
-#[cfg(feature = "worker")]
+#[cfg(all(feature = "worker", any(target_os = "linux", test)))]
 fn intel_integrated_accelerator(
     pci_address: &str,
     vendor: &str,
