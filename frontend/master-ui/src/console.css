@@ -129,9 +129,15 @@
 
 .login-form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  align-items: end;
+  justify-items: start;
   gap: 12px;
+}
+
+.login-note {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 0.9rem;
+  line-height: 1.5;
 }
 
 .field-stack {
@@ -284,8 +290,14 @@
 
 .workspace-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   margin-top: 14px;
+}
+
+/* Long unbroken text (a hash, a URL) wraps inside its bubble instead of widening the page. */
+.llm-message-text {
+  overflow-wrap: anywhere;
 }
 
 /* The author rule above would otherwise override the hidden attribute of an inactive tab. */
@@ -779,10 +791,6 @@
   .app-shell {
     padding-right: 16px;
     padding-left: 16px;
-  }
-
-  .login-form {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .login-submit {

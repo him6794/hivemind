@@ -147,6 +147,29 @@ export function formatOpenAiSnippets({ baseUrl, apiKey, model } = {}) {
   return { baseUrl: v1Url, python, javascript, curl };
 }
 
+// The output limit the chat asks for when the user has not chosen one: the Master's own default for a request
+// that names no limit.
+export const DEFAULT_MAX_TOKENS = 512;
+
+// A count the Master reports as a positive whole number, or null. Zero means no Worker reported one.
+function knownLimit(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+// The max_tokens the chat sends: the user's choice or the default, never above the largest output the Workers
+// serving the model can produce (their RAM or VRAM sets it). A model whose limit is unknown is not capped here.
+export function effectiveMaxTokens(requested, model) {
+  const asked = knownLimit(requested) ?? DEFAULT_MAX_TOKENS;
+  const cap = knownLimit(model?.maxOutputTokens);
+  return cap === null ? asked : Math.min(asked, cap);
+}
+
+// The model's name with its quantization version, so that two builds of one model can be told apart.
+export function modelTitle(model) {
+  return model.quantization ? `${model.id} · ${model.quantization}` : model.id;
+}
+
 export function summarizeOnlineModels(modelsPayload) {
   const list = Array.isArray(modelsPayload?.data)
     ? modelsPayload.data
@@ -161,6 +184,10 @@ export function summarizeOnlineModels(modelsPayload) {
         ownedBy: String(item.owned_by ?? 'hivemind'),
         onlineWorkers: Number.isFinite(onlineWorkers) ? onlineWorkers : 0,
         minVramMb: Number(item.min_vram_mb ?? item.minVramMb ?? 0) || 0,
+        quantization: String(item.quantization ?? ''),
+        artifactFormat: String(item.artifact_format ?? ''),
+        contextLength: knownLimit(item.context_length),
+        maxOutputTokens: knownLimit(item.max_output_tokens),
         status: onlineWorkers > 0 ? 'online' : 'offline',
       };
     })
@@ -175,11 +202,24 @@ export function chooseSelectedModel(current, rows) {
   return rows.some((row) => row.id === current) ? current : rows[0].id;
 }
 
-// An HTTP failure from the Master. Its own words are shown as they are; otherwise the message is
-// worded here so that it can be translated.
+// The chat's own failures from nodepool, as the Master passes them on. Each one is worded here with
+// its likely causes, so that the message can be translated.
+const KNOWN_CHAT_FAILURES = new Map([
+  [
+    'no eligible worker online for model',
+    'No Worker that serves this model is online for your account right now. Its Worker may be offline, private to its owner, or still loading the model. Try again later, or choose another model.',
+  ],
+  ['all eligible workers are busy; try again shortly', 'Every Worker that serves this model is busy. Try again shortly.'],
+]);
+
+// An HTTP failure from the Master. A known chat failure is worded here; other server words are shown as
+// they are; otherwise the message is worded here so that it can be translated.
 export function llmHttpError(status, serverMessage = '') {
   const detail = typeof serverMessage === 'string' ? serverMessage.trim() : '';
-  if (detail) return new Error(detail);
+  if (detail) {
+    const known = KNOWN_CHAT_FAILURES.get(detail);
+    return known ? localeError(known) : new Error(detail);
+  }
   if (status === 401) return localeError('Session expired. Please log in again.');
   if (status >= 500) return localeError('Server error ({status}). Please try again later.', { status });
   return localeError('The request failed (HTTP {status}).', { status });

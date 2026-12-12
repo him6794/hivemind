@@ -145,3 +145,22 @@ export function capToFill(view, currentMaxCpt) {
   const current = Number(currentMaxCpt);
   return Number.isFinite(current) && current > 0 ? null : cap;
 }
+
+// Why Send task must wait, or null when the task may go out. A task is sent only after a dry run priced
+// this exact source, input and resources, and only with a charge cap that covers that price. A program
+// that fails its dry run would only fail later, on a Worker, after it was accepted.
+export function sendBlockReason({ view, maxCpt } = {}) {
+  if (!view) return message('Check and price this task before you send it.');
+  if (view.kind === 'program-error') {
+    return message('This program has an error. Fix it, then check and price it again.');
+  }
+  if (view.kind !== 'quote') {
+    return message('The last check did not price this task. Check and price it again before you send it.');
+  }
+  const cap = Number(maxCpt);
+  const needed = Math.max(view.requiredMaxCpt, view.resourcePriceCpt ?? 0);
+  if (!Number.isFinite(cap) || cap < needed) {
+    return message('Raise the charge cap to at least {required} CPT before you send this task.', { required: needed });
+  }
+  return null;
+}

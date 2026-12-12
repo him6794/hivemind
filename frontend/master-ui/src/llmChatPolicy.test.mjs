@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_LLM_MODEL,
+  DEFAULT_MAX_TOKENS,
   buildLlmRoutingHeaders,
   chooseSelectedModel,
+  effectiveMaxTokens,
   formatOpenAiSnippets,
   llmFailure,
   llmHttpError,
+  modelTitle,
   normalizeApiBaseUrl,
   parseSseChatChunk,
   requiresPublicPrivacyWarning,
@@ -117,6 +120,11 @@ test('HTTP failures keep the Master words and translate the rest', () => {
   assert.equal(t('zh', errorMessage(llmHttpError(404))), '請求失敗（HTTP 404）。');
   assert.equal(t('en', errorMessage(llmHttpError(404))), 'The request failed (HTTP 404).');
   assert.equal(t('zh', errorMessage(llmHttpError(400, 'model not found'))), 'model not found');
+  // A known chat failure says why it happened, in both languages. Other server words stay as they are.
+  const offline = errorMessage(llmHttpError(503, 'no eligible worker online for model'));
+  assert.match(t('en', offline), /No Worker that serves this model is online for your account/);
+  assert.match(t('zh', offline), /可用的 Worker/);
+  assert.equal(t('zh', errorMessage(llmHttpError(503, 'all eligible workers are busy; try again shortly'))), '此模型的所有 Worker 都忙碌中，請稍後再試。');
 });
 
 test('a request that never reaches the Master is reported in the console language', () => {
@@ -125,4 +133,39 @@ test('a request that never reaches the Master is reported in the console languag
   assert.equal(t('zh', failure), '無法連線至 Hivemind，請檢查網路後重試。');
   assert.equal(t('zh', llmFailure(llmHttpError(500))), '伺服器錯誤（500），請稍後重試。');
   assert.equal(t('zh', llmFailure(new Error('raw diagnostic'))), 'raw diagnostic');
+});
+
+test('summarizeOnlineModels keeps the quantization, context, and output limit a Worker reports', () => {
+  const [known, unknown] = summarizeOnlineModels({
+    data: [
+      { id: 'qwen-7b', online_workers: 2, quantization: 'Q4_K_M', artifact_format: 'gguf', context_length: 32768, max_output_tokens: 4096 },
+      { id: 'tiny', online_workers: 1, quantization: 'Q8_0', context_length: 0, max_output_tokens: 0 },
+    ],
+  });
+  assert.deepEqual(
+    [known.quantization, known.artifactFormat, known.contextLength, known.maxOutputTokens],
+    ['Q4_K_M', 'gguf', 32768, 4096],
+  );
+  // Zero means no Worker reported a value, so the limit is unknown rather than zero.
+  assert.deepEqual([unknown.contextLength, unknown.maxOutputTokens], [null, null]);
+});
+
+test('the output limit the chat sends is the choice or the default, and never above the model limit', () => {
+  const capped = { maxOutputTokens: 1024 };
+  assert.equal(DEFAULT_MAX_TOKENS, 512);
+  assert.equal(effectiveMaxTokens('', capped), 512);
+  assert.equal(effectiveMaxTokens('', { maxOutputTokens: 300 }), 300);
+  assert.equal(effectiveMaxTokens('2048', capped), 1024);
+  assert.equal(effectiveMaxTokens(256, capped), 256);
+  // A model whose limit is unknown is not capped by the chat; the Worker still checks its own limit.
+  assert.equal(effectiveMaxTokens('2048', { maxOutputTokens: null }), 2048);
+  assert.equal(effectiveMaxTokens('', undefined), 512);
+  for (const typed of ['0', '-5', '12.5', 'abc']) {
+    assert.equal(effectiveMaxTokens(typed, capped), 512, `"${typed}" is not a token count`);
+  }
+});
+
+test('a model is named with its quantization version when it has one', () => {
+  assert.equal(modelTitle({ id: 'qwen-7b', quantization: 'Q4_K_M' }), 'qwen-7b · Q4_K_M');
+  assert.equal(modelTitle({ id: 'qwen-7b', quantization: '' }), 'qwen-7b');
 });

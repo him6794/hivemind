@@ -13,9 +13,11 @@ import {
   DEFAULT_LLM_MODEL,
   buildLlmRoutingHeaders,
   chooseSelectedModel,
+  effectiveMaxTokens,
   formatOpenAiSnippets,
   llmFailure,
   llmHttpError,
+  modelTitle,
   normalizeApiBaseUrl,
   parseSseChatChunk,
   requiresPublicPrivacyWarning,
@@ -37,6 +39,8 @@ export function LlmChatPanel({ token, apiBase = '' }) {
   const [trustTier, setTrustTier] = useState('tier1_public');
   const [overflowPolicy, setOverflowPolicy] = useState('prefer_private_then_public');
   const [ownDevicesOnly, setOwnDevicesOnly] = useState(false);
+  // The output limit the user typed. Empty means the default; a value is cut down to the model's limit when sent.
+  const [maxTokensText, setMaxTokensText] = useState('');
 
   const [messages, setMessages] = useState([]);
   const [prompt, setPrompt] = useState('');
@@ -53,6 +57,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
     () => formatOpenAiSnippets({ baseUrl, apiKey: token, model: selectedModel }),
     [baseUrl, token, selectedModel],
   );
+  const selectedRow = useMemo(() => models.find((m) => m.id === selectedModel) ?? null, [models, selectedModel]);
   const showPublicWarning = useMemo(
     () => requiresPublicPrivacyWarning({ trustTier, overflowPolicy, ownDevicesOnly }),
     [trustTier, overflowPolicy, ownDevicesOnly],
@@ -132,6 +137,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
           model: selectedModel,
           messages: nextMessages,
           stream: true,
+          max_tokens: effectiveMaxTokens(maxTokensText, selectedRow),
         }),
       });
 
@@ -223,7 +229,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
             </div>
           )}
 
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-4">
             <div>
               <Label htmlFor="llm-model-select">{t('Model')}</Label>
               <Input
@@ -235,9 +241,31 @@ export function LlmChatPanel({ token, apiBase = '' }) {
               />
               <datalist id="hivemind-online-models">
                 {models.map((m) => (
-                  <option key={m.id} value={m.id}>{`${m.id} (${t('{count} online', { count: m.onlineWorkers })})`}</option>
+                  <option key={m.id} value={m.id}>{`${modelTitle(m)} (${t('{count} online', { count: m.onlineWorkers })})`}</option>
                 ))}
               </datalist>
+              {selectedRow?.quantization ? (
+                <p className="mt-1 text-xs text-muted-foreground">{t('Quantization: {value}', { value: selectedRow.quantization })}</p>
+              ) : null}
+            </div>
+            <div>
+              <Label htmlFor="llm-max-tokens">{t('Max output tokens')}</Label>
+              <Input
+                id="llm-max-tokens"
+                type="number"
+                min={1}
+                max={selectedRow?.maxOutputTokens ?? undefined}
+                step={1}
+                value={maxTokensText}
+                onChange={(e) => setMaxTokensText(e.target.value)}
+                onBlur={() => setMaxTokensText(String(effectiveMaxTokens(maxTokensText, selectedRow)))}
+                placeholder={String(effectiveMaxTokens('', selectedRow))}
+              />
+              {selectedRow?.maxOutputTokens ? (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t('Up to {count} output tokens, set by the RAM or VRAM of the Workers that serve this model.', { count: selectedRow.maxOutputTokens })}
+                </p>
+              ) : null}
             </div>
             <div>
               <Label htmlFor="llm-trust-tier">{t('Trust Tier')}</Label>
@@ -333,7 +361,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
                   className={cn(badgeVariants({ variant: m.status === 'online' ? 'default' : 'secondary' }), 'cursor-pointer')}
                   onClick={() => setSelectedModel(m.id)}
                 >
-                  {m.id} · {t('{count} online', { count: m.onlineWorkers })}
+                  {modelTitle(m)} · {t('{count} online', { count: m.onlineWorkers })}
                 </button>
               ))}
             </div>
@@ -352,12 +380,12 @@ export function LlmChatPanel({ token, apiBase = '' }) {
               messages.map((msg, idx) => (
                 <div
                   key={`${msg.role}-${idx}`}
-                  className={msg.role === 'user' ? 'rounded-md bg-muted/60 p-2 text-sm' : 'rounded-md border p-2 text-sm'}
+                  className={msg.role === 'user' ? 'min-w-0 rounded-md bg-muted/60 p-2 text-sm' : 'min-w-0 rounded-md border p-2 text-sm'}
                 >
                   <div className="mb-1 text-xs font-semibold uppercase text-muted-foreground">
                     {t(msg.role === 'user' ? 'You' : 'Assistant')}
                   </div>
-                  <div className="whitespace-pre-wrap">{msg.content || (streaming ? '…' : '')}</div>
+                  <div className="llm-message-text whitespace-pre-wrap">{msg.content || (streaming ? '…' : '')}</div>
                 </div>
               ))
             )}

@@ -38,6 +38,11 @@ import {
   saveStoredSession,
   shouldLogoutForUnauthorizedRequest,
 } from './authSession.mjs';
+import {
+  WEBSITE_SIGN_IN_DISABLED_CODE,
+  parseMasterSignInStart,
+  pollMasterSignIn,
+} from './masterSignIn.mjs';
 import { createTaskId, validateTaskId } from './taskIdPolicy.mjs';
 import {
   isManagedGpuResult,
@@ -55,6 +60,7 @@ import {
   dryRunSignature,
   estimateWarnings,
   interpretDryRun,
+  sendBlockReason,
   suggestedCap,
 } from './dryRunPolicy.mjs';
 import {
@@ -187,7 +193,6 @@ export default function MasterApp() {
   const apiBase = String(import.meta.env.VITE_API_BASE || '').trim().replace(/\/$/, '');
 
   const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
   const [token, setToken] = useState('');
   const [status, setStatus] = useState('Please log in to manage tasks');
   const [startupStatus, setStartupStatus] = useState({ state: 'checking', phase: 'starting' });
@@ -198,6 +203,7 @@ export default function MasterApp() {
   const [loadedTasksToken, setLoadedTasksToken] = useState('');
   const [tasksLoadError, setTasksLoadError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const [signInUrl, setSignInUrl] = useState('');
   const [submitLoading, setSubmitLoading] = useState(false);
   const [logLoading, setLogLoading] = useState(null);
   const [resultLoading, setResultLoading] = useState(null);
@@ -212,6 +218,7 @@ export default function MasterApp() {
   const balanceRefresh = useRef(null);
   const startupController = useRef(null);
   const setupController = useRef(null);
+  const signInController = useRef(null);
   const startupEffectEpoch = useRef(0);
   const sessionApplied = useRef(false);
 
@@ -432,6 +439,9 @@ export default function MasterApp() {
     setSessionReady(true);
   }, [startupStatus.state]);
 
+  // Leaving the page ends a sign-in that is still waiting for the website.
+  useEffect(() => () => signInController.current?.abort(), []);
+
   useEffect(() => {
     if (!token) return undefined;
     const setup = setupController.current.acquire(token);
@@ -472,10 +482,38 @@ export default function MasterApp() {
     };
   }, [token]);
 
-  async function handleLogin(e) {
-    e.preventDefault();
+  // The console has no password form. Sign-in happens on the Hivemind website, which hands the
+  // session back to this console through the console's own control API.
+  async function startWebSignIn(signal) {
+    const request = createRequestTimeout(signal, COLD_NETWORK_REQUEST_TIMEOUT_MS);
+    let res;
+    let data;
+    try {
+      res = await fetch(`${apiBase}/api/auth/start`, { method: 'POST', signal: request.signal });
+      data = await readJson(res);
+    } catch {
+      if (signal?.aborted) throw localeError('Request cancelled');
+      if (request.didTimeout()) throw localeError('The request timed out. Please try again.');
+      throw localeError('Hivemind could not be reached. Check your connection and try again.');
+    } finally {
+      request.dispose();
+    }
+    if (!res.ok) {
+      if (data?.code === WEBSITE_SIGN_IN_DISABLED_CODE) {
+        throw localeError('Website sign-in is not available on this Master, because it is not connected to the Hivemind website.');
+      }
+      throw localeError('Sign-in could not be started. Try again.');
+    }
+    return parseMasterSignInStart(data);
+  }
+
+  async function handleSignIn() {
+    if (loginLoading) return;
+    const controller = new AbortController();
+    signInController.current = controller;
     setLoginLoading(true);
-    setStatus('Signing in and connecting');
+    setSignInUrl('');
+    setStatus('Opening the Hivemind website to sign in');
     setupController.current?.cancel();
     vpnReadyToken.current = '';
     tokenRef.current = '';
@@ -490,34 +528,40 @@ export default function MasterApp() {
     setBalanceError('');
 
     try {
-      const { data } = await api(
-        'POST',
-        '/api/login',
-        { username, password },
-        '',
-        undefined,
-        COLD_NETWORK_REQUEST_TIMEOUT_MS,
-      );
-      if (!data.success || !data.token) {
-        throw taskResponseError(data, 'Sign-in was not accepted.', false);
-      }
-
-      const ownerUsername = username.trim();
+      const authorizeUrl = await startWebSignIn(controller.signal);
+      setSignInUrl(authorizeUrl);
+      // The browser may block a window that opens after the start answer. The link on the page opens the same address.
+      window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
+      setStatus('Waiting for you to authorize this console on the Hivemind website');
+      const authorization = await pollMasterSignIn({
+        readStatus: async ({ signal }) => (await api('GET', '/api/auth/status', undefined, '', signal)).data,
+        signal: controller.signal,
+      });
       // The bearer JWT lives only in tab session storage: closing the Master
       // console discards it, so no reusable credential persists in the
       // browser profile.
       saveStoredSession(window.sessionStorage, SESSION_KEY, {
-        token: data.token,
-        username: ownerUsername,
+        token: authorization.token,
+        username: authorization.username,
       });
-      tokenRef.current = data.token;
-      setToken(data.token);
-      setUsername(ownerUsername);
+      tokenRef.current = authorization.token;
+      setToken(authorization.token);
+      setUsername(authorization.username);
+      setSignInUrl('');
     } catch (err) {
-      setStatus(failureStatus('Login failed: {detail}', { detail: errorMessage(err) }));
+      if (!controller.signal.aborted) {
+        setStatus(failureStatus('Login failed: {detail}', { detail: errorMessage(err) }));
+      }
     } finally {
+      if (signInController.current === controller) signInController.current = null;
       setLoginLoading(false);
     }
+  }
+
+  function cancelSignIn() {
+    signInController.current?.abort();
+    setSignInUrl('');
+    setStatus('Sign-in cancelled');
   }
 
   function retrySetup() {
@@ -544,6 +588,10 @@ export default function MasterApp() {
 
   async function submitTask() {
     if (!token || loadedTasksToken !== token || !taskSource.trim()) return;
+    if (sendBlock) {
+      setStatus(failureStatus('Submission failed: {detail}', { detail: sendBlock }));
+      return;
+    }
     setSubmitLoading(true);
     setStatus('Submitting task...');
 
@@ -924,6 +972,8 @@ export default function MasterApp() {
   const dryRunView = dryRun && dryRun.signature === dryRunSignature(taskSource, taskInput, resourceValues)
     ? dryRun.view
     : null;
+  // Send task waits for a quote for this exact task, and for a cap that covers it.
+  const sendBlock = sendBlockReason({ view: dryRunView, maxCpt });
   const taskSummary = taskSnapshotReady
     ? tasks.reduce((summary, task) => {
         const status = String(task.status || task.Status || '').toUpperCase();
@@ -1020,31 +1070,21 @@ export default function MasterApp() {
               <CardDescription>{t("Connect your Master console to your Hivemind account.")}</CardDescription>
             </CardHeader>
             <CardContent>
-              <form onSubmit={handleLogin} className="login-form">
-                <div className="field-stack">
-                  <Label htmlFor="master-username">{t("Username")}</Label>
-                  <Input
-                    id="master-username"
-                    autoComplete="username"
-                    value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                  />
-                </div>
-                <div className="field-stack">
-                  <Label htmlFor="master-password">{t("Password")}</Label>
-                  <Input
-                    id="master-password"
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                </div>
-                <Button type="submit" className="login-submit" disabled={loginLoading}>
+              <div className="login-form">
+                <p className="login-note">{t("Your password is entered on the Hivemind website, not in this console. Authorize this console there to continue.")}</p>
+                <Button type="button" className="login-submit" onClick={handleSignIn} disabled={loginLoading}>
                   {loginLoading ? <RefreshCw className="animate-spin" aria-hidden="true" /> : null}
-                  {loginLoading ? t("Signing in and connecting…") : t("Sign in")}
+                  {loginLoading ? t("Waiting for website authorization…") : t("Sign in with the Hivemind website")}
                 </Button>
-              </form>
+                {loginLoading ? (
+                  <Button type="button" variant="outline" onClick={cancelSignIn}>{t("Cancel")}</Button>
+                ) : null}
+                {signInUrl ? (
+                  <p className="login-note">
+                    {t("If no window opened,")} <a href={signInUrl} target="_blank" rel="noopener noreferrer">{t("open the sign-in page")}</a>
+                  </p>
+                ) : null}
+              </div>
             </CardContent>
           </Card>
         ) : (
@@ -1420,8 +1460,11 @@ export default function MasterApp() {
                       </div>
                     </details>
                     <p className="form-note">{t("Three Worker replicas share this task-wide cap through a deterministic split. It includes the platform fee; automatic paid retries are disabled until a funded platform treasury is available, so retry work is not charged to you.")}</p>
+                    {sendBlock && taskSource.trim() && taskInput.trim() ? (
+                      <p className="form-note" role="status">{t(sendBlock)}</p>
+                    ) : null}
                     <div className="submit-actions">
-                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !taskSource.trim() || !!sourceError}>
+                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !taskSource.trim() || !!sourceError || !!sendBlock}>
                         <Send aria-hidden="true" />{submitLoading ? t("Sending…") : t("Send task")}
                       </Button>
                     </div>

@@ -7,6 +7,7 @@ import {
   dryRunSignature,
   estimateWarnings,
   interpretDryRun,
+  sendBlockReason,
   suggestedCap,
 } from './dryRunPolicy.mjs';
 import { t } from './locale.mjs';
@@ -222,6 +223,35 @@ test('a cap that covers the work but not the resources is warned about different
   assert.equal(t('en', balance), 'Your balance of 90.00 CPT is below this estimate of 102 CPT.');
 });
 
+test('a task is sent only after a quote for it, with a cap that covers the price', () => {
+  const quote = interpretDryRun({ ok: true, status: 200, data: quoteAnswer });
+  // Without a check for the current source, input and resources, nothing is sent.
+  assert.equal(t('en', sendBlockReason({ view: undefined, maxCpt: 100 })), 'Check and price this task before you send it.');
+  // A check that failed or hit its limit does not price the task either.
+  const limit = interpretDryRun({ ok: true, status: 200, data: { success: false, error: { cause: 'timed_out' } } });
+  assert.match(t('en', sendBlockReason({ view: limit, maxCpt: 100 })), /did not price this task/);
+  // A syntax or runtime error in the program blocks the send until it is fixed.
+  const programError = interpretDryRun({
+    ok: true,
+    status: 200,
+    data: { success: false, error: { cause: 'program', code: 'SYNTAX', message: 'unexpected token', line: 2, column: 5 } },
+  });
+  assert.match(t('en', sendBlockReason({ view: programError, maxCpt: 100 })), /This program has an error/);
+  // The cap must cover the quoted work: 50 is below the 82 CPT the quote needs.
+  const low = t('en', sendBlockReason({ view: quote, maxCpt: 50 }));
+  assert.equal(low, 'Raise the charge cap to at least 82 CPT before you send this task.');
+  // A cap that covers the work but not the resources is blocked too, at the higher price.
+  assert.equal(
+    t('en', sendBlockReason({ view: { ...quote, resourcePriceCpt: 102 }, maxCpt: 90 })),
+    'Raise the charge cap to at least 102 CPT before you send this task.',
+  );
+  // At or above the price, the send may go out.
+  assert.equal(sendBlockReason({ view: quote, maxCpt: 82 }), null);
+  assert.equal(sendBlockReason({ view: { ...quote, resourcePriceCpt: 102 }, maxCpt: 102 }), null);
+  // An empty or unreadable cap counts as no cap.
+  assert.notEqual(sendBlockReason({ view: quote, maxCpt: '' }), null);
+});
+
 test('every message the panel can show has a Traditional Chinese translation', () => {
   const refused = interpretDryRun({ ok: false, status: 400, data: {} });
   const unreadable = interpretDryRun({ ok: true, status: 200, data: {} });
@@ -230,7 +260,13 @@ test('every message the panel can show has a Traditional Chinese translation', (
     ...estimateWarnings({ requiredMaxCpt: 82, maxCpt: 10, balance: 5 }),
     ...estimateWarnings({ requiredMaxCpt: 82, resourcePriceCpt: 102, maxCpt: 90, balance: 1000 }),
   ];
-  for (const entry of [refused.detail, unreadable.detail, failed.detail, ...warnings]) {
+  const quote = interpretDryRun({ ok: true, status: 200, data: quoteAnswer });
+  const blocks = [
+    sendBlockReason({ view: undefined, maxCpt: 100 }),
+    sendBlockReason({ view: refused, maxCpt: 100 }),
+    sendBlockReason({ view: quote, maxCpt: 10 }),
+  ];
+  for (const entry of [refused.detail, unreadable.detail, failed.detail, ...warnings, ...blocks]) {
     assert.notEqual(t('zh', entry), t('en', entry), JSON.stringify(entry));
   }
 });
