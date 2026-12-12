@@ -432,11 +432,15 @@ fn detect_hardware_inventory() -> hivemind_llm_host::HardwareInventory {
     let resources = hivemind_worker_executor::resource_monitor::collect_resources();
     let hardware =
         hivemind_worker_executor::hardware_probe::probe_local_hardware(Vec::new(), Vec::new());
-    let accelerators = resources
+    let mut accelerators: Vec<hivemind_llm_host::Accelerator> = resources
         .gpu_infos
         .iter()
         .filter_map(|gpu| nvidia_accelerator(&gpu.name, gpu.vram_total_mb, gpu.vram_available_mb))
         .collect();
+    accelerators.extend(intel_integrated_accelerator_from_sysfs(
+        hardware.total_ram_mb.saturating_mul(MIB),
+        hardware.available_ram_mb.saturating_mul(MIB),
+    ));
     hivemind_llm_host::HardwareInventory {
         platform: hivemind_llm_host::HardwareInventory::current_platform().to_owned(),
         cpu_cores: std::thread::available_parallelism()
@@ -475,6 +479,60 @@ fn nvidia_accelerator(
     })
 }
 
+/// The Intel integrated GPU on Linux, read from sysfs. Integrated graphics sit at PCI address `0000:00:02.0` and
+/// share the system's memory, so the memory it may use is the system's. A discrete Intel card sits elsewhere
+/// and is not listed, because its own memory is not read yet.
+#[cfg(all(feature = "worker", target_os = "linux"))]
+fn intel_integrated_accelerator_from_sysfs(
+    ram_total_bytes: u64,
+    ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    const DEVICE_DIR: &str = "/sys/bus/pci/devices/0000:00:02.0";
+    let vendor = std::fs::read_to_string(format!("{DEVICE_DIR}/vendor")).ok()?;
+    let class = std::fs::read_to_string(format!("{DEVICE_DIR}/class")).ok()?;
+    intel_integrated_accelerator(
+        "0000:00:02.0",
+        &vendor,
+        &class,
+        ram_total_bytes,
+        ram_available_bytes,
+    )
+}
+
+#[cfg(not(all(feature = "worker", target_os = "linux")))]
+fn intel_integrated_accelerator_from_sysfs(
+    _ram_total_bytes: u64,
+    _ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    None
+}
+
+/// The accelerator for an Intel display device at the integrated address, from its PCI vendor and class.
+#[cfg(feature = "worker")]
+fn intel_integrated_accelerator(
+    pci_address: &str,
+    vendor: &str,
+    class: &str,
+    ram_total_bytes: u64,
+    ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    if pci_address != "0000:00:02.0"
+        || vendor.trim() != "0x8086"
+        || !class.trim().starts_with("0x03")
+    {
+        return None;
+    }
+    if ram_total_bytes == 0 {
+        return None;
+    }
+    Some(hivemind_llm_host::Accelerator {
+        device_class: hivemind_llm_host::DeviceClass::IntelGpu,
+        name: "Intel integrated graphics".to_owned(),
+        memory_total_bytes: ram_total_bytes,
+        memory_free_bytes: ram_available_bytes.min(ram_total_bytes),
+    })
+}
+
 #[cfg(all(test, feature = "worker"))]
 mod accelerator_tests {
     use super::*;
@@ -488,6 +546,36 @@ mod accelerator_tests {
         assert_eq!(gpu.device_class, hivemind_llm_host::DeviceClass::NvidiaGpu);
         assert_eq!(gpu.memory_total_bytes, 24 * GIB);
         assert_eq!(gpu.memory_free_bytes, 20 * GIB);
+    }
+
+    #[test]
+    fn the_intel_integrated_display_is_listed_with_the_system_memory() {
+        let gpu = intel_integrated_accelerator(
+            "0000:00:02.0",
+            "0x8086\n",
+            "0x030000\n",
+            16 * GIB,
+            9 * GIB,
+        )
+        .expect("the integrated Intel display is listed");
+        assert_eq!(gpu.device_class, hivemind_llm_host::DeviceClass::IntelGpu);
+        assert_eq!(gpu.memory_total_bytes, 16 * GIB);
+        assert_eq!(gpu.memory_free_bytes, 9 * GIB);
+    }
+
+    #[test]
+    fn other_intel_devices_and_discrete_cards_are_not_the_integrated_gpu() {
+        // A discrete Intel card at another address, a non-display Intel device, and an NVIDIA display.
+        assert!(
+            intel_integrated_accelerator("0000:03:00.0", "0x8086", "0x030000", GIB, GIB).is_none()
+        );
+        assert!(
+            intel_integrated_accelerator("0000:00:02.0", "0x8086", "0x040100", GIB, GIB).is_none()
+        );
+        assert!(
+            intel_integrated_accelerator("0000:00:02.0", "0x10de", "0x030000", GIB, GIB).is_none()
+        );
+        assert!(intel_integrated_accelerator("0000:00:02.0", "0x8086", "0x030000", 0, 0).is_none());
     }
 
     #[test]
