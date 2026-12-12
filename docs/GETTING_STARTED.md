@@ -101,8 +101,8 @@ For a local Windows Master or Worker to enroll automatically, its configured
 Website API origin must be the HTTPS origin of the deployed Rust Website API.
 Set `WEBSITE_API_BASE` (or the role-specific `MASTER_WEBSITE_API_BASE` /
 `WORKER_WEBSITE_API_BASE`) only when the package/runtime default does not match
-your deployment. The origin must expose both `POST /api/login` and the protected
-`POST /api/vpn/config`; the official Next BFF does not provide that VPN route. The downloaded Worker package exposes
+your deployment. The origin must expose the protected `POST /api/vpn/config`;
+the official Next BFF does not provide that VPN route. Password login is checked by Nodepool and is never sent to the website. The downloaded Worker package exposes
 `WEBSITE_API_BASE` in `.env.worker.example`; the runtime also has a baked-in
 public default for deployments that intentionally use it.
 

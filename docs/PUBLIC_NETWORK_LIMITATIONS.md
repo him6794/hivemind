@@ -44,8 +44,13 @@ independence. The trust model is defined in [AGENT.md](../AGENT.md).
   is not active in the public pool until verified TEE hardware nodes are deployed.
 - **LLM runtime isolation**: `hivemind-llm-runtime` enforces Linux rootless OCI sandboxing
   (namespaces, cgroup v2, seccomp, read-only root, deny-all network) when `RequiredOci` is
-  configured on Linux, and fails closed on non-Linux hosts. Native Windows does not claim
-  Linux rootless OCI isolation for `llama-server`.
+  configured on Linux. On native Windows, `IsolationPolicy::Required` runs `llama-server`
+  and a relay bridge in a Windows AppContainer with no network capability, explicit file
+  grants only, a job object (memory, process count, UI restrictions), and process
+  mitigation policies. This is a separate Windows policy. It is not Linux OCI and is not
+  described as one. It is written but not yet compiled or verified end to end (2026-12-02),
+  so public LLM hosting stays closed until it is. Other hosts fail closed. See
+  `docs/WINDOWS_LLM_SANDBOX_2026-12-02.md`.
 - **LLM quality verification**: Deterministic `hcode` and bounded `wasm-runtime` tasks can
   use exact output consensus, whereas floating-point LLM inference varies slightly across
   GPU/CPU backends. `hivemind-llm-verifier` provides teacher-forcing logprob/top-k spot
