@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
 const USAGE: &str = "usage:
   llm-local keygen --secret <file> --public <file>
   llm-local runtime-manifest --dir <dir> --out <file>
-  llm-local package-backend --module <library> --engine-dir <dir> --out <zip>
+  llm-local package-backend --module <library> --engine-dir <dir> --out <zip> [--metainfo-dir <dir> [--piece-length <bytes>]]
   llm-local make-metainfo --file <file> --piece-length <bytes> --out <file>
   llm-local sign-catalog --catalog <file> --secret <file> --out <file>
   llm-local verify-catalog --catalog <file> --signature <file> --public <file>
@@ -494,7 +494,13 @@ fn package_backend(flags: &Flags) -> Result<()> {
         .into_owned();
 
     // The manifest is generated from the staged bytes, so it cannot drift from what the zip holds.
-    let staging = std::env::temp_dir().join(format!("llm-local-package-{}", std::process::id()));
+    // Unique per call, not per process: two packagings in one process must not share a staging directory.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let staging =
+        std::env::temp_dir().join(format!("llm-local-package-{}-{unique}", std::process::id()));
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
@@ -528,19 +534,43 @@ fn package_backend(flags: &Flags) -> Result<()> {
     let _ = std::fs::remove_dir_all(&staging);
 
     let (size, digest) = sha256_file(&out)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "package_file": out.display().to_string(),
-            "size_bytes": size,
-            "sha256": digest,
-            "manifest_sha256": sha256_hex(&manifest_bytes),
-            "module_library_file": module_name,
-            "files": manifest.files.len(),
-        })
-    );
+    let mut summary = serde_json::json!({
+        "package_file": out.display().to_string(),
+        "size_bytes": size,
+        "sha256": digest,
+        "manifest_sha256": sha256_hex(&manifest_bytes),
+        "module_library_file": module_name,
+        "files": manifest.files.len(),
+    });
+    // The swarm pins must describe the zip as packaged. Writing the metainfo here keeps the catalog's
+    // pins and the file a Worker offers from drifting apart, which happens when they are made separately.
+    if let Some(dir) = flags.get("metainfo-dir") {
+        let piece_length: u32 = match flags.get("piece-length") {
+            Some(value) => value
+                .parse()
+                .context("--piece-length must be a number of bytes")?,
+            None => DEFAULT_PIECE_LENGTH,
+        };
+        let metainfo = Metainfo::from_file(&out, piece_length)?;
+        let bytes = metainfo.to_bytes();
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).context("create --metainfo-dir")?;
+        std::fs::write(
+            dir.join(format!("{}.metainfo", metainfo.infohash_hex())),
+            &bytes,
+        )?;
+        summary["swarm"] = serde_json::json!({
+            "infohash": metainfo.infohash_hex(),
+            "metainfo_sha256": sha256_hex(&bytes),
+            "piece_length": metainfo.piece_length(),
+        });
+    }
+    println!("{summary}");
     Ok(())
 }
+
+/// The piece size the model files are published with, so package and model swarms use the same unit.
+const DEFAULT_PIECE_LENGTH: u32 = 1 << 20;
 
 /// A megabyte count flag, when it is given.
 fn optional_mb(flags: &Flags, name: &str) -> Result<Option<u64>> {
@@ -590,6 +620,43 @@ mod package_backend_tests {
         )
         .expect("read");
         assert_eq!(link_copy, b"real library");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaging_with_a_metainfo_dir_writes_the_file_the_catalog_pins() {
+        let dir = std::env::temp_dir().join(format!("llm-local-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = dir.join("engine");
+        std::fs::create_dir_all(&engine).expect("engine dir");
+        std::fs::write(dir.join("module.so"), b"module").expect("module");
+        std::fs::write(engine.join("llama-server"), b"engine").expect("engine");
+        let out = dir.join("pkg.zip");
+        let meta_dir = dir.join("meta");
+        let flags: Flags = [
+            ("module", dir.join("module.so").display().to_string()),
+            ("engine-dir", engine.display().to_string()),
+            ("out", out.display().to_string()),
+            ("metainfo-dir", meta_dir.display().to_string()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+
+        package_backend(&flags).expect("packages");
+
+        let written: Vec<_> = std::fs::read_dir(&meta_dir)
+            .expect("metainfo dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "one metainfo file for the one package");
+        assert!(written[0].ends_with(".metainfo"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
