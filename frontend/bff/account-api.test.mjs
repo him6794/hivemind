@@ -220,6 +220,26 @@ test('register verifies the captcha, then forwards username, password and trimme
   ]);
 });
 
+test('registration says what happened to the verification email', async () => {
+  const cases = [
+    ['Account created. Check your email to verify it.', 'Registration successful. Check your email to verify the account.'],
+    [
+      'Account created, but email verification is turned off on this server. Contact the operator to receive the welcome credit.',
+      'Account created. Email verification is turned off on this server, so the account cannot transfer CPT until the operator verifies it.',
+    ],
+    [
+      'Account created, but the verification email could not be sent. Sign in and use Resend verification.',
+      'Account created, but the verification email could not be sent. Sign in and use Resend verification.',
+    ],
+  ];
+  for (const [serviceMessage, expected] of cases) {
+    const { api } = makeApi({ replies: { RegisterUser: { success: true, status_message: serviceMessage } } });
+    const result = await send(api, jsonRequest('/api/register', VALID_REGISTRATION));
+    assert.equal(result.status, 201);
+    assert.equal(result.body.message, expected);
+  }
+});
+
 test('a failed captcha stops registration before Nodepool is called', async () => {
   const { api, calls } = makeApi({ env: { TURNSTILE_SECRET_KEY: ALWAYS_FAIL_SECRET } });
   const result = await send(api, jsonRequest('/api/register', VALID_REGISTRATION));

@@ -70,6 +70,12 @@ const RESET_FAILED_MESSAGE = 'This reset link is invalid, has expired, or was re
 // with a code, so the site can say what is taken. node-manager (grpc.rs) keeps the same texts.
 const USERNAME_TAKEN_FROM_SERVICE = 'Username already exists';
 const EMAIL_IN_USE_FROM_SERVICE = 'This email address is already in use.';
+// Nodepool's registration replies, one per mail state. Matched exactly, so only these texts change the browser message.
+const REGISTERED_MAIL_SENT_FROM_SERVICE = 'Account created. Check your email to verify it.';
+const REGISTERED_MAIL_OFF_FROM_SERVICE =
+  'Account created, but email verification is turned off on this server. Contact the operator to receive the welcome credit.';
+const REGISTERED_MAIL_FAILED_FROM_SERVICE =
+  'Account created, but the verification email could not be sent. Sign in and use Resend verification.';
 const USERNAME_TAKEN_MESSAGE = 'This username has already been used.';
 const EMAIL_IN_USE_MESSAGE = 'This email address has already been used.';
 
@@ -187,6 +193,16 @@ function grpcErrorStatus(error) {
 // localized message, and the English text is only a fallback for other clients.
 function failure(status, code, message, headers) {
   return Response.json({ success: false, code, message, status_message: message }, { status, headers });
+}
+
+function registrationMessage(serviceMessage) {
+  if (serviceMessage === REGISTERED_MAIL_OFF_FROM_SERVICE) {
+    return 'Account created. Email verification is turned off on this server, so the account cannot transfer CPT until the operator verifies it.';
+  }
+  if (serviceMessage === REGISTERED_MAIL_FAILED_FROM_SERVICE) {
+    return 'Account created, but the verification email could not be sent. Sign in and use Resend verification.';
+  }
+  return 'Registration successful. Check your email to verify the account.';
 }
 
 function rpcFailure(method, error) {
@@ -353,10 +369,10 @@ async function postRegister(request, ctx) {
       }
       return failure(400, 'registration_failed', REGISTRATION_FAILED_MESSAGE);
     }
-    return Response.json(
-      { success: true, message: 'Registration successful. Check your email to verify the account.' },
-      { status: 201 }
-    );
+    // Say what actually happened to the email. Nodepool already knows whether a mail was sent, and a
+    // message that promises an email that never arrives leaves the user waiting for it.
+    const message = registrationMessage(response.status_message);
+    return Response.json({ success: true, message }, { status: 201 });
   } catch (error) {
     return rpcFailure(UserRpcMethods.register, error);
   }
