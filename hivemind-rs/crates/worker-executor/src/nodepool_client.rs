@@ -1398,7 +1398,8 @@ async fn run_worker_session(
             sent_resume_token,
         ) {
             OpenRejection::ResumeWait => {
-                warn!(
+                // Expected after a restart: the wait is designed, and each retry is only a progress note.
+                info!(
                     worker_id = %config.worker_id,
                     reason = %sanitize_status_reason(status.message(), &config.token.current()),
                     "Worker outbound session was refused while Nodepool still holds its previous resume record; retrying after the window"
