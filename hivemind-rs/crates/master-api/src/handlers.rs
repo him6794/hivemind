@@ -296,6 +296,15 @@ pub(crate) fn validate_runtime_contract(body: &CreateTaskBody) -> Result<(), &'s
     if runtime == "managed-function-gpu-v1" {
         return Err("managed-function-gpu-v1 has been retired; use hcode-gpu");
     }
+    // A function source with no runtime would be queued and then fail on the Worker with no reason,
+    // because no Worker can execute it without a runtime. Refuse it here instead.
+    let has_source = body
+        .task_source
+        .as_deref()
+        .is_some_and(|source| !source.trim().is_empty());
+    if has_source && runtime.is_empty() {
+        return Err("runtime is required when task_source is set; use hcode");
+    }
     let consensus_requested = body.managed_consensus_version.is_some()
         || body.managed_replica_count.is_some()
         || body.managed_quorum.is_some();
@@ -3972,6 +3981,12 @@ mod tests {
     fn runtime_contract_rejects_unknown_runtime_and_preserves_non_managed_defaults() {
         let unsupported = task_body(Some("native-v1"), None, None, 0);
         let non_managed = task_body(None, None, None, 0);
+        let source_without_runtime =
+            task_body(None, Some("return 1;".into()), Some("{}".into()), 1);
+        assert_eq!(
+            validate_runtime_contract(&source_without_runtime),
+            Err("runtime is required when task_source is set; use hcode")
+        );
 
         assert_eq!(
             validate_runtime_contract(&unsupported),
