@@ -1,8 +1,14 @@
-//! Deterministic authenticated encryption of one output. The key comes from a
-//! per-task secret that only Nodepool, the task owner and the executing Workers
-//! know, so a Worker that merely stores a shard learns nothing. The nonce is a
-//! keyed digest of the plaintext, so identical plaintext seals to identical
-//! bytes (replicas agree) and a nonce is never reused for different plaintext.
+//! Public-key sealing of one output. The task owner (the Master side) holds the
+//! only decryption key. Everyone else, Workers and Nodepool alike, sees only
+//! ciphertext, and the Worker that computed an output needs just the owner's
+//! public key to seal it.
+//!
+//! Sealing is deterministic so every replica of a task produces byte-identical
+//! shards and the shard digests can be certified by consensus. The one-time key
+//! is derived from a per-task salt, the recipient, the output name and the
+//! plaintext. The salt is known to the executing Workers but never to the
+//! Workers that only store shards, so a storing Worker cannot confirm a guess
+//! of the plaintext.
 
 use anyhow::{ensure, Result};
 use chacha20poly1305::{
@@ -11,12 +17,17 @@ use chacha20poly1305::{
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 type HmacSha256 = Hmac<Sha256>;
 
+const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
 const TAG_BYTES: usize = 16;
-pub const SECRET_BYTES: usize = 32;
+/// Length of the per-task salt the owner supplies with the task.
+pub const SALT_BYTES: usize = 32;
+/// Fixed overhead a sealed output adds to its plaintext.
+pub const OVERHEAD_BYTES: usize = KEY_BYTES + TAG_BYTES;
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -26,43 +37,79 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-fn output_key(secret: &[u8], task_id: &str, name: &str) -> Result<[u8; 32]> {
-    ensure!(secret.len() == SECRET_BYTES, "task secret must be 32 bytes");
-    Ok(hmac(
-        secret,
-        &[b"hivemind-output-key-v1\0", task_id.as_bytes(), b"\0", name.as_bytes()],
-    ))
+/// The public key for an owner secret. The secret stays with the owner.
+#[must_use]
+pub fn public_key(owner_secret: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
+    PublicKey::from(&StaticSecret::from(*owner_secret)).to_bytes()
 }
 
 fn associated_data(task_id: &str, name: &str) -> Vec<u8> {
     [task_id.as_bytes(), b"\0", name.as_bytes()].concat()
 }
 
-/// Returns `nonce || ciphertext || tag`.
-pub fn seal(secret: &[u8], task_id: &str, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-    let key = output_key(secret, task_id, name)?;
-    let nonce_full = hmac(&key, &[b"nonce\0", plaintext]);
-    let nonce = &nonce_full[..NONCE_BYTES];
+fn message_key(shared: &[u8; 32], ephemeral: &[u8; 32], recipient: &[u8; 32], aad: &[u8]) -> [u8; 32] {
+    hmac(shared, &[b"hivemind-output-key-v2\0", ephemeral, recipient, aad])
+}
+
+fn nonce(key: &[u8; 32]) -> [u8; NONCE_BYTES] {
+    let full = hmac(key, &[b"nonce"]);
+    let mut out = [0u8; NONCE_BYTES];
+    out.copy_from_slice(&full[..NONCE_BYTES]);
+    out
+}
+
+/// Returns `ephemeral public key || ciphertext || tag`.
+pub fn seal(
+    recipient: &[u8; KEY_BYTES],
+    salt: &[u8; SALT_BYTES],
+    task_id: &str,
+    name: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
     let aad = associated_data(task_id, name);
-    let cipher = ChaCha20Poly1305::new((&key).into());
-    let body = cipher
-        .encrypt(Nonce::from_slice(nonce), Payload { msg: plaintext, aad: &aad })
+    let ephemeral_secret = StaticSecret::from(hmac(
+        salt,
+        &[b"hivemind-output-ephemeral-v2\0", recipient, &aad, plaintext],
+    ));
+    let ephemeral_public = PublicKey::from(&ephemeral_secret).to_bytes();
+    let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(*recipient));
+    ensure!(shared.was_contributory(), "recipient key is not usable");
+    let key = message_key(shared.as_bytes(), &ephemeral_public, recipient, &aad);
+    let body = ChaCha20Poly1305::new((&key).into())
+        .encrypt(
+            Nonce::from_slice(&nonce(&key)),
+            Payload { msg: plaintext, aad: &aad },
+        )
         .map_err(|_| anyhow::anyhow!("sealing failed"))?;
-    let mut out = Vec::with_capacity(NONCE_BYTES + body.len());
-    out.extend_from_slice(nonce);
+    let mut out = Vec::with_capacity(KEY_BYTES + body.len());
+    out.extend_from_slice(&ephemeral_public);
     out.extend_from_slice(&body);
     Ok(out)
 }
 
-/// Verifies and decrypts `sealed`. Any change to the bytes, the task id or the
-/// output name is refused.
-pub fn open(secret: &[u8], task_id: &str, name: &str, sealed: &[u8]) -> Result<Vec<u8>> {
-    ensure!(sealed.len() >= NONCE_BYTES + TAG_BYTES, "sealed output is too short");
-    let key = output_key(secret, task_id, name)?;
-    let (nonce, body) = sealed.split_at(NONCE_BYTES);
+/// Verifies and decrypts `sealed` with the owner's secret. Any change to the
+/// bytes, the task id or the output name is refused.
+pub fn open(
+    owner_secret: &[u8; KEY_BYTES],
+    task_id: &str,
+    name: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(sealed.len() >= OVERHEAD_BYTES, "sealed output is too short");
+    let (ephemeral_bytes, body) = sealed.split_at(KEY_BYTES);
+    let mut ephemeral = [0u8; KEY_BYTES];
+    ephemeral.copy_from_slice(ephemeral_bytes);
+    let secret = StaticSecret::from(*owner_secret);
+    let recipient = PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&PublicKey::from(ephemeral));
+    ensure!(shared.was_contributory(), "sealed output failed verification");
     let aad = associated_data(task_id, name);
+    let key = message_key(shared.as_bytes(), &ephemeral, &recipient, &aad);
     ChaCha20Poly1305::new((&key).into())
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad: &aad })
+        .decrypt(
+            Nonce::from_slice(&nonce(&key)),
+            Payload { msg: body, aad: &aad },
+        )
         .map_err(|_| anyhow::anyhow!("sealed output failed verification"))
 }
 
@@ -70,43 +117,59 @@ pub fn open(secret: &[u8], task_id: &str, name: &str, sealed: &[u8]) -> Result<V
 mod tests {
     use super::*;
 
-    const SECRET: [u8; 32] = [7; 32];
+    const OWNER: [u8; 32] = [9; 32];
+    const SALT: [u8; 32] = [3; 32];
 
     #[test]
-    fn sealing_round_trips_and_hides_the_plaintext() {
+    fn only_the_owner_secret_opens_a_sealed_output() {
         let plain = b"tensor bytes 0123456789".to_vec();
-        let sealed = seal(&SECRET, "task-1", "out", &plain).unwrap();
-        assert_ne!(&sealed[12..12 + plain.len()], &plain[..]);
-        assert_eq!(open(&SECRET, "task-1", "out", &sealed).unwrap(), plain);
+        let sealed = seal(&public_key(&OWNER), &SALT, "task-1", "out", &plain).unwrap();
+        assert_eq!(sealed.len(), plain.len() + OVERHEAD_BYTES);
+        assert!(!sealed.windows(plain.len()).any(|w| w == &plain[..]));
+        assert_eq!(open(&OWNER, "task-1", "out", &sealed).unwrap(), plain);
+        assert!(open(&[10; 32], "task-1", "out", &sealed).is_err());
     }
 
     #[test]
-    fn identical_plaintext_seals_identically_and_different_plaintext_differs() {
-        let a = seal(&SECRET, "t", "n", b"same").unwrap();
-        assert_eq!(a, seal(&SECRET, "t", "n", b"same").unwrap());
-        assert_ne!(a[..12], seal(&SECRET, "t", "n", b"other").unwrap()[..12]);
+    fn sealing_is_deterministic_and_depends_on_every_input() {
+        let pk = public_key(&OWNER);
+        let a = seal(&pk, &SALT, "t", "n", b"same").unwrap();
+        assert_eq!(a, seal(&pk, &SALT, "t", "n", b"same").unwrap());
+        assert_ne!(a, seal(&pk, &SALT, "t", "n", b"other").unwrap());
+        assert_ne!(a, seal(&pk, &[4; 32], "t", "n", b"same").unwrap());
+        assert_ne!(a, seal(&pk, &SALT, "t", "m", b"same").unwrap());
+        assert_ne!(a, seal(&public_key(&[11; 32]), &SALT, "t", "n", b"same").unwrap());
     }
 
     #[test]
     fn tampering_and_wrong_context_are_refused() {
-        let sealed = seal(&SECRET, "t", "n", b"payload").unwrap();
+        let sealed = seal(&public_key(&OWNER), &SALT, "t", "n", b"payload").unwrap();
         let mut flipped = sealed.clone();
         *flipped.last_mut().unwrap() ^= 1;
-        assert!(open(&SECRET, "t", "n", &flipped).is_err());
-        assert!(open(&SECRET, "other", "n", &sealed).is_err());
-        assert!(open(&SECRET, "t", "other", &sealed).is_err());
-        assert!(open(&[8; 32], "t", "n", &sealed).is_err());
-        assert!(open(&SECRET, "t", "n", &sealed[..20]).is_err());
-        assert!(seal(&[1; 5], "t", "n", b"x").is_err());
+        assert!(open(&OWNER, "t", "n", &flipped).is_err());
+        let mut bad_key = sealed.clone();
+        bad_key[0] ^= 1;
+        assert!(open(&OWNER, "t", "n", &bad_key).is_err());
+        assert!(open(&OWNER, "other", "n", &sealed).is_err());
+        assert!(open(&OWNER, "t", "other", &sealed).is_err());
+        assert!(open(&OWNER, "t", "n", &sealed[..40]).is_err());
+        // A low-order public key would make the shared secret all zeros.
+        assert!(seal(&[0; 32], &SALT, "t", "n", b"x").is_err());
+    }
+
+    #[test]
+    fn empty_output_round_trips() {
+        let sealed = seal(&public_key(&OWNER), &SALT, "t", "n", b"").unwrap();
+        assert_eq!(open(&OWNER, "t", "n", &sealed).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
     fn sealed_output_survives_sharding() {
         let plain: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let sealed = seal(&SECRET, "t", "n", &plain).unwrap();
+        let sealed = seal(&public_key(&OWNER), &SALT, "t", "n", &plain).unwrap();
         let shards = crate::erasure::encode(&sealed, crate::DATA_SHARDS, crate::TOTAL_SHARDS).unwrap();
         let pick = vec![shards[4].clone(), shards[0].clone(), shards[2].clone()];
         let rebuilt = crate::erasure::decode(&pick, crate::DATA_SHARDS, crate::TOTAL_SHARDS, sealed.len()).unwrap();
-        assert_eq!(open(&SECRET, "t", "n", &rebuilt).unwrap(), plain);
+        assert_eq!(open(&OWNER, "t", "n", &rebuilt).unwrap(), plain);
     }
 }

@@ -2386,6 +2386,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "sha2 0.10.9",
+ "x25519-dalek",
 ]
 
 [[package]]

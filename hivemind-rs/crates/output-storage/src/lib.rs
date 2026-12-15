@@ -1,6 +1,7 @@
 //! Sealed, erasure-coded storage for task outputs.
 //!
-//! An output leaves the Worker that computed it as ciphertext, split into
+//! An output leaves the Worker that computed it as ciphertext sealed to the
+//! task owner's public key. Only the owner holds the decryption key. It is split into
 //! `DATA_SHARDS + PARITY_SHARDS` shards. Any `DATA_SHARDS` of them rebuild the
 //! ciphertext, and no single storing Worker can read the content. Sealing is
 //! deterministic so every replica of a task produces byte-identical shards and
