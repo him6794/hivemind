@@ -110,6 +110,13 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(request["body"]["cpu_score"], 250)
         self.assertNotIn("memory_gb", request["body"], "zero resources are not sent")
 
+    def test_a_reduce_step_is_sent_only_when_given(self):
+        self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j3", "item_count": 3, "job_max_cpt": 30})
+        self.client.create_job("1;", [1, 2], per_item_max_cpt=10, reduce_source="return 1;")
+        self.assertEqual(self.master.requests[-1]["body"]["reduce_source"], "return 1;")
+        self.client.create_job("1;", [1], per_item_max_cpt=10)
+        self.assertNotIn("reduce_source", self.master.requests[-1]["body"])
+
     def test_the_default_job_cap_is_left_to_the_server(self):
         self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j2", "item_count": 1, "job_max_cpt": 10})
         self.client.create_job("1;", [1], per_item_max_cpt=10)

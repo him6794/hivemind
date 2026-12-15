@@ -57,6 +57,8 @@
 - [ ] 有界、immutable 的輸出 artifacts，以及與當前 attempt／結果證據的綁定。
 - [ ] Nodepool 擁有父 Job、子任務與依賴圖；限制節點數、深度、資料量並拒絕循環。
 - [ ] map／reduce、固定分片與合併順序，以及計畫身分綁定。
+  - 部分完成：Job 可帶 `reduce_source`（proto `CreateJobRequest.reduce_source`、`POST /api/jobs`、兩個 SDK）。它是 Job 的最後一個項目，所有輸入成功後，Nodepool 以「依輸入索引排序的輸出 JSON 陣列」為輸入提交；沿用既有的預算保留、任務綁定（來源、輸入、上限、資源、共識政策）與取消。任何輸入未完成則取消、不建立任務。真 PostgreSQL 測試涵蓋亂序完成、輸入失敗、取消與預設預算。
+  - 未完成：多層依賴圖（目前只有一層 map 加一層 reduce）、固定分片與跨 Job 的依賴、reduce 輸入超過上限時的分段合併。
 - [ ] 父 Job 總預算、部分重試、取消傳播、進度與恢復。
 - [ ] 小任務合批與資料位置感知，量測真正獨立主機上的加速與網路開銷。
 

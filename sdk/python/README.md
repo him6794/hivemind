@@ -59,6 +59,8 @@ write_results_csv(client, job["job_id"], "results.csv")  # 每筆一列；試算
 
 每筆輸入會變成一個任務，任務 ID 是 `job-<Job 前 12 碼>-<序號>`。Nodepool 只在整個 Job 的花費加上正在執行的上限不超過總上限時才提交下一筆；若餘額不足，Job 會等待並在 `note` 說明原因。`client.cancel_job(job_id)` 會取消尚未開始的輸入，並要求正在執行的任務停止。
 
+加上 `reduce_source="..."` 時，Job 會多一個最後的任務：所有輸入都完成後，Nodepool 以「依輸入順序排列的輸出 JSON 陣列」作為它的輸入並提交。它算一個額外的項目，共用 Job 的總上限與每筆上限（預設總上限為 `per_item_max_cpt` × (筆數 + 1)）。只要有任何輸入沒有完成，它就會被取消、不會執行。它的結果在最後一筆項目（`index` 等於輸入筆數）。
+
 `item["output_preview"]` 只含前 4096 個字元；完整輸出用 `client.task_log(item["task_id"])` 取得。
 
 ## 每日免費額度

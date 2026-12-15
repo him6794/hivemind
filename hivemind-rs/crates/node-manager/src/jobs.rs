@@ -76,6 +76,18 @@ pub fn validate_new_job(
             hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES
         ));
     }
+    let reduce = req.reduce_source.trim();
+    if !req.reduce_source.is_empty() {
+        if reduce.is_empty() {
+            return Err("reduce_source must not be blank".into());
+        }
+        if req.reduce_source.len() > hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES {
+            return Err(format!(
+                "reduce_source exceeds {} bytes",
+                hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES
+            ));
+        }
+    }
     if req.inputs.is_empty() {
         return Err("a job needs at least one input".into());
     }
@@ -107,7 +119,8 @@ pub fn validate_new_job(
     if req.per_item_max_cpt <= 0 {
         return Err("per_item_max_cpt must be positive".into());
     }
-    let items = req.inputs.len() as i64;
+    // The reduce step is one more item under the same caps.
+    let items = req.inputs.len() as i64 + i64::from(!reduce.is_empty());
     let job_max_cpt = if req.job_max_cpt == 0 {
         req.per_item_max_cpt
             .checked_mul(items)
@@ -223,9 +236,17 @@ struct JobRow {
     storage_gb: i64,
     host_count: i32,
     item_count: i32,
+    reduce_source: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
+}
+
+impl JobRow {
+    /// Index of the reduce item, which is always the last one.
+    fn reduce_index(&self) -> Option<i32> {
+        self.reduce_source.as_ref().map(|_| self.item_count - 1)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,7 +264,8 @@ fn count_states(rows: &[(String, i64, i64)]) -> StateCounts {
     let mut counts = StateCounts::default();
     for (state, n, billed) in rows {
         match state.as_str() {
-            "pending" => counts.pending += n,
+            // A reduce step waiting for its inputs has not been submitted, so it counts as pending.
+            "pending" | "waiting" => counts.pending += n,
             "submitted" => counts.submitted += n,
             "completed" => {
                 counts.completed += n;
@@ -284,10 +306,15 @@ fn job_view(job: &JobRow, counts: &StateCounts) -> JobView {
             .map(|at| at.to_rfc3339())
             .unwrap_or_default(),
         note: job.note.clone(),
+        has_reduce: job.reduce_source.is_some(),
     }
 }
 
-fn build_upload(job: &JobRow, task_id: &str, input: &str) -> UploadTaskRequest {
+fn build_upload(job: &JobRow, task_id: &str, input: &str, index: i32) -> UploadTaskRequest {
+    let source = match (&job.reduce_source, job.reduce_index()) {
+        (Some(reduce), Some(last)) if index == last => reduce.clone(),
+        _ => job.source.clone(),
+    };
     let replicas = u32::try_from(job.replica_count).unwrap_or(0);
     UploadTaskRequest {
         task_id: task_id.into(),
@@ -309,7 +336,7 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str) -> UploadTaskRequest {
         token: String::new(),
         max_cpt: job.per_item_max_cpt,
         runtime: "hcode".into(),
-        task_source: job.source.clone(),
+        task_source: source,
         package_data: Vec::new(),
         package_filename: String::new(),
         general_compute_manifest_json: Vec::new(),
@@ -332,7 +359,9 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str) -> UploadTaskRequest {
 ///
 /// A tensor input raises the stored memory to at least 1 GB, so a job that asks for none matches either value.
 const ITEM_TASK_IS_WORK: &str = "t.owner = j.owner AND t.runtime = 'hcode'
-     AND t.task_source = j.source AND t.torrent_source = i.input_json
+     AND t.task_source = CASE WHEN j.reduce_source IS NOT NULL AND i.item_index = j.item_count - 1
+                              THEN j.reduce_source ELSE j.source END
+     AND t.torrent_source = i.input_json
      AND t.max_cpt = j.per_item_max_cpt
      AND t.req_cpu_score = j.cpu_score AND t.req_gpu_score = j.gpu_score
      AND (t.req_memory_gb = j.memory_gb OR (j.memory_gb = 0 AND t.req_memory_gb = 1))
@@ -548,7 +577,7 @@ async fn submit_pending(
             }
             BudgetStep::Submit => {}
         }
-        let request = build_upload(job, &task_id, &input);
+        let request = build_upload(job, &task_id, &input, index);
         match master.create_task_for_owner(&job.owner, request).await {
             Ok(response) => {
                 let reply = response.into_inner();
@@ -612,7 +641,7 @@ async fn cancel_items(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE job_items SET state = 'cancelled', updated_at = NOW()
-         WHERE job_id = $1 AND state = 'pending'",
+         WHERE job_id = $1 AND state IN ('pending', 'waiting')",
     )
     .bind(job.id)
     .execute(&mut **tx)
@@ -641,9 +670,86 @@ async fn cancel_items(
     Ok(())
 }
 
+/// Moves the reduce item out of `waiting` once every input item has ended. All inputs completed: its input
+/// becomes the outputs as a JSON array in input order, and it is submitted like any item. Any other end: it is
+/// cancelled and never runs, since a reduce over missing outputs would answer a different question.
+async fn release_reduce(tx: &mut Transaction<'_, Postgres>, job: &JobRow) -> Result<()> {
+    let Some(reduce_index) = job.reduce_index() else {
+        return Ok(());
+    };
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM job_items WHERE job_id = $1 AND item_index = $2 AND state = 'waiting'",
+    )
+    .bind(job.id)
+    .bind(reduce_index)
+    .fetch_one(&mut **tx)
+    .await?;
+    if waiting == 0 {
+        return Ok(());
+    }
+    // `safe_items`, so a task that merely shares an item's id can never feed its output into the reduce.
+    let inputs: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
+        "i.job_id = $1 AND i.item_index < $2",
+        "SELECT state, output FROM safe_items ORDER BY item_index",
+    )))
+    .bind(job.id)
+    .bind(reduce_index)
+    .fetch_all(&mut **tx)
+    .await?;
+    if inputs
+        .iter()
+        .any(|(state, _)| matches!(state.as_str(), "pending" | "submitted" | "waiting"))
+    {
+        return Ok(());
+    }
+    if inputs.iter().any(|(state, _)| state != "completed") {
+        set_item(
+            tx,
+            job.id,
+            reduce_index,
+            "cancelled",
+            0,
+            "",
+            "skipped: an input did not complete",
+        )
+        .await?;
+        return Ok(());
+    }
+    let values: Vec<serde_json::Value> = inputs
+        .into_iter()
+        .map(|(_, output)| {
+            serde_json::from_str(&output).unwrap_or(serde_json::Value::String(output))
+        })
+        .collect();
+    let input = serde_json::Value::Array(values).to_string();
+    if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES {
+        set_item(
+            tx,
+            job.id,
+            reduce_index,
+            "refused",
+            0,
+            "",
+            "the outputs are too large to reduce",
+        )
+        .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE job_items SET input_json = $3, state = 'pending', updated_at = NOW()
+         WHERE job_id = $1 AND item_index = $2 AND state = 'waiting'",
+    )
+    .bind(job.id)
+    .bind(reduce_index)
+    .bind(&input)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn finish_if_done(tx: &mut Transaction<'_, Postgres>, job: &JobRow) -> Result<()> {
     let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM job_items WHERE job_id = $1 AND state IN ('pending', 'submitted')",
+        "SELECT COUNT(*)::bigint FROM job_items WHERE job_id = $1 AND state IN ('pending', 'submitted', 'waiting')",
     )
     .bind(job.id)
     .fetch_one(&mut **tx)
@@ -679,6 +785,7 @@ pub async fn advance_job(state: &Arc<NodepoolState>, job_id: Uuid) -> Result<()>
     if job.state == "cancelling" {
         cancel_items(&mut tx, state, &job).await?;
     } else {
+        release_reduce(&mut tx, &job).await?;
         submit_pending(&mut tx, state, &job).await?;
     }
     finish_if_done(&mut tx, &job).await?;
@@ -840,12 +947,15 @@ impl JobService for GrpcJobService {
         }
 
         let job_id = Uuid::new_v4();
-        let item_count = req.inputs.len() as i32;
+        let reduce_source =
+            (!req.reduce_source.trim().is_empty()).then(|| req.reduce_source.trim_end().to_owned());
+        let map_count = req.inputs.len() as i32;
+        let item_count = map_count + i32::from(reduce_source.is_some());
         sqlx::query(
             "INSERT INTO jobs (id, owner, name, state, source, per_item_max_cpt, job_max_cpt,
                  replica_count, cpu_score, gpu_score, memory_gb, gpu_memory_gb, storage_gb,
-                 host_count, item_count)
-             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 host_count, item_count, reduce_source)
+             VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(job_id)
         .bind(&owner)
@@ -861,10 +971,11 @@ impl JobService for GrpcJobService {
         .bind(req.storage_gb)
         .bind(validated.host_count)
         .bind(item_count)
+        .bind(&reduce_source)
         .execute(&mut *tx)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
-        let indexes: Vec<i32> = (0..item_count).collect();
+        let indexes: Vec<i32> = (0..map_count).collect();
         let task_ids: Vec<String> = indexes
             .iter()
             .map(|index| job_task_id(job_id, *index))
@@ -881,6 +992,19 @@ impl JobService for GrpcJobService {
         .execute(&mut *tx)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
+        if reduce_source.is_some() {
+            // Its input is written when every input item has completed.
+            sqlx::query(
+                "INSERT INTO job_items (job_id, item_index, task_id, input_json, state)
+                 VALUES ($1, $2, $3, '', 'waiting')",
+            )
+            .bind(job_id)
+            .bind(map_count)
+            .bind(job_task_id(job_id, map_count))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        }
         tx.commit()
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -1125,6 +1249,7 @@ mod tests {
             gpu_memory_gb: 0,
             storage_gb: 0,
             host_count: 0,
+            reduce_source: String::new(),
         }
     }
 
@@ -1321,6 +1446,7 @@ mod db_tests {
             gpu_memory_gb: 0,
             storage_gb: 0,
             host_count: 0,
+            reduce_source: String::new(),
         }
     }
 
@@ -1401,7 +1527,7 @@ mod db_tests {
         .fetch_one(&state.scheduler.database().pool)
         .await
         .unwrap();
-        let mut upload = build_upload(&job, &task_id, &input);
+        let mut upload = build_upload(&job, &task_id, &input, 0);
         upload.token = token.into();
         match mismatch {
             "source" => upload.task_source = "return 987654321;".into(),
@@ -1693,6 +1819,145 @@ mod db_tests {
         assert_eq!(job.spent_cpt, 16);
         assert_eq!(job.refused, 1);
         assert!(!job.finished_at.is_empty());
+        fixture.cleanup().await.ok();
+    }
+
+    fn reduce_request(token: &str) -> CreateJobRequest {
+        let mut request = create_request(token, &["{\"n\":1}", "{\"n\":2}"], 10, 0);
+        request.reduce_source = "return 1;".into();
+        request
+    }
+
+    #[test]
+    fn a_reduce_step_is_one_more_item_under_the_default_cap() {
+        let mut request = create_request("t", &["1", "2"], 100, 0);
+        request.reduce_source = "return 1;".into();
+        assert_eq!(validate_new_job(&request, 3, 7).unwrap().job_max_cpt, 300);
+        request.reduce_source = "   ".into();
+        assert!(validate_new_job(&request, 3, 7).is_err());
+        request.reduce_source = "x".repeat(hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES + 1);
+        assert!(validate_new_job(&request, 3, 7).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_reduce_runs_over_the_outputs_in_input_order_once_every_input_completed() {
+        let Some((state, fixture)) = fixture("job_reduce").await else {
+            return;
+        };
+        let token = account(&state, "job-reduce", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let created = service
+            .create_job(Request::new(reduce_request(&token)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.success, "{}", created.status_message);
+        assert_eq!(created.item_count, 3);
+        assert_eq!(created.job_max_cpt, 30);
+
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&first), vec!["submitted", "submitted", "waiting"]);
+        assert!(job_view(&service, &token, &created.job_id).await.has_reduce);
+
+        // The outputs arrive out of order. The reduce must still see them by input index.
+        finish_task(&state, &first[1].task_id, "COMPLETED", "40", 8).await;
+        tick(&state, &created.job_id).await;
+        assert_eq!(
+            states(&items(&service, &token, &created.job_id).await),
+            vec!["submitted", "completed", "waiting"],
+            "one input is still running, so the reduce keeps waiting"
+        );
+        finish_task(&state, &first[0].task_id, "COMPLETED", "20", 8).await;
+        tick(&state, &created.job_id).await;
+        let released = items(&service, &token, &created.job_id).await;
+        assert_eq!(
+            states(&released),
+            vec!["completed", "completed", "submitted"]
+        );
+
+        let (source, input, max_cpt): (String, String, i64) = sqlx::query_as(
+            "SELECT task_source, torrent_source, max_cpt FROM tasks WHERE task_id = $1",
+        )
+        .bind(&released[2].task_id)
+        .fetch_one(&state.scheduler.database().pool)
+        .await
+        .unwrap();
+        assert_eq!(source, "return 1;");
+        assert_eq!(input, "[20,40]");
+        assert_eq!(max_cpt, 10);
+
+        finish_task(&state, &released[2].task_id, "COMPLETED", "60", 8).await;
+        tick(&state, &created.job_id).await;
+        let job = job_view(&service, &token, &created.job_id).await;
+        assert_eq!(job.state, "completed");
+        assert_eq!((job.completed, job.spent_cpt), (3, 24));
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_input_cancels_the_reduce_instead_of_running_it_on_partial_outputs() {
+        let Some((state, fixture)) = fixture("job_reduce_skipped").await else {
+            return;
+        };
+        let token = account(&state, "job-reduce-skip", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let created = service
+            .create_job(Request::new(reduce_request(&token)))
+            .await
+            .unwrap()
+            .into_inner();
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        finish_task(&state, &first[0].task_id, "FAILED", "", 0).await;
+        finish_task(&state, &first[1].task_id, "COMPLETED", "40", 8).await;
+        tick(&state, &created.job_id).await;
+
+        let after = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&after), vec!["failed", "completed", "cancelled"]);
+        assert!(after[2].status_message.contains("skipped"));
+        let created_tasks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM tasks WHERE task_id = $1")
+                .bind(&after[2].task_id)
+                .fetch_one(&state.scheduler.database().pool)
+                .await
+                .unwrap();
+        assert_eq!(created_tasks, 0, "the reduce task is never created");
+        assert_eq!(
+            job_view(&service, &token, &created.job_id).await.state,
+            "completed"
+        );
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_job_also_cancels_a_waiting_reduce() {
+        let Some((state, fixture)) = fixture("job_reduce_cancel").await else {
+            return;
+        };
+        let token = account(&state, "job-reduce-cancel", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let created = service
+            .create_job(Request::new(reduce_request(&token)))
+            .await
+            .unwrap()
+            .into_inner();
+        service
+            .cancel_job(Request::new(CancelJobRequest {
+                token: token.clone(),
+                job_id: created.job_id.clone(),
+            }))
+            .await
+            .unwrap();
+        tick(&state, &created.job_id).await;
+        assert_eq!(
+            states(&items(&service, &token, &created.job_id).await),
+            vec!["cancelled", "cancelled", "cancelled"]
+        );
+        assert_eq!(
+            job_view(&service, &token, &created.job_id).await.state,
+            "cancelled"
+        );
         fixture.cleanup().await.ok();
     }
 

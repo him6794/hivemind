@@ -270,11 +270,15 @@ class Client:
         job_max_cpt: Optional[int] = None,
         name: str = "",
         replicas: Optional[int] = None,
+        reduce_source: Optional[str] = None,
         **resources: Any,
     ) -> Dict[str, Any]:
         """Creates a job. Each input is a JSON value. Returns the job's id and its total cap.
 
-        `job_max_cpt` caps the whole job and defaults to `per_item_max_cpt` times the number of inputs.
+        `job_max_cpt` caps the whole job and defaults to `per_item_max_cpt` times the number of items.
+        `reduce_source` adds a last task that runs after every input completed, over their outputs as a JSON
+        array in input order. It is one more item under the same caps. If any input does not complete, it is
+        cancelled and never runs.
         """
         body: Dict[str, Any] = {
             "name": name,
@@ -286,6 +290,8 @@ class Client:
             body["job_max_cpt"] = job_max_cpt
         if replicas is not None:
             body["replica_count"] = replicas
+        if reduce_source is not None:
+            body["reduce_source"] = reduce_source
         body.update(_resources(resources))
         return self._request("POST", "/api/jobs", body)
 

@@ -49,7 +49,7 @@ struct ConnectedClients {
 }
 
 /// The resource and budget fields of a job, as the client sends them.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JobSpec {
     pub per_item_max_cpt: i64,
     pub job_max_cpt: i64,
@@ -60,6 +60,8 @@ pub struct JobSpec {
     pub gpu_memory_gb: i64,
     pub storage_gb: i64,
     pub host_count: i32,
+    /// Empty for a job without a reduce step.
+    pub reduce_source: String,
 }
 
 /// Lazy nodepool gRPC client for user-deployed masters.
@@ -294,6 +296,7 @@ impl GrpcClient {
                     gpu_memory_gb: spec.gpu_memory_gb,
                     storage_gb: spec.storage_gb,
                     host_count: spec.host_count,
+                    reduce_source: spec.reduce_source,
                 }))
                 .await
                 .map(|r| r.into_inner())

@@ -203,7 +203,7 @@ export class HivemindClient {
 
   // Server-side Jobs & DAG Pipeline Orchestration
 
-  async createJob({ name = '', taskSource, inputs, perItemMaxCpt, jobMaxCpt }) {
+  async createJob({ name = '', taskSource, inputs, perItemMaxCpt, jobMaxCpt, reduceSource }) {
     const body = {
       name,
       task_source: taskSource,
@@ -211,6 +211,7 @@ export class HivemindClient {
       per_item_max_cpt: perItemMaxCpt,
     };
     if (jobMaxCpt !== undefined) body.job_max_cpt = jobMaxCpt;
+    if (reduceSource !== undefined) body.reduce_source = reduceSource;
     const { data } = await this._request('POST', '/api/jobs', { body });
     return data;
   }

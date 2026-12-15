@@ -1498,6 +1498,10 @@ pub struct CreateJobBody {
     pub storage_gb: i64,
     #[serde(default)]
     pub host_count: i32,
+    /// Optional. A task that runs after every input completed, over their outputs as a JSON array in input
+    /// order. It is the job's last item and shares its caps.
+    #[serde(default)]
+    pub reduce_source: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1529,6 +1533,7 @@ pub struct JobBody {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: String,
+    pub has_reduce: bool,
 }
 
 fn job_body(job: hivemind_proto::JobView) -> JobBody {
@@ -1551,6 +1556,7 @@ fn job_body(job: hivemind_proto::JobView) -> JobBody {
         created_at: job.created_at,
         updated_at: job.updated_at,
         finished_at: job.finished_at,
+        has_reduce: job.has_reduce,
     }
 }
 
@@ -1633,6 +1639,7 @@ pub async fn create_job(
         gpu_memory_gb: body.gpu_memory_gb,
         storage_gb: body.storage_gb,
         host_count: body.host_count,
+        reduce_source: body.reduce_source,
     };
     let mut grpc = state.grpc_client.clone();
     match grpc

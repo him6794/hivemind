@@ -1596,6 +1596,11 @@ message CreateJobRequest {
     int64 gpu_memory_gb = 11;
     int64 storage_gb = 12;
     int32 host_count = 13;
+    // Optional. When set, one more task runs after every input completed: it takes the
+    // outputs as a JSON array in input order. It counts as the job's last item, so it
+    // shares the job's total cap and the per-item cap. If any input does not complete,
+    // it is cancelled and never runs.
+    string reduce_source = 14;
 }
 message CreateJobResponse {
     bool success = 1;
@@ -1631,6 +1636,8 @@ message JobView {
     string finished_at = 17;
     // Why the job is waiting, if it is, for example "waiting for CPT".
     string note = 18;
+    // True when the last item is the job's reduce step.
+    bool has_reduce = 19;
 }
 message GetJobResponse {
     bool success = 1;

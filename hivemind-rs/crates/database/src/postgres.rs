@@ -2126,6 +2126,9 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    sqlx::query("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reduce_source TEXT;")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS job_items_state_idx ON job_items (job_id, state);")
         .execute(&mut *tx)
         .await?;

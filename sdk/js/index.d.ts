@@ -59,6 +59,8 @@ export class HivemindClient {
     inputs: unknown[];
     perItemMaxCpt: number;
     jobMaxCpt?: number;
+    /** A last task over every input's output as a JSON array in input order; one more item under the same caps. */
+    reduceSource?: string;
   }): Promise<Record<string, unknown>>;
   createDagPipeline(req: {
     name: string;
