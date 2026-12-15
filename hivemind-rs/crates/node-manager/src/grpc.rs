@@ -3443,6 +3443,51 @@ impl GeneralComputeArtifactService for GrpcGeneralComputeArtifactService {
     /// shared repository predicate, but returns only immutable manifest
     /// metadata and no bytes. The reply is not a lease: each later P2P or CAS
     /// fetch must still pass the live gates on its own.
+    async fn list_task_outputs(
+        &self,
+        request: Request<hivemind_proto::ListTaskOutputsRequest>,
+    ) -> Result<Response<hivemind_proto::ListTaskOutputsResponse>, Status> {
+        let req = request.into_inner();
+        if !is_safe_task_id(&req.task_id) {
+            return Err(Status::invalid_argument("Invalid task_id"));
+        }
+        let claims = self
+            .state
+            .auth
+            .validate_session(&req.token)
+            .await
+            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+        // Only the task's owner may see what it kept. A missing task and a
+        // foreign task answer identically, so ids cannot be probed.
+        let owned = matches!(
+            self.state.scheduler.get_task(&req.task_id).await,
+            Ok(Some(task)) if task.owner == claims.sub
+        );
+        if !owned {
+            return Err(Status::not_found("task not found"));
+        }
+        let outputs = self
+            .state
+            .scheduler
+            .task_output_artifacts(&req.task_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = %req.task_id, error = %error, "task outputs are unavailable");
+                Status::internal("task outputs are unavailable")
+            })?;
+        Ok(Response::new(hivemind_proto::ListTaskOutputsResponse {
+            outputs: outputs
+                .into_iter()
+                .map(|output| hivemind_proto::TaskOutputInfo {
+                    name: output.name,
+                    sha256: output.sha256,
+                    size_bytes: output.size_bytes as i64,
+                    holder_count: output.holder_worker_ids.len() as u32,
+                })
+                .collect(),
+        }))
+    }
+
     async fn authorize_hcode_chunk(
         &self,
         request: Request<hivemind_proto::HcodeArtifactChunkDownload>,
@@ -6902,6 +6947,39 @@ pub(crate) mod tests {
             .await
             .expect_err("a conflicting payload must be rejected");
         assert_eq!(conflict.code(), tonic::Code::InvalidArgument);
+
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_may_list_task_outputs() {
+        let Some((master, task_id, other_token, owner)) = test_service().await else {
+            return;
+        };
+        let service = GrpcGeneralComputeArtifactService::new(master.state.clone());
+        let list = |token: String, id: String| {
+            service.list_task_outputs(Request::new(hivemind_proto::ListTaskOutputsRequest {
+                token,
+                task_id: id,
+            }))
+        };
+
+        // A task without a certificate keeps nothing, which is a valid answer.
+        let own = list(token_for(&service.state.auth, &owner), task_id.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(own.outputs.is_empty());
+
+        // Another account, a missing task and a bad token never learn more than "not found".
+        let foreign = list(other_token, task_id.clone()).await.unwrap_err();
+        assert_eq!(foreign.code(), tonic::Code::NotFound);
+        let missing = list(token_for(&service.state.auth, &owner), "no-such-task".into())
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        let bad = list("not-a-token".into(), task_id.clone()).await.unwrap_err();
+        assert_eq!(bad.code(), tonic::Code::Unauthenticated);
 
         cleanup(&service.state.scheduler, &task_id, &owner).await;
     }

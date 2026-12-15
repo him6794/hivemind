@@ -435,6 +435,12 @@ mod tensor_artifact_execution {
         {
             Err(tonic::Status::unimplemented("download-only test source"))
         }
+        async fn list_task_outputs(
+            &self,
+            _: tonic::Request<hivemind_proto::ListTaskOutputsRequest>,
+        ) -> Result<tonic::Response<hivemind_proto::ListTaskOutputsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("download-only test source"))
+        }
     }
 
     #[tokio::test]

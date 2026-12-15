@@ -796,6 +796,25 @@ message GeneralComputeArtifactChunkUploadResponse {
     int64 accepted_chunks = 3;
 }
 
+// Owner -> Nodepool: the outputs a task's certified quorum agreed to keep.
+// Only the task's owner may list them. The reply carries claims that every
+// participating replica reported identically, never bytes or Worker identities.
+message ListTaskOutputsRequest {
+    string token = 1; // user JWT issued by Nodepool
+    string task_id = 2;
+}
+
+message TaskOutputInfo {
+    string name = 1;
+    string sha256 = 2;
+    int64 size_bytes = 3;
+    uint32 holder_count = 4; // Workers in the certified quorum that stored it
+}
+
+message ListTaskOutputsResponse {
+    repeated TaskOutputInfo outputs = 1;
+}
+
 // Worker -> Nodepool: only a live hcode replica may read its task's inputs.
 message HcodeArtifactChunkDownload {
     string token = 1; // Nodepool-issued, attempt-bound execution token
@@ -1549,6 +1568,7 @@ service GeneralComputeArtifactService {
     rpc UploadChunk(GeneralComputeArtifactChunkUpload) returns (GeneralComputeArtifactChunkUploadResponse);
     rpc DownloadHcodeChunk(HcodeArtifactChunkDownload) returns (HcodeArtifactChunkDownloadResponse);
     rpc AuthorizeHcodeChunk(HcodeArtifactChunkDownload) returns (HcodeArtifactChunkAuthorization);
+    rpc ListTaskOutputs(ListTaskOutputsRequest) returns (ListTaskOutputsResponse);
 }
 
 // Metadata-only owner control. No byte transfer or Worker discovery is enabled
