@@ -709,4 +709,92 @@ mod hcode_artifacts {
         assert_eq!(stored_chunks, 0);
         fixture.cleanup().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn p2p_artifacts_dispatch_only_while_a_probed_source_is_live() {
+        let Some((p, fixture)) = pool("hcode_p2p_dispatch_gate").await else {
+            return;
+        };
+        let repo = TaskRepository::new(p);
+        let owner: Uuid = sqlx::query_scalar("INSERT INTO users (username, password_hash, balance) VALUES ('p2p-owner', 'hash', 1000) RETURNING id")
+            .fetch_one(&repo.pool).await.unwrap();
+        let mut task = make_task("p2p-task", "p2p-owner");
+        task.runtime = Some("hcode".into());
+        task.task_source = Some("return input;".into());
+        task.torrent_source = Some(input(b"p2p-model-bytes"));
+        task.deterministic = true;
+        task.max_cpt = 100;
+        let task = repo.create(&task).await.unwrap();
+        sqlx::query("UPDATE general_compute_artifacts SET complete = true, availability_status = 'available' WHERE task_id = $1")
+            .bind(&task.task_id).execute(&repo.pool).await.unwrap();
+        async fn queued(repo: &TaskRepository) -> bool {
+            repo.find_pending().await.unwrap().iter().any(|t| t.task_id == "p2p-task")
+        }
+
+        // Central mode keeps the existing behaviour: no source is required.
+        assert!(queued(&repo).await);
+        assert!(repo.hcode_artifacts_ready(&task).await.unwrap());
+
+        // p2p mode waits for a source instead of reading Nodepool bytes.
+        assert_eq!(repo.set_hcode_artifact_transport("p2p-task", true).await.unwrap(), 1);
+        assert!(!queued(&repo).await);
+        assert!(!repo.hcode_artifacts_ready(&task).await.unwrap());
+
+        let artifact: Uuid = sqlx::query_scalar("SELECT id FROM general_compute_artifacts WHERE task_id = 'p2p-task'")
+            .fetch_one(&repo.pool).await.unwrap();
+        let peer: Uuid = sqlx::query_scalar("INSERT INTO vpn_peers (worker_id, hostname, virtual_ip, auth_key) VALUES ('p2p-peer', 'source', '127.0.0.9', 'unused') RETURNING id")
+            .fetch_one(&repo.pool).await.unwrap();
+        let enrollment: Uuid = sqlx::query_scalar("INSERT INTO vpn_peer_enrollments (peer_id, user_id, controller_url, namespace, headscale_key_id) VALUES ($1, $2, 'https://controller.invalid/api/v1/', 'nodepool', 7) RETURNING enrollment_id")
+            .bind(peer).bind(owner).fetch_one(&repo.pool).await.unwrap();
+        let registration = Uuid::new_v4();
+        let source: Uuid = sqlx::query_scalar("INSERT INTO hcode_artifact_sources (registration_id, artifact_row_id, owner_user_id, peer_id, enrollment_id, headscale_node_id, overlay_ipv4, observed_at, expires_at) VALUES ($1, $2, $3, $4, $5, 7, '100.64.42.7', clock_timestamp(), clock_timestamp() + INTERVAL '60 seconds') RETURNING source_id")
+            .bind(registration).bind(artifact).bind(owner).bind(peer).bind(enrollment)
+            .fetch_one(&repo.pool).await.unwrap();
+
+        // A registered source is not yet a verified one.
+        assert!(!queued(&repo).await);
+
+        let probe = |available: &'static str| {
+            format!("INSERT INTO hcode_artifact_probes
+                (source_id, probe_id, registration_id, enrollment_id, artifact_row_id, owner_user_id, scope,
+                 overlay_ipv4, owner_expires_at, source_expires_at, started_at, expires_at, verified_at, available_until)
+             SELECT s.source_id, gen_random_uuid(), s.registration_id, s.enrollment_id, f.id, s.owner_user_id,
+                jsonb_build_object('task_id', t.task_id, 'artifact_id', f.artifact_id, 'artifact_sha256', f.sha256,
+                    'artifact_size_bytes', f.size_bytes, 'offset', m.offset_bytes, 'chunk_sha256', m.sha256,
+                    'chunk_size_bytes', m.size_bytes),
+                s.overlay_ipv4, clock_timestamp() + INTERVAL '1 hour', s.expires_at,
+                clock_timestamp() - INTERVAL '2 seconds', clock_timestamp() + INTERVAL '10 seconds',
+                clock_timestamp() - INTERVAL '1 second', {available}
+             FROM hcode_artifact_sources s
+             JOIN general_compute_artifacts f ON f.id = s.artifact_row_id
+             JOIN tasks t ON t.task_id = f.task_id
+             JOIN general_compute_artifact_manifest_chunks m ON m.task_id = f.task_id AND m.artifact_id = f.artifact_id
+             WHERE s.source_id = $1 ORDER BY m.offset_bytes LIMIT 1
+             ON CONFLICT (source_id) DO UPDATE SET verified_at = EXCLUDED.verified_at,
+                available_until = EXCLUDED.available_until, scope = EXCLUDED.scope")
+        };
+        sqlx::query(sqlx::AssertSqlSafe(probe("clock_timestamp() + INTERVAL '30 seconds'")))
+            .bind(source).execute(&repo.pool).await.unwrap();
+        assert!(queued(&repo).await, "a fresh probe makes the task dispatchable");
+        assert!(repo.hcode_artifacts_ready(&task).await.unwrap());
+
+        // An expired observation closes the gate again.
+        sqlx::query("UPDATE hcode_artifact_probes SET available_until = clock_timestamp() - INTERVAL '1 second' WHERE source_id = $1")
+            .bind(source).execute(&repo.pool).await.unwrap();
+        assert!(!queued(&repo).await);
+
+        // Revoking the source also closes it, even with a fresh observation.
+        sqlx::query("UPDATE hcode_artifact_probes SET available_until = clock_timestamp() + INTERVAL '30 seconds' WHERE source_id = $1")
+            .bind(source).execute(&repo.pool).await.unwrap();
+        assert!(queued(&repo).await);
+        sqlx::query("UPDATE hcode_artifact_sources SET revoked_at = clock_timestamp() WHERE source_id = $1")
+            .bind(source).execute(&repo.pool).await.unwrap();
+        assert!(!queued(&repo).await);
+
+        // Transport cannot be switched once the task has left the queue.
+        sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE task_id = 'p2p-task'")
+            .execute(&repo.pool).await.unwrap();
+        assert_eq!(repo.set_hcode_artifact_transport("p2p-task", false).await.unwrap(), 0);
+        fixture.cleanup().await.unwrap();
+    }
 }

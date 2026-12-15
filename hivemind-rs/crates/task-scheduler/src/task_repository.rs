@@ -5287,7 +5287,40 @@ impl TaskRepository {
                 return Ok(false);
             }
         }
-        Ok(true)
+        self.hcode_p2p_sources_live(&task.task_id).await
+    }
+
+    /// True when every p2p artifact of the task has a live, probed source.
+    /// Central-mode artifacts impose no source requirement.
+    pub async fn hcode_p2p_sources_live(&self, task_id: &str) -> Result<bool> {
+        let available = crate::hcode_probes::available_sources_sql();
+        let sql = format!(
+            "SELECT NOT EXISTS (
+                SELECT 1 FROM general_compute_artifacts a
+                WHERE a.task_id = $1 AND a.transport_mode = 'p2p'
+                  AND NOT EXISTS (SELECT 1 FROM ({available}) live WHERE live.artifact_row_id = a.id)
+            )"
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(task_id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Marks the task's artifacts as p2p-only. Allowed only before dispatch, so a
+    /// running task never changes where its bytes come from.
+    pub async fn set_hcode_artifact_transport(&self, task_id: &str, p2p: bool) -> Result<u64> {
+        let mode = if p2p { "p2p" } else { "central" };
+        Ok(sqlx::query(
+            "UPDATE general_compute_artifacts a SET transport_mode = $2, updated_at = NOW()
+             FROM tasks t WHERE t.task_id = a.task_id AND a.task_id = $1
+               AND t.runtime = 'hcode' AND t.status IN ('PENDING', 'QUEUED')",
+        )
+        .bind(task_id)
+        .bind(mode)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     /// Read only a persisted chunk for a live, authenticated replica. Callers
@@ -6259,22 +6292,28 @@ impl TaskRepository {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query_as::<_, Task>(
+        // A p2p artifact needs a live, probed source on top of the usual checks;
+        // when none is live the task waits instead of reading Nodepool bytes.
+        let available = crate::hcode_probes::available_sources_sql();
+        let sql = format!(
             "SELECT * FROM tasks
              WHERE status IN ('PENDING', 'QUEUED')
                AND NOT EXISTS (
                    SELECT 1 FROM general_compute_artifacts a
                    WHERE a.task_id = tasks.task_id AND tasks.runtime = 'hcode'
-                     AND (NOT a.complete OR a.availability_status <> 'available' OR a.expires_at <= NOW())
+                     AND (NOT a.complete OR a.availability_status <> 'available' OR a.expires_at <= NOW()
+                          OR (a.transport_mode = 'p2p' AND NOT EXISTS (
+                              SELECT 1 FROM ({available}) live WHERE live.artifact_row_id = a.id)))
                )
                AND retry_count >= 0
                AND max_retries >= 0
                AND retry_count <= max_retries
-             ORDER BY priority DESC, created_at ASC LIMIT 100",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(Into::into)
+             ORDER BY priority DESC, created_at ASC LIMIT 100"
+        );
+        sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn update_status(

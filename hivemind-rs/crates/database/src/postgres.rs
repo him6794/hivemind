@@ -891,6 +891,17 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    // `central` keeps the existing Nodepool byte store. `p2p` tasks are only
+    // dispatchable while a live, probed source holds the artifact; they never
+    // fall back to Nodepool bytes.
+    sqlx::query(
+        "ALTER TABLE general_compute_artifacts
+         ADD COLUMN IF NOT EXISTS transport_mode VARCHAR(16) NOT NULL DEFAULT 'central'
+         CHECK (transport_mode IN ('central', 'p2p'));",
+    )
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS managed_gpu_results (
             task_id VARCHAR(255) NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
