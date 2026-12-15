@@ -19,12 +19,19 @@ const VALUE_BYTES: usize = 786_432;
 const OUTPUT_BYTES: usize = 196_608;
 const COLLECTION_ITEMS: usize = 75_000;
 const MATERIALIZATION_BYTES: u64 = 12_582_912;
-const USAGE: &str = "Usage: hivemind model init <weights.safetensors> [--out <model.json>] [--activation <none|relu|gelu|softmax>] [--final <none|relu|gelu|softmax>]\n       hivemind model split <model.json> --weights <file> --input <json> --out-dir <dir> [--max-tensor-bytes <n>] [--max-materialization-bytes <n>] [--max-usage <n>] [--replicas <2-7>]";
+const USAGE: &str = "Usage: hivemind model onnx <model.onnx> --out-dir <dir>\n       hivemind model init <weights.safetensors> [--out <model.json>] [--activation <none|relu|gelu|softmax>] [--final <none|relu|gelu|softmax>]\n       hivemind model split <model.json> --weights <file> --input <json> --out-dir <dir> [--max-tensor-bytes <n>] [--max-materialization-bytes <n>] [--max-usage <n>] [--replicas <2-7>]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelCommand {
+    Onnx(OnnxOptions),
     Init(InitOptions),
     Split(SplitOptions),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnnxOptions {
+    pub model: String,
+    pub out_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,9 +171,13 @@ pub fn parse_model_args(args: &[String]) -> Result<ModelCommand> {
         ..SplitOptions::default()
     };
     let kind = args.get(2).map(String::as_str).unwrap_or("");
-    if !matches!(kind, "init" | "split") {
+    if !matches!(kind, "init" | "split" | "onnx") {
         bail!(USAGE);
     }
+    let mut onnx = OnnxOptions {
+        model: init.weights.clone(),
+        out_dir: String::new(),
+    };
     let mut index = 4;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -183,6 +194,7 @@ pub fn parse_model_args(args: &[String]) -> Result<ModelCommand> {
                 activation(value)?;
                 init.final_activation = value.clone();
             }
+            ("onnx", "--out-dir") => onnx.out_dir = value.clone(),
             ("split", "--weights") => split.weights = value.clone(),
             ("split", "--input") => split.input = value.clone(),
             ("split", "--out-dir") => split.out_dir = value.clone(),
@@ -202,6 +214,12 @@ pub fn parse_model_args(args: &[String]) -> Result<ModelCommand> {
         }
         index += 2;
     }
+    if kind == "onnx" {
+        if onnx.out_dir.is_empty() {
+            bail!("model onnx requires --out-dir\n{USAGE}");
+        }
+        return Ok(ModelCommand::Onnx(onnx));
+    }
     if kind == "init" {
         return Ok(ModelCommand::Init(init));
     }
@@ -214,6 +232,22 @@ pub fn parse_model_args(args: &[String]) -> Result<ModelCommand> {
 
 pub async fn run_model(command: ModelCommand) -> Result<()> {
     tokio::task::spawn_blocking(move || match command {
+        ModelCommand::Onnx(options)=>{
+            let destination=Path::new(&options.out_dir);
+            if destination.exists() && (!destination.is_dir() || std::fs::read_dir(destination)?.next().is_some()) {
+                bail!("output directory must be absent or empty: {}",destination.display());
+            }
+            let bytes=std::fs::read(&options.model).with_context(||format!("cannot read {}",options.model))?;
+            let converted=convert_onnx(&bytes)?;
+            std::fs::create_dir_all(destination)?;
+            write_new(&destination.join("program.hc"),converted.source.as_bytes())?;
+            write_new(&destination.join("model.safetensors"),&converted.weights)?;
+            write_new(&destination.join("report.json"),&serde_json::to_vec_pretty(&converted.report)?)?;
+            println!("Wrote program.hc, model.safetensors and report.json to {}",destination.display());
+            println!("Submit with: hivemind submit {0}/program.hc --artifact model={0}/model.safetensors --input '<json>' ...",destination.display());
+            println!("The program uses hcode's deterministic f64 arithmetic; results are not promised to match onnxruntime bit for bit.");
+            Ok(())
+        },
         ModelCommand::Init(options)=>{
             let weights=read_weights(Path::new(&options.weights))?;
             let model=infer_model(&weights,&options.activation,&options.final_activation)?;
@@ -240,6 +274,28 @@ pub async fn run_model(command: ModelCommand) -> Result<()> {
             Ok(())
         },
     }).await.context("model preparation stopped unexpectedly")?
+}
+
+struct Converted {
+    source: String,
+    weights: Vec<u8>,
+    report: Value,
+}
+
+fn convert_onnx(bytes: &[u8]) -> Result<Converted> {
+    use general_compute_runtime::{onnx_hcode, onnx_import};
+    let model = onnx_import::import_onnx(bytes).context("the ONNX model is outside the supported subset")?;
+    let program = onnx_hcode::lower_to_hcode(&model).context("the ONNX model cannot be lowered to hcode")?;
+    let report = serde_json::json!({
+        "model_sha256": model.model_sha256,
+        "opset": model.opset,
+        "input_shape": program.input_shape,
+        "output_shape": program.output_shape,
+        "parameter_bytes": model.parameter_bytes,
+        "estimated_macs": model.estimated_macs,
+        "weights_artifact": onnx_hcode::WEIGHTS_ARTIFACT_ID,
+    });
+    Ok(Converted { source: program.source, weights: program.weights, report })
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1394,5 +1450,75 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    fn pb_bytes(field: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![((field << 3) | 2) as u8, data.len() as u8];
+        out.extend_from_slice(data);
+        out
+    }
+    fn pb_varint(field: u32, value: u8) -> Vec<u8> {
+        vec![(field << 3) as u8, value]
+    }
+    fn value_info(name: &str) -> Vec<u8> {
+        let dims: Vec<u8> = [1u8, 2]
+            .iter()
+            .flat_map(|d| pb_bytes(1, &pb_varint(1, *d)))
+            .collect();
+        let tensor = [pb_varint(1, 1), pb_bytes(2, &dims)].concat();
+        [
+            pb_bytes(1, name.as_bytes()),
+            pb_bytes(2, &pb_bytes(1, &tensor)),
+        ]
+        .concat()
+    }
+    /// A one-node ONNX model: y = Relu(x), x of shape [1, 2].
+    fn relu_model(op: &str) -> Vec<u8> {
+        let node = [
+            pb_bytes(1, b"x"),
+            pb_bytes(2, b"y"),
+            pb_bytes(4, op.as_bytes()),
+        ]
+        .concat();
+        let graph = [
+            pb_bytes(1, &node),
+            pb_bytes(11, &value_info("x")),
+            pb_bytes(12, &value_info("y")),
+        ]
+        .concat();
+        [
+            pb_varint(1, 9),
+            pb_bytes(8, &pb_varint(2, 13)),
+            pb_bytes(7, &graph),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn onnx_arguments_need_a_model_and_an_output_directory() {
+        let args: Vec<String> = ["hivemind", "model", "onnx", "m.onnx", "--out-dir", "out"]
+            .map(String::from)
+            .to_vec();
+        let ModelCommand::Onnx(options) = parse_model_args(&args).unwrap() else {
+            panic!("expected onnx");
+        };
+        assert_eq!((options.model.as_str(), options.out_dir.as_str()), ("m.onnx", "out"));
+        let missing: Vec<String> = ["hivemind", "model", "onnx", "m.onnx"].map(String::from).to_vec();
+        assert!(parse_model_args(&missing).is_err());
+    }
+
+    #[test]
+    fn onnx_conversion_produces_a_program_weights_and_a_report() {
+        let converted = convert_onnx(&relu_model("Relu")).unwrap();
+        assert!(converted.source.contains("relu"));
+        assert_eq!(converted.report["input_shape"], json!([1, 2]));
+        assert_eq!(converted.report["output_shape"], json!([1, 2]));
+        assert_eq!(converted.report["weights_artifact"], "model");
+    }
+
+    #[test]
+    fn onnx_conversion_names_the_reason_for_an_unsupported_model() {
+        assert!(convert_onnx(&relu_model("Conv")).is_err());
+        assert!(convert_onnx(b"not an onnx file").is_err());
     }
 }

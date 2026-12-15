@@ -72,7 +72,7 @@
   - 已完成：`onnx_hcode.rs` 把匯入結果降成 hcode 程式加 safetensors 權重包（單一輸入、單一輸出）。hcode 沒有的核心一律拒絕並附原因：張量的 Exp／Log／Tanh、非最後一軸的 Softmax、非第 0 軸的 Concat、非二維的 Transpose、erf 形式的 Gelu（只有 `approximate="tanh"` 有核心），以及偏置列以外的廣播；偏置列最多展開 256 列。
   - 驗證：在真實的 hcode runtime 上執行降級後的程式，與獨立的純 Rust f64 參考計算比對（相對誤差 1e-9）：Gemm（含 transB 與偏置廣播）加 Relu 加 Softmax，以及 MatMul、Add、Gelu、Transpose、Reshape、Concat；同一份程式與權重重複執行得到相同輸出；輸入形狀錯誤時在 runtime 內失敗。
   - 語意注意：程式以 hcode 的決定性 f64 計算，結果是該模型的 hcode 語意，不保證與其他 runtime 逐位一致；權重 f32 先轉 f64。
-  - 未完成：Nodepool／CLI 尚無「提交 ONNX」的入口（需要把程式與權重包當 hcode 任務與 artifact 提交）；定價用的資源估計還沒接到計價。
+  - `hivemind model onnx <model.onnx> --out-dir <dir>` 會在本機轉出 `program.hc`、`model.safetensors` 與 `report.json`，再用既有的 `hivemind submit --artifact model=…` 提交。未完成：定價用的資源估計還沒接到計價；Nodepool 端沒有專用的 ONNX 入口（刻意不加，轉換只在使用者本機進行）。
 - [ ] GPU 模型執行路徑：定義數值及驗證契約後接入，不直接套用 CPU 逐位一致的假設。
 - [ ] 若採用專用數學驗證，先建立 Nodepool 權威驗證、輸出承諾和挑戰契約。既有 deterministic Freivalds 診斷不得直接升格為安全證明。
 
