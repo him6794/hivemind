@@ -1,0 +1,12 @@
+[package]
+name = "hivemind-output-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chacha20poly1305 = "0.10"
+hmac = "0.12"
