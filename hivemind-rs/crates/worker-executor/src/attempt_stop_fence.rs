@@ -64,38 +64,7 @@ impl AttemptStopFenceStore {
 
     #[cfg(not(test))]
     pub(crate) fn from_environment_or_default() -> Result<Self> {
-        let state_root = match std::env::var_os("HIVEMIND_WORKER_STATE_ROOT") {
-            Some(value) => {
-                let value = value.to_string_lossy().trim().to_owned();
-                if value.is_empty() {
-                    bail!("HIVEMIND_WORKER_STATE_ROOT must not be blank");
-                }
-                PathBuf::from(value)
-            }
-            None => {
-                #[cfg(windows)]
-                {
-                    default_windows_worker_state_root()
-                        .context("resolve the default Worker state root")?
-                }
-                #[cfg(not(windows))]
-                {
-                    let state_home = std::env::var_os("XDG_STATE_HOME")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            std::env::var_os("HOME").map(|home| {
-                                PathBuf::from(home).join(".local").join("state")
-                            })
-                        })
-                        .context(
-                            "set HIVEMIND_WORKER_STATE_ROOT or HOME to a persistent Worker state location",
-                        )?;
-                    state_home.join("hivemind").join("worker")
-                }
-            }
-        };
-        Self::open(state_root)
+        Self::open(worker_state_root()?)
     }
 
     /// Open the stop-fence store under a stable Worker state root and load its
@@ -468,6 +437,42 @@ fn ensure_safe_directory(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = created;
     Ok(())
+}
+
+/// The persistent Worker state location: `HIVEMIND_WORKER_STATE_ROOT`, else the
+/// per-user state directory of the platform. Nothing is created here.
+#[cfg(not(test))]
+pub fn worker_state_root() -> Result<PathBuf> {
+    Ok(match std::env::var_os("HIVEMIND_WORKER_STATE_ROOT") {
+        Some(value) => {
+            let value = value.to_string_lossy().trim().to_owned();
+            if value.is_empty() {
+                bail!("HIVEMIND_WORKER_STATE_ROOT must not be blank");
+            }
+            PathBuf::from(value)
+        }
+        None => {
+            #[cfg(windows)]
+            {
+                default_windows_worker_state_root()
+                    .context("resolve the default Worker state root")?
+            }
+            #[cfg(not(windows))]
+            {
+                let state_home = std::env::var_os("XDG_STATE_HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".local").join("state"))
+                    })
+                    .context(
+                        "set HIVEMIND_WORKER_STATE_ROOT or HOME to a persistent Worker state location",
+                    )?;
+                state_home.join("hivemind").join("worker")
+            }
+        }
+    })
 }
 
 fn is_temporary_name(name: &str) -> bool {

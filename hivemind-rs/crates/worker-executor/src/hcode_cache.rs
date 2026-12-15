@@ -289,17 +289,18 @@ const DEFAULT_OUTPUT_TTL_SECS: u64 = 24 * 3600;
 
 /// Where this Worker keeps the tensors its hcode programs saved, so peers can
 /// read them later. It is separate from the download cache so a burst of
-/// downloads cannot evict an output another task still needs. Opt-in with
-/// `HIVEMIND_HCODE_OUTPUT_DIR`; without it a program that saves a tensor fails
-/// rather than claim bytes this Worker cannot serve.
+/// downloads cannot evict an output another task still needs.
+///
+/// The directory is `HIVEMIND_HCODE_OUTPUT_DIR` when set, `off` to disable it,
+/// and otherwise `hcode-outputs` under the Worker state root, so a Worker needs
+/// no configuration. If the store cannot be opened, a program that saves a
+/// tensor fails rather than claim bytes this Worker cannot serve.
 pub fn shared_output_store_from_env() -> Option<std::sync::Arc<ChunkCache>> {
     static STORE: std::sync::OnceLock<Option<std::sync::Arc<ChunkCache>>> =
         std::sync::OnceLock::new();
     STORE
         .get_or_init(|| {
-            let dir = std::env::var(OUTPUT_DIR_ENV)
-                .ok()
-                .filter(|dir| !dir.trim().is_empty())?;
+            let dir = output_dir_from(std::env::var(OUTPUT_DIR_ENV).ok().as_deref())?;
             let number = |name: &str, default: u64| {
                 std::env::var(name)
                     .ok()
@@ -318,6 +319,33 @@ pub fn shared_output_store_from_env() -> Option<std::sync::Arc<ChunkCache>> {
             }
         })
         .clone()
+}
+
+/// Resolves the output directory from the environment value. A blank value
+/// means "use the default"; `off` disables the store.
+fn output_dir_from(configured: Option<&str>) -> Option<PathBuf> {
+    match configured.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("off") => None,
+        Some(value) => Some(PathBuf::from(value)),
+        None => default_output_dir(),
+    }
+}
+
+#[cfg(not(test))]
+fn default_output_dir() -> Option<PathBuf> {
+    match crate::attempt_stop_fence::worker_state_root() {
+        Ok(root) => Some(root.join("hcode-outputs")),
+        Err(error) => {
+            tracing::warn!(%error, "no Worker state root, so the hcode output store is disabled");
+            None
+        }
+    }
+}
+
+/// Tests never touch the real state directory.
+#[cfg(test)]
+fn default_output_dir() -> Option<PathBuf> {
+    None
 }
 
 /// Accepts only `sha256:<64 hex>` and returns the bare hex, so a digest can never
@@ -455,5 +483,18 @@ mod tests {
     fn a_capacity_below_one_chunk_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ChunkCache::open(dir.path(), 1024, HOUR).is_err());
+    }
+
+    #[test]
+    fn the_output_directory_is_configurable_defaulted_or_switched_off() {
+        assert_eq!(
+            output_dir_from(Some("/data/out")),
+            Some(PathBuf::from("/data/out"))
+        );
+        assert_eq!(output_dir_from(Some("off")), None);
+        assert_eq!(output_dir_from(Some("OFF")), None);
+        // Blank and unset both fall back to the default, which tests disable.
+        assert_eq!(output_dir_from(Some("  ")), default_output_dir());
+        assert_eq!(output_dir_from(None), default_output_dir());
     }
 }

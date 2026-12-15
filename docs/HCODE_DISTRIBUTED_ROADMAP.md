@@ -57,7 +57,7 @@
 - [ ] 有界、immutable 的輸出 artifacts，以及與當前 attempt／結果證據的綁定。
   - 已完成（本地）：hcode 的 `save_tensor(name, tensor)`，最多 4 個、合計 8 MiB，輸出為決定性的 safetensors 與 sha256，並已寫入語意清單（語意雜湊因此更新，Worker 與 Nodepool 須一起升級）。
   - 設計決定（使用者已選）：走 P2P，輸出由 Worker 保存，不依賴 TEE。副本各自回報 (名稱, sha256, 大小)，Nodepool 只接受達到共識的雜湊，持有者是回報一致的 Worker。
-  - 已完成（本地）：Worker 把 `save_tensor` 的輸出存進自己的輸出儲存（`HIVEMIND_HCODE_OUTPUT_DIR`，另有容量與 TTL 設定，未設定時使用 `save_tensor` 的任務會失敗，不會聲稱無法提供的位元組）；輸出聲明（名稱、sha256、大小）放進共識結果，所以聲明不一致的副本不會進同一個 quorum；Nodepool 驗證聲明的格式與上限，並可從憑證查出經 quorum 認可的輸出與持有者 Worker（`task_output_artifacts`）。
+  - 已完成（本地）：Worker 把 `save_tensor` 的輸出存進自己的輸出儲存（預設在 Worker 狀態目錄下的 `hcode-outputs`，不需設定；可用 `HIVEMIND_HCODE_OUTPUT_DIR` 改位置、設為 `off` 停用，另有容量與 TTL 設定。儲存無法開啟時，使用 `save_tensor` 的任務會失敗，不會聲稱無法提供的位元組）；輸出聲明（名稱、sha256、大小）放進共識結果，所以聲明不一致的副本不會進同一個 quorum；Nodepool 驗證聲明的格式與上限，並可從憑證查出經 quorum 認可的輸出與持有者 Worker（`task_output_artifacts`）。
   - 未完成：Worker 在 overlay 上提供輸出的讀取端點、複製到其他 Worker、後續任務以 P2P 讀取輸出、保存期限的 Nodepool 端記錄與清除、對外 API。
 - [ ] Nodepool 擁有父 Job、子任務與依賴圖；限制節點數、深度、資料量並拒絕循環。
 - [ ] map／reduce、固定分片與合併順序，以及計畫身分綁定。
