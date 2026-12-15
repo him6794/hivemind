@@ -65,7 +65,11 @@
 ### D. 效能與模型匯入
 
 - [ ] 根據 benchmark 最佳化固定 Rust 算子、分塊與中間 buffer；維持計量與記憶體上限。
-- [ ] 受限 ONNX 匯入：白名單算子、shape／dtype／資源驗證、明確拒絕不支援的模型和 custom ops。
+- [x] 受限 ONNX 匯入：白名單算子、shape／dtype／資源驗證、明確拒絕不支援的模型和 custom ops。
+  - `executor-rs/crates/general-compute-runtime/src/onnx_import.rs`：不依賴外部套件、不遞迴且全程檢查邊界的 protobuf 讀取器；只接受預設算子域、opset 13–21、靜態 float32 形狀；14 個白名單算子（Add、Concat、Exp、Gelu、Gemm、Identity、Log、MatMul、Mul、Relu、Reshape、Softmax、Tanh、Transpose），各自限定屬性（Gemm 的 alpha／beta 必須為 1、Reshape 目標形狀必須是常數且不含 0）。
+  - 明確拒絕（附原因）：自訂算子域與 opset、模型內函式、子圖與 tensor 屬性、外部資料、稀疏 initializer、非 float32 資料（Reshape 的形狀常數除外）、動態形狀、超過 6 維、超過 4096 個節點、單一張量超過 64 MiB、中間張量合計超過 256 MiB、未定義或重複的值、宣告輸出與推論形狀不符。
+  - 回傳依相依順序排列的節點、各節點推論形狀、initializer 位元組、參數與中間張量位元組數及矩陣乘加次數估計，供之後計價與執行使用。
+  - 未完成：匯入結果尚未對接 hcode 的執行入口（只驗證與描述，不執行）；浮點輸出是否與參考實作逐位一致還沒有逐算子的對照測試。
 - [ ] GPU 模型執行路徑：定義數值及驗證契約後接入，不直接套用 CPU 逐位一致的假設。
 - [ ] 若採用專用數學驗證，先建立 Nodepool 權威驗證、輸出承諾和挑戰契約。既有 deterministic Freivalds 診斷不得直接升格為安全證明。
 
