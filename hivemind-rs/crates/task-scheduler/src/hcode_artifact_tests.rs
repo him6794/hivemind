@@ -734,11 +734,13 @@ mod hcode_artifacts {
         // Central mode keeps the existing behaviour: no source is required.
         assert!(queued(&repo).await);
         assert!(repo.hcode_artifacts_ready(&task).await.unwrap());
+        assert!(!repo.hcode_task_uses_p2p("p2p-task").await.unwrap());
 
         // p2p mode waits for a source instead of reading Nodepool bytes.
         assert_eq!(repo.set_hcode_artifact_transport("p2p-task", true).await.unwrap(), 1);
         assert!(!queued(&repo).await);
         assert!(!repo.hcode_artifacts_ready(&task).await.unwrap());
+        assert!(repo.hcode_task_uses_p2p("p2p-task").await.unwrap());
 
         let artifact: Uuid = sqlx::query_scalar("SELECT id FROM general_compute_artifacts WHERE task_id = 'p2p-task'")
             .fetch_one(&repo.pool).await.unwrap();

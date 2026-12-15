@@ -250,6 +250,22 @@ pub(crate) async fn run_hcode_artifact_task(
     let download = async {
         let mut inputs = managed_function_runtime::TensorArtifacts::default();
         for artifact in &envelope.artifacts {
+            if let Some(p2p) = &access.p2p {
+                // Peer-only: any failure fails the attempt; Nodepool bytes are never used.
+                let bytes = crate::hcode_p2p::download_artifact(
+                    p2p.control.as_ref(),
+                    p2p.peers.as_ref(),
+                    &access.token,
+                    &task.task_id,
+                    artifact,
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("tensor artifact peer download failed: {error}")
+                })?;
+                inputs.insert(artifact.artifact_id.clone(), bytes, &artifact.sha256)?;
+                continue;
+            }
             let mut bytes = Vec::with_capacity(artifact.size_bytes as usize);
             for chunk in &artifact.chunks {
                 let payload = access

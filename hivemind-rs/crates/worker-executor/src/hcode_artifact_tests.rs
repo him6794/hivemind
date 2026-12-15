@@ -50,7 +50,7 @@ mod tensor_artifact_execution {
         }
     }
 
-    fn fixture(corrupt: bool, pending: bool) -> (Task, crate::HcodeArtifactAccess) {
+    fn model_bytes() -> Vec<u8> {
         let header = r#"{"weights":{"dtype":"F32","shape":[300000],"data_offsets":[0,1200000]}}"#;
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(header.as_bytes());
@@ -58,6 +58,11 @@ mod tensor_artifact_execution {
         for value in [1.0_f32, 2.0, 3.0, 4.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
+        bytes
+    }
+
+    fn fixture(corrupt: bool, pending: bool) -> (Task, crate::HcodeArtifactAccess) {
+        let bytes = model_bytes();
         let artifact = ArtifactManifest {
             artifact_id: "model".into(),
             role: ArtifactRole::Input,
@@ -93,8 +98,161 @@ mod tensor_artifact_execution {
                     corrupt,
                     pending,
                 }),
+                p2p: None,
             },
         )
+    }
+
+    /// A Worker that is told to use peers must never ask Nodepool for bytes.
+    struct NoNodepoolBytes;
+
+    #[tonic::async_trait]
+    impl TransferLeaseAuthority for NoNodepoolBytes {
+        async fn validate(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: i64,
+            _: &str,
+            _: &str,
+        ) -> Result<(), TransferLeaseAuthorityError> {
+            Ok(())
+        }
+        async fn download_hcode_chunk(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<Vec<u8>, TransferLeaseAuthorityError> {
+            panic!("a p2p task must not read Nodepool bytes");
+        }
+    }
+
+    struct MemoryControl {
+        manifest: ArtifactManifest,
+        live: bool,
+    }
+
+    #[tonic::async_trait]
+    impl crate::hcode_p2p::P2pControlPlane for MemoryControl {
+        async fn list_sources(
+            &self,
+            request: hivemind_proto::HcodeArtifactChunkDownload,
+        ) -> Result<Vec<hivemind_proto::HcodeSourceAvailability>, String> {
+            if !self.live {
+                return Ok(Vec::new());
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            Ok(vec![hivemind_proto::HcodeSourceAvailability {
+                source: Some(hivemind_proto::HcodeSourceRegistration {
+                    source_id: "source-0".into(),
+                    registration_id: "registration-1".into(),
+                    task_id: request.task_id,
+                    artifact_id: self.manifest.artifact_id.clone(),
+                    artifact_sha256: self.manifest.sha256.clone(),
+                    artifact_size_bytes: self.manifest.size_bytes as i64,
+                    overlay_ipv4: "100.64.0.1".into(),
+                    port: crate::hcode_p2p::HCODE_SOURCE_PORT,
+                    expires_at_unix_ms: now + 60_000,
+                    state: "registered_pending".into(),
+                }),
+                checked_at_unix_ms: now,
+                available_until_unix_ms: now + 30_000,
+                sampled_offset: 0,
+            }])
+        }
+
+        async fn issue_lease(
+            &self,
+            request: hivemind_proto::IssueHcodeReadLeaseRequest,
+        ) -> Result<hivemind_proto::HcodeArtifactReadLease, String> {
+            let chunk = request.chunk.ok_or_else(|| "missing chunk".to_owned())?;
+            let offset = chunk.offset as u64;
+            let meta = self
+                .manifest
+                .chunks
+                .iter()
+                .find(|meta| meta.offset == offset)
+                .ok_or_else(|| "unknown offset".to_owned())?;
+            let now = chrono::Utc::now().timestamp_millis();
+            Ok(hivemind_proto::HcodeArtifactReadLease {
+                token: format!("lease:{offset}"),
+                overlay_ipv4: "100.64.0.1".into(),
+                port: crate::hcode_p2p::HCODE_SOURCE_PORT,
+                authorization: Some(hivemind_proto::HcodePeerReadAuthorization {
+                    source_id: request.source_id,
+                    registration_id: "registration-1".into(),
+                    task_id: chunk.task_id,
+                    artifact_id: chunk.artifact_id,
+                    offset,
+                    chunk: Some(hivemind_proto::HcodeArtifactChunkAuthorization {
+                        artifact_sha256: self.manifest.sha256.clone(),
+                        artifact_size_bytes: self.manifest.size_bytes as i64,
+                        chunk_sha256: meta.sha256.clone(),
+                        chunk_size_bytes: meta.size_bytes as i64,
+                    }),
+                    expires_at_unix_ms: now + 60_000,
+                }),
+            })
+        }
+    }
+
+    struct MemoryPeer(Vec<u8>);
+
+    #[tonic::async_trait]
+    impl crate::hcode_p2p::P2pPeerReader for MemoryPeer {
+        async fn read_chunk(
+            &self,
+            _overlay_ipv4: &str,
+            _port: u32,
+            _source_id: &str,
+            read_token: &str,
+        ) -> Result<Vec<u8>, String> {
+            let offset: usize = read_token.trim_start_matches("lease:").parse().map_err(|_| "token")?;
+            Ok(self.0[offset..(offset + CHUNK_BYTES).min(self.0.len())].to_vec())
+        }
+    }
+
+    fn p2p_fixture(live: bool) -> (Task, crate::HcodeArtifactAccess) {
+        let (task, _) = fixture(false, false);
+        let envelope = general_compute_runtime::hcode_artifacts::parse_input(
+            task.torrent_source.as_deref().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let access = crate::HcodeArtifactAccess {
+            token: "attempt-token".into(),
+            authority: Arc::new(NoNodepoolBytes),
+            p2p: Some(crate::P2pAccess {
+                control: Arc::new(MemoryControl {
+                    manifest: envelope.artifacts[0].clone(),
+                    live,
+                }),
+                peers: Arc::new(MemoryPeer(model_bytes())),
+            }),
+        };
+        (task, access)
+    }
+
+    #[tokio::test]
+    async fn p2p_task_runs_from_peer_sources_without_asking_nodepool_for_bytes() {
+        let (task, access) = p2p_fixture(true);
+        let (_sender, receiver) = watch::channel(false);
+        let result = run_hcode_artifact_task(task, receiver, access).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.output.as_deref(), Some("[5.0,11.0]"));
+    }
+
+    #[tokio::test]
+    async fn p2p_task_without_a_live_source_fails_instead_of_falling_back() {
+        let (task, access) = p2p_fixture(false);
+        let (_sender, receiver) = watch::channel(false);
+        let error = run_hcode_artifact_task(task, receiver, access).await.unwrap_err();
+        assert!(error.to_string().contains("peer download failed"), "{error}");
     }
 
     #[tokio::test]
@@ -211,6 +369,7 @@ mod tensor_artifact_execution {
             crate::HcodeArtifactAccess {
                 token: "attempt-token".into(),
                 authority,
+                p2p: None,
             },
         )
         .await

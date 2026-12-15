@@ -135,6 +135,15 @@ pub struct ExecutionAttemptContext {
 pub struct HcodeArtifactAccess {
     pub token: String,
     pub authority: Arc<dyn grpc_server::TransferLeaseAuthority>,
+    /// Set for p2p tasks. Chunks then come only from authorized peer sources.
+    pub p2p: Option<P2pAccess>,
+}
+
+/// Control plane and peer reader for direct source downloads.
+#[derive(Clone)]
+pub struct P2pAccess {
+    pub control: Arc<dyn hcode_p2p::P2pControlPlane>,
+    pub peers: Arc<dyn hcode_p2p::P2pPeerReader>,
 }
 
 impl std::fmt::Debug for HcodeArtifactAccess {

@@ -663,6 +663,9 @@ message ExecuteTaskRequest {
     string consensus_round_id = 19; // Nodepool-created managed consensus round
     string replica_id = 20; // Nodepool-created replica assignment identity
     uint32 consensus_protocol_version = 21;
+    // Nodepool-set transport hint for hcode tensor artifacts. When true the Worker
+    // downloads only from authorized peer sources and never asks Nodepool for bytes.
+    bool p2p_artifacts = 22;
 }
 
 message ManagedConsensusResult {

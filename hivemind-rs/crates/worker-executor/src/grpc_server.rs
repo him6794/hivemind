@@ -55,6 +55,12 @@ pub trait TransferLeaseAuthority: Send + Sync {
         ))
     }
 
+    /// Peer-download access for p2p tasks. `None` means this authority cannot serve
+    /// them, and such a task is refused rather than read from Nodepool.
+    fn p2p_access(&self) -> Option<crate::P2pAccess> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn validate(
         &self,
@@ -102,6 +108,16 @@ impl NodepoolTransferLeaseAuthority {
 
 #[tonic::async_trait]
 impl TransferLeaseAuthority for NodepoolTransferLeaseAuthority {
+    fn p2p_access(&self) -> Option<crate::P2pAccess> {
+        Some(crate::P2pAccess {
+            control: Arc::new(crate::hcode_p2p::NodepoolP2pControl::new_shared(
+                self.endpoint.clone(),
+                self.require_external_overlay,
+            )),
+            peers: Arc::new(crate::hcode_p2p::OverlayPeerReader::for_worker()),
+        })
+    }
+
     async fn download_hcode_chunk(
         &self,
         token: &str,
@@ -1436,9 +1452,17 @@ impl WorkerNodeService for GrpcWorkerNodeService {
                 .ok_or_else(|| {
                     Status::failed_precondition("Nodepool artifact authority is unavailable")
                 })?;
+            let p2p = if req.p2p_artifacts {
+                Some(authority.p2p_access().ok_or_else(|| {
+                    Status::failed_precondition("peer artifact sources are unavailable")
+                })?)
+            } else {
+                None
+            };
             Some(crate::HcodeArtifactAccess {
                 token: req.token.clone(),
                 authority,
+                p2p,
             })
         } else {
             None
@@ -2680,6 +2704,7 @@ mod tests {
             consensus_round_id: String::new(),
             replica_id: String::new(),
             consensus_protocol_version: 0,
+            p2p_artifacts: false,
         }
     }
 
@@ -3903,6 +3928,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -3954,6 +3980,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -3985,6 +4012,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -4016,6 +4044,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -4554,6 +4583,7 @@ mod tests {
                     consensus_round_id: consensus_round_id.into(),
                     replica_id: replica_id.into(),
                     consensus_protocol_version: 1,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()

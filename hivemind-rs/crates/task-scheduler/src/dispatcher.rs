@@ -1643,6 +1643,7 @@ fn build_execute_task_request_with_credentials(task: &Task, token: String) -> Ex
         consensus_round_id: String::new(),
         replica_id: String::new(),
         consensus_protocol_version: 0,
+        p2p_artifacts: false,
     }
 }
 
@@ -3380,6 +3381,9 @@ async fn execute_managed_consensus_replica(
     request.consensus_round_id = assignment.round_id.clone();
     request.replica_id = assignment.replica_id.clone();
     request.consensus_protocol_version = CONSENSUS_PROTOCOL_VERSION as u32;
+    if task.runtime.as_deref().map(str::trim) == Some("hcode") {
+        request.p2p_artifacts = repo.hcode_task_uses_p2p(&task.task_id).await?;
+    }
     let rpc_timeout = execution_options
         .deadline
         .signed_duration_since(chrono::Utc::now())

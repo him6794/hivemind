@@ -5307,6 +5307,17 @@ impl TaskRepository {
             .await?)
     }
 
+    /// True when any tensor artifact of the task is served by peers only.
+    pub async fn hcode_task_uses_p2p(&self, task_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM general_compute_artifacts
+                            WHERE task_id = $1 AND transport_mode = 'p2p')",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Marks the task's artifacts as p2p-only. Allowed only before dispatch, so a
     /// running task never changes where its bytes come from.
     pub async fn set_hcode_artifact_transport(&self, task_id: &str, p2p: bool) -> Result<u64> {
