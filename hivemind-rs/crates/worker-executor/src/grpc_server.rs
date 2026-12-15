@@ -115,6 +115,7 @@ impl TransferLeaseAuthority for NodepoolTransferLeaseAuthority {
                 self.require_external_overlay,
             )),
             peers: Arc::new(crate::hcode_p2p::OverlayPeerReader::for_worker()),
+            cache: crate::hcode_cache::shared_cache_from_env(),
         })
     }
 

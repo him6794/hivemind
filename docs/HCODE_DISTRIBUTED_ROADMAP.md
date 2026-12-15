@@ -38,7 +38,10 @@
   - 已完成：Dispatcher 依傳輸模式設定 `ExecuteTaskRequest.p2p_artifacts`；Worker 對 p2p 任務只使用 `hcode_p2p::download_artifact`，沒有 Nodepool 位元組退路，無可用來源時該次嘗試失敗。測試涵蓋「從 peer 取得並執行」與「無來源時失敗且不呼叫 Nodepool 下載」。
   - 未完成：CLI 尚無旗標（需要 CLI 自己託管並登錄來源，見下一項）；跨主機 overlay 的實測尚未做。
 - [ ] Master／CLI 受控提供來源，Worker 依任務租約直接下載與驗證，不經 Nodepool 搬運大檔。
-- [ ] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
+- [x] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
+  - `worker-executor/src/hcode_cache.rs`：以 chunk 雜湊為鍵的磁碟快取，容量上限加 LRU 淘汰、TTL 到期；每次讀取重驗雜湊，損壞即刪除（不原地覆寫）；寫入先寫暫存檔再改名，重啟時重建索引並清掉中斷的暫存檔。
+  - 快取命中前必先呼叫 Nodepool 的 `AuthorizeHcodeChunk`，且回覆的 manifest 摘要必須吻合；授權被拒或無可用來源時，暖快取不會救回該任務。
+  - 預設關閉。以 `HIVEMIND_HCODE_CACHE_DIR` 啟用，`HIVEMIND_HCODE_CACHE_MB`（預設 512）與 `HIVEMIND_HCODE_CACHE_TTL_SECS`（預設 3600）調整。尚未在跨主機環境量測命中率與效益。
 - [ ] 連線重用、部分下載恢復與 cancellation；有限重試，不得退回未授權來源。
 - [ ] 根據已驗證的可用性和快取位置作排程最佳化，不把 Worker 宣告當作永久可用的事實。
 - [ ] 上傳／來源續存狀態、CLI 診斷與跨主機故障驗證。

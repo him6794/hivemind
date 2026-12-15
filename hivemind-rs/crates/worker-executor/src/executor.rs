@@ -252,9 +252,10 @@ pub(crate) async fn run_hcode_artifact_task(
         for artifact in &envelope.artifacts {
             if let Some(p2p) = &access.p2p {
                 // Peer-only: any failure fails the attempt; Nodepool bytes are never used.
-                let bytes = crate::hcode_p2p::download_artifact(
+                let bytes = crate::hcode_p2p::download_artifact_cached(
                     p2p.control.as_ref(),
                     p2p.peers.as_ref(),
+                    p2p.cache.as_ref(),
                     &access.token,
                     &task.task_id,
                     artifact,

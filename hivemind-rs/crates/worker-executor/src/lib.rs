@@ -7,6 +7,7 @@ pub mod device_auth;
 pub mod executor;
 pub mod grpc_server;
 pub mod hardware_probe;
+pub mod hcode_cache;
 pub mod hcode_p2p;
 pub mod idle;
 pub mod maintenance;
@@ -144,6 +145,8 @@ pub struct HcodeArtifactAccess {
 pub struct P2pAccess {
     pub control: Arc<dyn hcode_p2p::P2pControlPlane>,
     pub peers: Arc<dyn hcode_p2p::P2pPeerReader>,
+    /// Optional verified-chunk cache; see `hcode_cache`.
+    pub cache: Option<Arc<hcode_cache::ChunkCache>>,
 }
 
 impl std::fmt::Debug for HcodeArtifactAccess {

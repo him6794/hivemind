@@ -17,11 +17,13 @@ use general_compute_runtime::{sha256_digest, ArtifactChunk, ArtifactManifest};
 use hivemind_proto::{
     hcode_artifact_peer_service_client::HcodeArtifactPeerServiceClient,
     hcode_artifact_read_lease_service_client::HcodeArtifactReadLeaseServiceClient,
-    HcodeArtifactChunkDownload, HcodeArtifactReadLease, HcodePeerReadRequest,
-    HcodeSourceAvailability, HcodeSourceRegistration, IssueHcodeReadLeaseRequest,
+    HcodeArtifactChunkAuthorization, HcodeArtifactChunkDownload, HcodeArtifactReadLease,
+    HcodePeerReadRequest, HcodeSourceAvailability, HcodeSourceRegistration,
+    IssueHcodeReadLeaseRequest,
 };
 use tonic::transport::{Channel, Endpoint};
 
+use crate::hcode_cache::ChunkCache;
 use crate::nodepool_client::nodepool_endpoint;
 
 /// Fixed overlay-only artifact service port, as registered by Nodepool.
@@ -83,6 +85,16 @@ pub trait P2pControlPlane: Send + Sync {
         &self,
         request: IssueHcodeReadLeaseRequest,
     ) -> Result<HcodeArtifactReadLease, String>;
+
+    /// Metadata-only authorization of one chunk for the current assignment. It is
+    /// required before cached bytes are used. A control plane that cannot give it
+    /// disables the cache and leaves the peer path unchanged.
+    async fn authorize_chunk(
+        &self,
+        _request: HcodeArtifactChunkDownload,
+    ) -> Result<HcodeArtifactChunkAuthorization, String> {
+        Err("chunk authorization is not supported".into())
+    }
 }
 
 /// The data plane of one source. The implementation must send only the
@@ -115,6 +127,12 @@ impl NodepoolP2pControl {
     }
 
     async fn client(&self) -> Result<HcodeArtifactReadLeaseServiceClient<Channel>, String> {
+        Ok(HcodeArtifactReadLeaseServiceClient::new(
+            self.channel().await?,
+        ))
+    }
+
+    async fn channel(&self) -> Result<Channel, String> {
         let configured = self
             .endpoint
             .lock()
@@ -139,7 +157,7 @@ impl NodepoolP2pControl {
             .connect()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(HcodeArtifactReadLeaseServiceClient::new(channel))
+        Ok(channel)
     }
 }
 
@@ -174,6 +192,24 @@ impl P2pControlPlane for NodepoolP2pControl {
         })
         .await
         .map_err(|_| "read lease request timed out".to_owned())??;
+        Ok(response.into_inner())
+    }
+
+    async fn authorize_chunk(
+        &self,
+        request: HcodeArtifactChunkDownload,
+    ) -> Result<HcodeArtifactChunkAuthorization, String> {
+        let response = tokio::time::timeout(CONTROL_TIMEOUT, async {
+            let mut client = hivemind_proto::general_compute_artifact_service_client::GeneralComputeArtifactServiceClient::new(
+                self.channel().await?,
+            );
+            client
+                .authorize_hcode_chunk(request)
+                .await
+                .map_err(|status| format!("{:?}", status.code()))
+        })
+        .await
+        .map_err(|_| "chunk authorization timed out".to_owned())??;
         Ok(response.into_inner())
     }
 }
@@ -275,10 +311,38 @@ pub async fn download_artifact(
     task_id: &str,
     artifact: &ArtifactManifest,
 ) -> Result<Vec<u8>, P2pDownloadError> {
+    download_artifact_cached(control, peers, None, token, task_id, artifact).await
+}
+
+/// Like `download_artifact`, with an optional chunk cache. A cached chunk is used
+/// only after Nodepool authorizes that chunk for the current assignment and the
+/// authorization repeats the manifest digests. Everything else, including a miss,
+/// a corrupt entry or a refused authorization, takes the normal peer path.
+pub async fn download_artifact_cached(
+    control: &dyn P2pControlPlane,
+    peers: &dyn P2pPeerReader,
+    cache: Option<&Arc<ChunkCache>>,
+    token: &str,
+    task_id: &str,
+    artifact: &ArtifactManifest,
+) -> Result<Vec<u8>, P2pDownloadError> {
     validate_layout(artifact)?;
     let mut bytes = Vec::with_capacity(artifact.size_bytes as usize);
     for chunk in &artifact.chunks {
-        let payload = download_chunk(control, peers, token, task_id, artifact, chunk).await?;
+        let payload = match cached_chunk(control, cache, token, task_id, artifact, chunk).await {
+            Some(payload) => payload,
+            None => {
+                let payload =
+                    download_chunk(control, peers, token, task_id, artifact, chunk).await?;
+                if let Some(cache) = cache {
+                    let cache = Arc::clone(cache);
+                    let (digest, stored) = (chunk.sha256.clone(), payload.clone());
+                    // Hashing and disk writes must not block the async executor.
+                    let _ = tokio::task::spawn_blocking(move || cache.put(&digest, &stored)).await;
+                }
+                payload
+            }
+        };
         bytes.extend_from_slice(&payload);
     }
     let (bytes, digest) = tokio::task::spawn_blocking(move || {
@@ -354,6 +418,38 @@ async fn download_chunk(
         }
     }
     Err(P2pDownloadError::SourcesExhausted { offset, attempted })
+}
+
+async fn cached_chunk(
+    control: &dyn P2pControlPlane,
+    cache: Option<&Arc<ChunkCache>>,
+    token: &str,
+    task_id: &str,
+    artifact: &ArtifactManifest,
+    chunk: &ArtifactChunk,
+) -> Option<Vec<u8>> {
+    let cache = cache?;
+    let coordinate = HcodeArtifactChunkDownload {
+        token: token.to_owned(),
+        task_id: task_id.to_owned(),
+        artifact_id: artifact.artifact_id.clone(),
+        offset: i64::try_from(chunk.offset).ok()?,
+    };
+    // Authorization comes first, so a cached chunk is never served for a task
+    // whose assignment is gone, whatever is on disk.
+    let authorization = control.authorize_chunk(coordinate).await.ok()?;
+    let matches = authorization.artifact_sha256 == artifact.sha256
+        && same_u64(artifact.size_bytes, authorization.artifact_size_bytes)
+        && authorization.chunk_sha256 == chunk.sha256
+        && same_u64(chunk.size_bytes, authorization.chunk_size_bytes);
+    if !matches {
+        return None;
+    }
+    let cache = Arc::clone(cache);
+    let (digest, size) = (chunk.sha256.clone(), chunk.size_bytes);
+    tokio::task::spawn_blocking(move || cache.get(&digest, size))
+        .await
+        .ok()?
 }
 
 fn is_live(
