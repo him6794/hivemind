@@ -47,6 +47,17 @@ pub struct HcodeArtifactChunkAuthorization {
     pub chunk_size_bytes: i64,
 }
 
+/// A tensor a task kept with `save_tensor`, as the quorum agreed on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutputArtifact {
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    /// Workers whose replicas reported exactly these bytes. They are the only
+    /// sources Nodepool has evidence for.
+    pub holder_worker_ids: Vec<String>,
+}
+
 pub(crate) enum HcodeChunkRead {
     Bytes,
     Metadata,
@@ -982,6 +993,8 @@ fn classify_managed_v1_replica_evidence(
             || result.input_sha256 != expected_input_digest
             || !usage_matches
             || usage_units > replica_allowance_cpt
+            || hivemind_proto::validate_output_artifact_claims(&result.output_artifacts).is_err()
+            || (!completed && !result.output_artifacts.is_empty())
         {
             reject_managed_v1_evidence(
                 &mut valid,
@@ -5305,6 +5318,63 @@ impl TaskRepository {
             .bind(task_id)
             .fetch_one(&self.pool)
             .await?)
+    }
+
+    /// The tensors a task kept, as certified by its consensus quorum.
+    ///
+    /// Claims are part of every replica's result digest, so replicas that
+    /// disagree on them never share a quorum. This reads the certificate's
+    /// participants and returns their common claims. If persisted evidence
+    /// ever disagrees it is an error rather than a guess. A task with no
+    /// certificate has no output artifacts.
+    pub async fn task_output_artifacts(&self, task_id: &str) -> Result<Vec<TaskOutputArtifact>> {
+        let certificate: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT attempt_id, participant_replica_ids
+             FROM managed_consensus_certificates WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((attempt_id, replica_ids)) = certificate else {
+            return Ok(Vec::new());
+        };
+        let replica_ids: Vec<String> = serde_json::from_value(replica_ids)?;
+        let mut agreed: Option<Vec<hivemind_proto::OutputArtifactClaim>> = None;
+        let mut holders = Vec::new();
+        for replica_id in &replica_ids {
+            let row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT worker_id, result_json FROM managed_consensus_replicas
+                 WHERE attempt_id = $1 AND replica_id = $2
+                   AND state = 'reported' AND success IS TRUE",
+            )
+            .bind(attempt_id)
+            .bind(replica_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((worker_id, Some(result_json))) = row else {
+                anyhow::bail!("certified replica {replica_id} has no reported result");
+            };
+            let result = hivemind_proto::ManagedConsensusResult::decode(result_json.as_slice())?;
+            hivemind_proto::validate_output_artifact_claims(&result.output_artifacts)
+                .map_err(anyhow::Error::msg)?;
+            match &agreed {
+                None => agreed = Some(result.output_artifacts),
+                Some(first) if *first == result.output_artifacts => {}
+                Some(_) => anyhow::bail!("certified replicas disagree on output artifacts"),
+            }
+            holders.push(worker_id);
+        }
+        holders.sort();
+        Ok(agreed
+            .unwrap_or_default()
+            .into_iter()
+            .map(|claim| TaskOutputArtifact {
+                name: claim.name,
+                sha256: claim.sha256,
+                size_bytes: claim.size_bytes,
+                holder_worker_ids: holders.clone(),
+            })
+            .collect())
     }
 
     /// True when any tensor artifact of the task is served by peers only.
@@ -16172,6 +16242,137 @@ mod tests {
             ("settled", 0, held_total)
         );
         assert_eq!(billing, "hcode-billing-v3-failed-no-charge");
+        fixture.cleanup().await.ok();
+    }
+
+    /// A completed v1 result carrying output claims, as a Worker would report it.
+    fn result_with_claims(
+        task: &Task,
+        output: &[u8],
+        claims: Vec<hivemind_proto::OutputArtifactClaim>,
+    ) -> hivemind_proto::ManagedConsensusResult {
+        hivemind_proto::ManagedConsensusResult {
+            protocol_version: 1,
+            status: "completed".into(),
+            output: output.to_vec(),
+            usage_units: 30,
+            executed_ops: 30,
+            output_bytes: output.len() as u64,
+            runtime: "hcode".into(),
+            backend_id: hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.into(),
+            semantics_manifest_sha256:
+                hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_SEMANTICS_DIGEST.into(),
+            source_sha256: hivemind_managed_consensus::digest_hex(
+                task.task_source.as_deref().unwrap().as_bytes(),
+            ),
+            input_sha256: hivemind_managed_consensus::digest_hex(
+                task.torrent_source.as_deref().unwrap().as_bytes(),
+            ),
+            result_digest: hivemind_managed_consensus::digest_hex(output),
+            output_artifacts: claims,
+            ..hivemind_proto::ManagedConsensusResult::default()
+        }
+    }
+
+    /// Output artifacts come from the certified quorum only. Both certified replicas report
+    /// the same claims, so both Workers are listed as holders. A task without a certificate
+    /// has none, and replicas that disagree are an error rather than a guess.
+    #[tokio::test]
+    async fn output_artifacts_are_read_from_the_certified_quorum() {
+        let (p, fixture) = match pool("task_repository_output_artifacts").await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let repo = TaskRepository::new(p);
+        let (task, workers) = persisted_count_fixture(&repo, "output-artifacts").await;
+        assert!(
+            repo.task_output_artifacts(&task.task_id).await.unwrap().is_empty(),
+            "no certificate, no output artifacts"
+        );
+        let (attempt, assignments) = repo
+            .create_managed_consensus_attempt(&task, &workers, 3, 2, 120, "enforce")
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = |name: &str, hex: char| hivemind_proto::OutputArtifactClaim {
+            name: name.into(),
+            sha256: format!("sha256:{}", hex.to_string().repeat(64)),
+            size_bytes: 48,
+        };
+        let output = b"ok".to_vec();
+        let agreed = vec![claim("a", 'a'), claim("b", 'b')];
+        for (index, claims) in [(0, agreed.clone()), (1, agreed.clone())] {
+            let assignment = &assignments[index];
+            assert!(repo
+                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .await
+                .unwrap());
+            let result = result_with_claims(&task, &output, claims);
+            repo.record_managed_consensus_observation(
+                &task.task_id,
+                attempt.id,
+                &attempt.round_id,
+                &assignment.replica_id,
+                &assignment.worker_id,
+                true,
+                &hivemind_proto::managed_consensus_result_digest(&result),
+                output.len() as i64,
+                &result.encode_to_vec(),
+                30,
+                30,
+            )
+            .await
+            .unwrap();
+        }
+        let participants = [&assignments[0], &assignments[1]];
+        sqlx::query(
+            "INSERT INTO managed_consensus_certificates
+                (task_id, attempt_id, execution_id, round_id, protocol_version,
+                 request_digest, result_digest, output_bytes, quorum, matching_votes,
+                 participant_worker_ids, participant_replica_ids, certificate_digest)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, 2, 2, 2, $7, $8, $9)",
+        )
+        .bind(&task.task_id)
+        .bind(attempt.id)
+        .bind(&attempt.execution_id)
+        .bind(&attempt.round_id)
+        .bind(&attempt.request_digest)
+        .bind(format!("sha256:{}", "c".repeat(64)))
+        .bind(serde_json::json!(participants.iter().map(|a| &a.worker_id).collect::<Vec<_>>()))
+        .bind(serde_json::json!(participants.iter().map(|a| &a.replica_id).collect::<Vec<_>>()))
+        .bind(format!("sha256:{}", "d".repeat(64)))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let artifacts = repo.task_output_artifacts(&task.task_id).await.unwrap();
+        let mut expected_holders = vec![
+            assignments[0].worker_id.clone(),
+            assignments[1].worker_id.clone(),
+        ];
+        expected_holders.sort();
+        assert_eq!(
+            artifacts
+                .iter()
+                .map(|a| (a.name.as_str(), a.size_bytes))
+                .collect::<Vec<_>>(),
+            [("a", 48), ("b", 48)]
+        );
+        assert!(artifacts.iter().all(|a| a.holder_worker_ids == expected_holders));
+
+        // Persisted evidence that disagrees must surface as an error.
+        let other = result_with_claims(&task, &output, vec![claim("a", 'f')]);
+        sqlx::query(
+            "UPDATE managed_consensus_replicas SET result_json = $1
+             WHERE attempt_id = $2 AND replica_id = $3",
+        )
+        .bind(other.encode_to_vec())
+        .bind(attempt.id)
+        .bind(&assignments[1].replica_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert!(repo.task_output_artifacts(&task.task_id).await.is_err());
         fixture.cleanup().await.ok();
     }
 

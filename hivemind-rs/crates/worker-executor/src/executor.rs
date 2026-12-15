@@ -193,6 +193,34 @@ fn managed_receipt_json(
     JsonValue::Object(object).to_string()
 }
 
+/// Keeps each tensor a program saved on this Worker and returns the claims to
+/// report, sorted by name. A claim is only made for bytes that are stored and
+/// can be read back, so a Worker without an output store fails the task instead.
+fn store_saved_outputs(
+    saved: &[managed_function_runtime::SavedTensor],
+    store: Option<&crate::hcode_cache::ChunkCache>,
+) -> std::result::Result<Vec<hivemind_proto::OutputArtifactClaim>, String> {
+    if saved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = store.ok_or_else(|| {
+        "this Worker has no output store, so it cannot keep saved tensors".to_string()
+    })?;
+    let mut claims = Vec::with_capacity(saved.len());
+    for tensor in saved {
+        if !store.put(&tensor.sha256, &tensor.safetensors) {
+            return Err(format!("saved tensor {} could not be stored", tensor.name));
+        }
+        claims.push(hivemind_proto::OutputArtifactClaim {
+            name: tensor.name.clone(),
+            sha256: tensor.sha256.clone(),
+            size_bytes: tensor.safetensors.len() as u64,
+        });
+    }
+    claims.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(claims)
+}
+
 fn failed_managed_task_result(
     task: &Task,
     start: Instant,
@@ -217,6 +245,7 @@ fn failed_managed_task_result(
         metadata,
     );
     Ok(super::TaskResult {
+        saved_outputs: Vec::new(),
         task_id: task.task_id.clone(),
         success: false,
         output: None,
@@ -383,6 +412,22 @@ fn execute_managed_function_task_with_artifacts(
             );
         }
     };
+    let saved_outputs = match store_saved_outputs(
+        &execution.saved,
+        crate::hcode_cache::shared_output_store_from_env().as_deref(),
+    ) {
+        Ok(claims) => claims,
+        Err(message) => {
+            return failed_managed_task_result(
+                task,
+                start,
+                "artifact_error",
+                message,
+                Some(&execution.receipt),
+                managed_function_receipt_metadata(),
+            );
+        }
+    };
     let output = if execution.output.is_empty() {
         match render_output_bounded(&execution.value, max_output_bytes) {
             Ok(output) => output,
@@ -416,6 +461,7 @@ fn execute_managed_function_task_with_artifacts(
     );
 
     Ok(super::TaskResult {
+        saved_outputs: saved_outputs,
         task_id: task.task_id.clone(),
         success: true,
         output: Some(output),
@@ -541,6 +587,7 @@ fn execute_managed_dsl_task(
         },
     );
     Ok(super::TaskResult {
+        saved_outputs: Vec::new(),
         task_id: task.task_id.clone(),
         success: true,
         output: Some(output),
@@ -1272,6 +1319,7 @@ fn typed_managed_gpu_task_result(
     let encoded = serde_json::to_vec(&typed)?;
     let completed = typed.status == ManagedGpuStatus::Completed;
     Ok(super::TaskResult {
+        saved_outputs: Vec::new(),
         task_id: task.task_id.clone(),
         success: completed,
         output: completed.then(|| typed.output.clone()),
@@ -1297,6 +1345,7 @@ fn typed_managed_gpu_task_result(
 
 fn failed_managed_gpu_task(task: &Task, error: String) -> super::TaskResult {
     super::TaskResult {
+        saved_outputs: Vec::new(),
         task_id: task.task_id.clone(),
         success: false,
         output: None,
@@ -1453,6 +1502,7 @@ fn typed_task_result(task: &Task, typed: GeneralComputeResult) -> Result<super::
     let encoded = serde_json::to_vec(&typed)?;
     let completed = typed.status == ResultStatus::Completed;
     Ok(super::TaskResult {
+        saved_outputs: Vec::new(),
         task_id: task.task_id.clone(),
         success: completed,
         output: completed.then(|| typed.stdout.clone()),
@@ -1897,6 +1947,68 @@ async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
+
+    fn run_saving(source: &str) -> Vec<managed_function_runtime::SavedTensor> {
+        ManagedExecutor
+            .execute_json_input(
+                source,
+                ExecutionLimits::for_managed_function_budget(u64::MAX),
+                "null",
+            )
+            .unwrap()
+            .saved
+    }
+
+    #[test]
+    fn saved_tensors_are_stored_and_claimed_in_name_order() {
+        let saved = run_saving(
+            r#"save_tensor("b", tensor([2.0])); save_tensor("a", tensor([1, 2])); return 0;"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hcode_cache::ChunkCache::open(
+            dir.path(),
+            1 << 20,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let claims = store_saved_outputs(&saved, Some(&store)).unwrap();
+        assert_eq!(
+            claims.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        for claim in &claims {
+            let kept = saved.iter().find(|t| t.name == claim.name).unwrap();
+            assert_eq!(claim.sha256, kept.sha256);
+            assert_eq!(claim.size_bytes, kept.safetensors.len() as u64);
+            assert_eq!(
+                store.get(&claim.sha256, claim.size_bytes).as_deref(),
+                Some(kept.safetensors.as_slice()),
+                "a claimed output must be readable back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_without_an_output_store_refuses_to_claim_saved_tensors() {
+        let saved = run_saving(r#"save_tensor("a", tensor([1])); return 0;"#);
+        assert!(store_saved_outputs(&saved, None).is_err());
+        assert!(store_saved_outputs(&[], None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replicas_running_the_same_program_make_identical_claims() {
+        let source = r#"save_tensor("w", matmul(tensor([[1.0, 2.0]]), tensor([[3.0], [4.0]]))); return 0;"#;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hcode_cache::ChunkCache::open(
+            dir.path(),
+            1 << 20,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let first = store_saved_outputs(&run_saving(source), Some(&store)).unwrap();
+        let second = store_saved_outputs(&run_saving(source), Some(&store)).unwrap();
+        assert_eq!(first, second);
+    }
     use super::*;
     use chrono::Utc;
     use general_compute_runtime::managed_gpu::{

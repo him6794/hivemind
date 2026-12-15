@@ -1001,6 +1001,10 @@ pub struct TaskResult {
     /// GPU-v1 results never enter the legacy result-torrent route.
     #[serde(default)]
     pub managed_gpu_result_json: Option<Vec<u8>>,
+    /// Tensors the program kept with `save_tensor`, already stored on this
+    /// Worker. Sorted by name. Not part of the legacy result routes.
+    #[serde(skip)]
+    pub saved_outputs: Vec<hivemind_proto::OutputArtifactClaim>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

@@ -2081,6 +2081,7 @@ fn execute_response_from_result_for_runtime(
         managed_receipt_json,
         general_compute_result_json,
         managed_gpu_result_json,
+        saved_outputs,
         ..
     } = result;
     let has_typed_general_compute_result = general_compute_result_json.is_some();
@@ -2101,6 +2102,7 @@ fn execute_response_from_result_for_runtime(
         managed_receipt_json: managed_receipt_json.unwrap_or_default(),
         general_compute_result_json: general_compute_result_json.unwrap_or_default(),
         managed_gpu_result_json: managed_gpu_result_json.unwrap_or_default(),
+        output_artifacts: saved_outputs,
         managed_consensus_result: None,
         managed_consensus_result_digest: String::new(),
         replica_id: String::new(),
@@ -2338,6 +2340,7 @@ fn attach_managed_consensus_result(
                 .as_bytes(),
         ),
         result_digest: digest_hex(&output),
+        output_artifacts: response.output_artifacts.clone(),
     };
     response.managed_consensus_result_digest =
         hivemind_proto::managed_consensus_result_digest(&result);
@@ -2357,6 +2360,7 @@ fn failed_execute_response(message: &str, identity: &ExecuteTaskIdentity) -> Exe
         managed_receipt_json: String::new(),
         general_compute_result_json: Vec::new(),
         managed_gpu_result_json: Vec::new(),
+        output_artifacts: Vec::new(),
         managed_consensus_result: None,
         managed_consensus_result_digest: String::new(),
         replica_id: String::new(),
@@ -2580,6 +2584,42 @@ mod tests {
             .cached_consensus_result(&different_payload)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn output_claims_are_part_of_the_consensus_digest() {
+        let attach = |claims: Vec<hivemind_proto::OutputArtifactClaim>| {
+            let mut request = execute_request("hcode", "return 1;".into(), "{}".into(), 10);
+            request.consensus_round_id = "round".into();
+            request.replica_id = "replica".into();
+            request.consensus_protocol_version = 1;
+            let mut response = ExecuteTaskResponse {
+                success: true,
+                status_message: "0".into(),
+                output_artifacts: claims,
+                ..ExecuteTaskResponse::default()
+            };
+            attach_managed_consensus_result(
+                &mut response,
+                &request,
+                &managed_consensus_task("hcode"),
+            )
+            .unwrap();
+            response
+        };
+        let claim = |sha: &str| hivemind_proto::OutputArtifactClaim {
+            name: "w".into(),
+            sha256: format!("sha256:{sha:0>64}"),
+            size_bytes: 40,
+        };
+        let a = attach(vec![claim("a")]);
+        let same = attach(vec![claim("a")]);
+        let other = attach(vec![claim("b")]);
+        let none = attach(vec![]);
+        assert_eq!(a.managed_consensus_result_digest, same.managed_consensus_result_digest);
+        assert_ne!(a.managed_consensus_result_digest, other.managed_consensus_result_digest);
+        assert_ne!(a.managed_consensus_result_digest, none.managed_consensus_result_digest);
+        assert_eq!(a.managed_consensus_result.unwrap().output_artifacts, vec![claim("a")]);
     }
 
     #[test]
@@ -3841,6 +3881,7 @@ mod tests {
                 let result_json = executor_result.clone();
                 async move {
                     Ok(TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id,
                         success: true,
                         output: None,
@@ -5056,6 +5097,7 @@ mod tests {
 
     fn successful_task_result() -> TaskResult {
         TaskResult {
+            saved_outputs: Vec::new(),
             task_id: "worker-result".into(),
             success: true,
             output: Some("42".into()),
@@ -5118,6 +5160,7 @@ mod tests {
                         }
                     }
                     Ok(crate::TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id.clone(),
                         success: false,
                         output: None,

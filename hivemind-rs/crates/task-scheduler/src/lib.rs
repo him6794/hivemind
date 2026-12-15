@@ -87,6 +87,13 @@ impl TaskScheduler {
         self.repo.managed_consensus_attempt_for_task(task_id).await
     }
 
+    pub async fn task_output_artifacts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<task_repository::TaskOutputArtifact>> {
+        self.repo.task_output_artifacts(task_id).await
+    }
+
     pub async fn managed_consensus_policy(
         &self,
         task_id: &str,

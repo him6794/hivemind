@@ -281,6 +281,45 @@ pub fn shared_cache_from_env() -> Option<std::sync::Arc<ChunkCache>> {
         .clone()
 }
 
+pub const OUTPUT_DIR_ENV: &str = "HIVEMIND_HCODE_OUTPUT_DIR";
+pub const OUTPUT_MB_ENV: &str = "HIVEMIND_HCODE_OUTPUT_MB";
+pub const OUTPUT_TTL_ENV: &str = "HIVEMIND_HCODE_OUTPUT_TTL_SECS";
+const DEFAULT_OUTPUT_MB: u64 = 1024;
+const DEFAULT_OUTPUT_TTL_SECS: u64 = 24 * 3600;
+
+/// Where this Worker keeps the tensors its hcode programs saved, so peers can
+/// read them later. It is separate from the download cache so a burst of
+/// downloads cannot evict an output another task still needs. Opt-in with
+/// `HIVEMIND_HCODE_OUTPUT_DIR`; without it a program that saves a tensor fails
+/// rather than claim bytes this Worker cannot serve.
+pub fn shared_output_store_from_env() -> Option<std::sync::Arc<ChunkCache>> {
+    static STORE: std::sync::OnceLock<Option<std::sync::Arc<ChunkCache>>> =
+        std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let dir = std::env::var(OUTPUT_DIR_ENV)
+                .ok()
+                .filter(|dir| !dir.trim().is_empty())?;
+            let number = |name: &str, default: u64| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(default)
+            };
+            let capacity = number(OUTPUT_MB_ENV, DEFAULT_OUTPUT_MB).saturating_mul(1024 * 1024);
+            let ttl = Duration::from_secs(number(OUTPUT_TTL_ENV, DEFAULT_OUTPUT_TTL_SECS));
+            match ChunkCache::open(&dir, capacity, ttl) {
+                Ok(store) => Some(std::sync::Arc::new(store)),
+                Err(error) => {
+                    tracing::warn!(%error, "hcode output store is disabled");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
 /// Accepts only `sha256:<64 hex>` and returns the bare hex, so a digest can never
 /// escape the cache directory through its file name.
 fn key_for(sha256: &str) -> Option<String> {

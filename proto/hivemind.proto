@@ -668,6 +668,15 @@ message ExecuteTaskRequest {
     bool p2p_artifacts = 22;
 }
 
+// One tensor an hcode program kept with save_tensor. It is a claim by the
+// Worker: Nodepool accepts it only when a quorum of replicas reports the same
+// name, digest and size, because the claims are part of the consensus digest.
+message OutputArtifactClaim {
+    string name = 1;
+    string sha256 = 2; // sha256:<64 hex> of the canonical safetensors bytes
+    uint64 size_bytes = 3;
+}
+
 message ManagedConsensusResult {
     uint32 protocol_version = 1;
     string status = 2;
@@ -682,6 +691,7 @@ message ManagedConsensusResult {
     string source_sha256 = 11;
     string input_sha256 = 12;
     string result_digest = 13;
+    repeated OutputArtifactClaim output_artifacts = 14; // sorted by name
 }
 
 message ManagedConsensusSummary {
@@ -718,6 +728,7 @@ message ExecuteTaskResponse {
     string consensus_round_id = 16;
     uint32 consensus_protocol_version = 17;
     ExecutionObservation execution_observation = 18;
+    repeated OutputArtifactClaim output_artifacts = 19; // kept tensors; also in the consensus result
 }
 
 // Nodepool -> Worker: authenticated, attempt-bound general-compute artifact

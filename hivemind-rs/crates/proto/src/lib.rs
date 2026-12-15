@@ -214,6 +214,60 @@ pub fn validate_managed_consensus_response(
     if result.output_bytes != result.output.len() as u64 {
         return Err("managed consensus result output length does not match payload");
     }
+    validate_output_artifact_claims(&result.output_artifacts)?;
+    if response.output_artifacts != result.output_artifacts {
+        return Err("response output artifacts differ from the consensus result");
+    }
+    if result.status != "completed" && !result.output_artifacts.is_empty() {
+        return Err("only a completed result may keep output artifacts");
+    }
+    Ok(())
+}
+
+/// Most tensors one execution may keep. Matches `MAX_SAVED_TENSORS` in hcode.
+pub const OUTPUT_ARTIFACT_MAX_COUNT: usize = 4;
+/// Most bytes all kept tensors of one execution may hold together.
+pub const OUTPUT_ARTIFACT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Validate Worker claims about kept tensors: bounded, sorted, unique, and
+/// well formed. This checks shape only; whether the bytes exist is proven by
+/// reading them, not by this check.
+pub fn validate_output_artifact_claims(
+    claims: &[OutputArtifactClaim],
+) -> Result<(), &'static str> {
+    if claims.len() > OUTPUT_ARTIFACT_MAX_COUNT {
+        return Err("too many output artifacts");
+    }
+    let mut total = 0u64;
+    let mut previous: Option<&str> = None;
+    for claim in claims {
+        let name_ok = !claim.name.is_empty()
+            && claim.name.len() <= 64
+            && claim
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !name_ok {
+            return Err("output artifact name is invalid");
+        }
+        if previous.is_some_and(|prev| prev >= claim.name.as_str()) {
+            return Err("output artifacts must be sorted by unique name");
+        }
+        previous = Some(&claim.name);
+        let digest_ok = claim.sha256.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if !digest_ok {
+            return Err("output artifact digest is invalid");
+        }
+        if claim.size_bytes == 0 {
+            return Err("output artifact size is invalid");
+        }
+        total = total.saturating_add(claim.size_bytes);
+    }
+    if total > OUTPUT_ARTIFACT_MAX_TOTAL_BYTES {
+        return Err("output artifacts exceed the size limit");
+    }
     Ok(())
 }
 
@@ -1419,5 +1473,38 @@ mod tests {
             )),
         };
         assert!(validate_worker_session_client_frame(&oversized).is_err());
+    }
+
+    use crate::{
+        validate_output_artifact_claims, OutputArtifactClaim, OUTPUT_ARTIFACT_MAX_TOTAL_BYTES,
+    };
+
+    fn claim(name: &str, hex: char, size: u64) -> OutputArtifactClaim {
+        OutputArtifactClaim {
+            name: name.into(),
+            sha256: format!("sha256:{}", hex.to_string().repeat(64)),
+            size_bytes: size,
+        }
+    }
+
+    #[test]
+    fn output_artifact_claims_are_bounded_sorted_and_well_formed() {
+        assert!(validate_output_artifact_claims(&[]).is_ok());
+        assert!(validate_output_artifact_claims(&[claim("a", 'a', 8), claim("b", 'b', 8)]).is_ok());
+        for bad in [
+            vec![claim("b", 'a', 8), claim("a", 'a', 8)],
+            vec![claim("a", 'a', 8), claim("a", 'b', 8)],
+            vec![claim("A", 'a', 8)],
+            vec![claim("", 'a', 8)],
+            vec![claim("a", 'a', 0)],
+            vec![claim("a", 'g', 8)],
+            vec![claim("a", 'a', OUTPUT_ARTIFACT_MAX_TOTAL_BYTES + 1)],
+            (0..5).map(|i| claim(&format!("t{i}"), 'a', 8)).collect(),
+        ] {
+            assert!(validate_output_artifact_claims(&bad).is_err(), "{bad:?}");
+        }
+        let mut short = claim("a", 'a', 8);
+        short.sha256 = "sha256:abc".into();
+        assert!(validate_output_artifact_claims(&[short]).is_err());
     }
 }

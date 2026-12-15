@@ -83,6 +83,7 @@ async fn changing_sharing_to_busy_does_not_cancel_a_running_task() {
                         "availability changes never cancel work"
                     );
                     Ok(TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id,
                         success: true,
                         output: Some("finished".into()),
@@ -131,6 +132,7 @@ async fn idle_sharing_refuses_new_executor_attempt_before_starting_its_runner() 
             calls.fetch_add(1, Ordering::SeqCst);
             async move {
                 Ok(TaskResult {
+                    saved_outputs: Vec::new(),
                     task_id: task.task_id,
                     success: true,
                     output: Some("finished".into()),
@@ -463,6 +465,7 @@ async fn dropped_execute_future_keeps_supervisor_cleanup_alive() {
                         .expect("supervisor retains cancellation sender");
                 }
                 Ok(TaskResult {
+                    saved_outputs: Vec::new(),
                     task_id: task.task_id,
                     success: false,
                     output: None,
@@ -535,6 +538,7 @@ async fn concurrent_duplicate_execution_waits_for_the_original_result() {
                         release.notified().await;
                     }
                     Ok(TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id,
                         success: true,
                         output: Some("deduplicated".into()),
@@ -610,6 +614,7 @@ async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
                     started.wait().await;
                     release.notified().await;
                     Ok(TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id,
                         success: true,
                         output: Some(format!("attempt-{index}")),
@@ -708,6 +713,7 @@ async fn concurrency_limit_caps_parallel_tasks_and_allows_joining_same_attempt()
                 }
                 release.notified().await;
                 Ok(TaskResult {
+                    saved_outputs: Vec::new(),
                     task_id: task.task_id,
                     success: true,
                     output: Some("ok".into()),
@@ -794,6 +800,7 @@ async fn memory_and_vram_admission_rejects_oversized_tasks_and_admits_fitting_on
         HivemindConfig::default(),
         |task, _cancellation| async move {
             Ok(TaskResult {
+                saved_outputs: Vec::new(),
                 task_id: task.task_id,
                 success: true,
                 output: Some("ok".into()),
