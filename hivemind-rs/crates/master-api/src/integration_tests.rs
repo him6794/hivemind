@@ -639,6 +639,7 @@ async fn master_http_artifact_chunk_proxy_persists_a_manifest_bound_source() {
             0,
             0,
             0,
+            false,
         )
         .await
         .unwrap();
@@ -868,6 +869,7 @@ async fn master_http_managed_gpu_result_returns_typed_json_without_legacy_torren
             0,
             0,
             0,
+            false,
         )
         .await
         .unwrap();

@@ -2869,6 +2869,20 @@ impl GrpcMasterNodeService {
                 status_message: "hcode requires managed consensus".into(),
             }));
         }
+        if req.p2p_artifacts {
+            let has_artifacts = runtime == "hcode"
+                && general_compute_runtime::hcode_artifacts::parse_input(&req.torrent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|inputs| !inputs.artifacts.is_empty());
+            if !has_artifacts {
+                return Ok(Response::new(UploadTaskResponse {
+                    success: false,
+                    status_message: "p2p_artifacts requires an hcode task with tensor artifacts"
+                        .into(),
+                }));
+            }
+        }
         let explicit_consensus_policy = req.managed_consensus_version > 0
             || req.managed_replica_count > 0
             || req.managed_quorum > 0;
@@ -3099,8 +3113,30 @@ impl GrpcMasterNodeService {
             last_update: chrono::Utc::now(),
             completed_at: None,
         };
+        let p2p_artifacts = req.p2p_artifacts;
         match self.state.scheduler.create_task(&task).await {
             Ok(t) => {
+                if p2p_artifacts {
+                    // The artifacts cannot be complete before upload, so the task
+                    // cannot dispatch between create and this switch.
+                    let marked = self
+                        .state
+                        .scheduler
+                        .set_hcode_artifact_transport(&t.task_id, true)
+                        .await;
+                    if !matches!(marked, Ok(rows) if rows > 0) {
+                        tracing::error!(task_id = %t.task_id, "failed to select p2p artifact transport");
+                        let _ = self
+                            .state
+                            .scheduler
+                            .fail_task(&t.task_id, "p2p artifact transport could not be selected")
+                            .await;
+                        return Ok(Response::new(UploadTaskResponse {
+                            success: false,
+                            status_message: "p2p artifact transport could not be selected".into(),
+                        }));
+                    }
+                }
                 if consensus_requested {
                     if let Err(error) = self
                         .state
@@ -6929,6 +6965,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -6972,6 +7009,7 @@ pub(crate) mod tests {
                     managed_consensus_version: 0,
                     managed_replica_count: 0,
                     managed_quorum: 0,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()
@@ -8966,6 +9004,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9052,6 +9091,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9120,6 +9160,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9188,6 +9229,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9244,6 +9286,7 @@ pub(crate) mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9317,6 +9360,7 @@ pub(crate) mod tests {
                     managed_consensus_version: 0,
                     managed_replica_count: 0,
                     managed_quorum: 0,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()

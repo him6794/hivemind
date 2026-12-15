@@ -143,6 +143,9 @@ pub struct CreateTaskBody {
     pub managed_replica_count: Option<u32>,
     #[serde(default)]
     pub managed_quorum: Option<u32>,
+    /// hcode only. Serve tensor artifacts from registered peer sources.
+    #[serde(default)]
+    pub p2p_artifacts: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2084,6 +2087,7 @@ async fn create_task_from_submission(
             body.managed_consensus_version.unwrap_or(0),
             body.managed_replica_count.unwrap_or(0),
             body.managed_quorum.unwrap_or(0),
+            body.p2p_artifacts.unwrap_or(false),
         )
         .await
     {
@@ -3588,6 +3592,7 @@ mod tests {
             managed_consensus_version: None,
             managed_replica_count: None,
             managed_quorum: None,
+            p2p_artifacts: None,
         }
     }
 

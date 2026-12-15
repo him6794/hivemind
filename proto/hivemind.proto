@@ -384,6 +384,9 @@ message UploadTaskRequest {
     uint32 managed_consensus_version = 16;
     uint32 managed_replica_count = 17;
     uint32 managed_quorum = 18;
+    // hcode only: tensor artifacts are served by registered peer sources and the
+    // task waits for a live probed source instead of reading Nodepool bytes.
+    bool p2p_artifacts = 19;
 }
 
 message UploadTaskResponse {

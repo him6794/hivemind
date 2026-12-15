@@ -477,6 +477,7 @@ impl GrpcClient {
         managed_consensus_version: u32,
         managed_replica_count: u32,
         managed_quorum: u32,
+        p2p_artifacts: bool,
     ) -> Result<UploadTaskResponse, tonic::Status> {
         let task_id = task_id.to_string();
         let torrent = torrent.to_string();
@@ -511,6 +512,7 @@ impl GrpcClient {
                     managed_consensus_version,
                     managed_replica_count,
                     managed_quorum,
+                    p2p_artifacts,
                 }))
                 .await
                 .map(|r| r.into_inner())

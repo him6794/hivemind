@@ -48,6 +48,11 @@ impl TaskScheduler {
         self.repo.create(task).await
     }
 
+    /// Marks the task's tensor artifacts p2p-only; see `TaskRepository`.
+    pub async fn set_hcode_artifact_transport(&self, task_id: &str, p2p: bool) -> Result<u64> {
+        self.repo.set_hcode_artifact_transport(task_id, p2p).await
+    }
+
     pub async fn get_task(&self, task_id: &str) -> Result<Option<Task>> {
         self.repo.find_by_task_id(task_id).await
     }

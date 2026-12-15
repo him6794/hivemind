@@ -319,6 +319,7 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str) -> UploadTaskRequest {
         managed_consensus_version: 0,
         managed_replica_count: replicas,
         managed_quorum: majority(u16::try_from(replicas).unwrap_or(0)),
+        p2p_artifacts: false,
     }
 }
 
