@@ -14,7 +14,15 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from hivemind_sdk import Client, HivemindError, write_results_csv  # noqa: E402
+from hivemind_sdk import (  # noqa: E402
+    AuthError,
+    Client,
+    ConflictError,
+    HivemindError,
+    NotFoundError,
+    WaitTimeout,
+    write_results_csv,
+)
 
 
 class FakeMaster:
@@ -235,6 +243,52 @@ class SdkTests(unittest.TestCase):
             self.client.claim_allowance()
         self.assertEqual(raised.exception.status, 409)
         self.assertIn("already claimed", raised.exception.message)
+
+    def test_login_returns_a_client_holding_the_issued_token(self):
+        self.master.answer("POST", "/api/login", 200, {"success": True, "message": "ok", "token": "issued"})
+        client = Client.login(self.master.base, "alice", "pw")
+        self.assertEqual(self.master.requests[-1]["body"], {"username": "alice", "password": "pw"})
+        self.master.answer("GET", "/api/jobs", 200, {"success": True, "jobs": []})
+        client.jobs()
+        self.assertEqual(self.master.requests[-1]["headers"]["Authorization"], "Bearer issued")
+        self.assertNotIn("pw", repr(client))
+
+    def test_a_refused_login_raises_an_auth_error(self):
+        self.master.answer("POST", "/api/login", 401, {"success": False, "message": "bad credentials"})
+        with self.assertRaises(AuthError) as raised:
+            Client.login(self.master.base, "alice", "wrong")
+        self.assertEqual(raised.exception.status, 401)
+
+    def test_errors_are_typed_by_status_and_stay_hivemind_errors(self):
+        self.master.answer("POST", "/api/tasks/t1/stop", 409, {"success": False, "message": "finished"})
+        with self.assertRaises(ConflictError):
+            self.client.cancel_task("t1")
+        self.master.answer("GET", "/api/jobs/j9", 404, {"message": "no job"})
+        with self.assertRaises(NotFoundError):
+            self.client.job("j9")
+
+    def test_wait_for_task_polls_to_a_final_state(self):
+        self.master.answer_sequence(
+            "GET",
+            "/api/tasks",
+            (200, {"tasks": [{"task_id": "t1", "status": "RUNNING"}]}),
+            (200, {"tasks": [{"task_id": "t1", "status": "COMPLETED"}]}),
+        )
+        sleeps = []
+        client = Client(self.master.base, "t", sleep=sleeps.append)
+        task = client.wait_for_task("t1", poll_seconds=3)
+        self.assertEqual(task["status"], "COMPLETED")
+        self.assertEqual(sleeps, [3])
+
+    def test_wait_for_task_times_out_and_reports_a_missing_task(self):
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": [{"task_id": "t1", "status": "QUEUED"}]})
+        ticks = iter([0.0, 1.0, 100.0])
+        client = Client(self.master.base, "t", sleep=lambda _s: None, clock=lambda: next(ticks))
+        with self.assertRaises(WaitTimeout):
+            client.wait_for_task("t1", timeout_seconds=10)
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": []})
+        with self.assertRaises(NotFoundError):
+            self.client.wait_for_task("t1")
 
     def test_a_job_name_and_item_ids_are_escaped_in_the_path(self):
         self.master.answer("POST", "/api/jobs/a%2Fb/cancel", 200, {"success": True})

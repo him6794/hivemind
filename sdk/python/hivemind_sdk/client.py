@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 TOKEN_ENV = "HIVEMIND_TOKEN"
 TERMINAL_JOB_STATES = ("completed", "cancelled")
+TERMINAL_TASK_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT")
 _RESOURCE_FIELDS = (
     "cpu_score",
     "gpu_score",
@@ -35,6 +36,39 @@ class HivemindError(Exception):
         super().__init__(f"{status}: {message}" if status else message)
         self.status = status
         self.message = message
+
+
+class AuthError(HivemindError):
+    """The token or the sign-in was refused (HTTP 401 or 403)."""
+
+
+class NotFoundError(HivemindError):
+    """The task, job or token does not exist for this account (HTTP 404)."""
+
+
+class BudgetError(HivemindError):
+    """The cap or the balance cannot cover the request (HTTP 402)."""
+
+
+class ConflictError(HivemindError):
+    """The request conflicts with the item's current state (HTTP 409)."""
+
+
+class WaitTimeout(HivemindError):
+    """A wait ended before the item reached a final state. The item itself is unchanged."""
+
+
+_ERROR_BY_STATUS = {
+    401: AuthError,
+    403: AuthError,
+    404: NotFoundError,
+    402: BudgetError,
+    409: ConflictError,
+}
+
+
+def _error_for(status: int, message: str) -> HivemindError:
+    return _ERROR_BY_STATUS.get(status, HivemindError)(status, message)
 
 
 def _decode(raw: bytes) -> Any:
@@ -79,6 +113,32 @@ class Client:
     def __repr__(self) -> str:
         return f"Client({self._base!r}, token=***)"
 
+    @classmethod
+    def login(cls, base_url: str, username: str, password: str, *, timeout: float = 30.0, **kwargs: Any) -> "Client":
+        """Signs in with an account and returns a client that holds the sign-in token.
+
+        The password is sent once to the Master's login route and is not kept.
+        """
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/api/login",
+            data=json.dumps({"username": username, "password": password}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = _decode(response.read())
+        except urllib.error.HTTPError as error:
+            payload = _decode(error.read())
+            message = payload.get("message") if isinstance(payload, dict) else None
+            raise _error_for(error.code, str(message or error.reason or "sign-in failed")) from None
+        except OSError as error:
+            raise HivemindError(0, f"could not reach {base_url}: {error.__class__.__name__}") from None
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if not token:
+            raise AuthError(401, str((payload or {}).get("message") or "sign-in failed"))
+        return cls(base_url, token, timeout=timeout, **kwargs)
+
     def _request(
         self,
         method: str,
@@ -110,7 +170,7 @@ class Client:
                     message = err_obj.get("message")
                 if not message:
                     message = payload.get("message")
-            raise HivemindError(error.code, str(message or error.reason or "request failed")) from None
+            raise _error_for(error.code, str(message or error.reason or "request failed")) from None
         except OSError as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
 
@@ -165,6 +225,34 @@ class Client:
             if task.get("task_id") == task_id:
                 return task
         return None
+
+    def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        """Asks for one task to stop. A task that already finished raises `ConflictError`."""
+        return self._request("POST", f"/api/tasks/{_path_id(task_id)}/stop")
+
+    def wait_for_task(
+        self,
+        task_id: str,
+        *,
+        poll_seconds: float = 2.0,
+        timeout_seconds: float = 3600.0,
+    ) -> Dict[str, Any]:
+        """Polls until the task reaches a final state and returns its record.
+
+        Raises `NotFoundError` when the account has no such task, and `WaitTimeout` when the time runs out.
+        """
+        deadline = self._clock() + timeout_seconds
+        while True:
+            task = self.task(task_id)
+            if task is None:
+                raise NotFoundError(404, f"no task {task_id}")
+            if str(task.get("status", "")).upper() in TERMINAL_TASK_STATES:
+                return task
+            if self._clock() >= deadline:
+                raise WaitTimeout(
+                    0, f"task {task_id} is still {task.get('status')} after {timeout_seconds:g} seconds"
+                )
+            self._sleep(poll_seconds)
 
     def task_log(self, task_id: str) -> str:
         """All of the task's output."""
@@ -250,7 +338,7 @@ class Client:
             if job.get("state") in TERMINAL_JOB_STATES:
                 return job
             if self._clock() >= deadline:
-                raise HivemindError(
+                raise WaitTimeout(
                     0,
                     f"job {job_id} is still {job.get('state')} after {timeout_seconds:g} seconds",
                 )
