@@ -35,7 +35,8 @@
 - [ ] P2P-only 派工閘門與傳輸模式：派工只接受已探測來源，來源失效時不回退為 Nodepool 位元組。
   - 已完成（`b03e143c`）：`general_compute_artifacts.transport_mode`（`central`／`p2p`）與 `find_pending`／`hcode_artifacts_ready` 閘門；p2p 任務只在有未過期、未撤銷且已探測的來源時可派工，來源失效即回到等待，不讀 Nodepool 位元組。傳輸模式只能在派工前設定。真 PostgreSQL 測試涵蓋無來源、僅登錄、探測通過、探測過期、來源撤銷與派工後不可切換。
   - 已完成（`928def5a`）：`UploadTaskRequest.p2p_artifacts` 與 Master `POST /api/tasks` 的 `p2p_artifacts`；Nodepool 拒絕沒有 hcode tensor artifacts 的 p2p 請求，建立後切換傳輸模式，失敗則將任務標記為失敗。
-  - 未完成：CLI 尚無旗標（需要 CLI 自己託管並登錄來源，見下一項）；Worker 端仍走原下載路徑，尚未改為依租約向來源直接下載。
+  - 已完成：Dispatcher 依傳輸模式設定 `ExecuteTaskRequest.p2p_artifacts`；Worker 對 p2p 任務只使用 `hcode_p2p::download_artifact`，沒有 Nodepool 位元組退路，無可用來源時該次嘗試失敗。測試涵蓋「從 peer 取得並執行」與「無來源時失敗且不呼叫 Nodepool 下載」。
+  - 未完成：CLI 尚無旗標（需要 CLI 自己託管並登錄來源，見下一項）；跨主機 overlay 的實測尚未做。
 - [ ] Master／CLI 受控提供來源，Worker 依任務租約直接下載與驗證，不經 Nodepool 搬運大檔。
 - [ ] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
 - [ ] 連線重用、部分下載恢復與 cancellation；有限重試，不得退回未授權來源。
