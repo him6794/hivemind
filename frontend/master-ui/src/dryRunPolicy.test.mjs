@@ -30,7 +30,7 @@ const quoteAnswer = {
     required_max_cpt: 82,
   },
   error: null,
-  semantics_manifest_sha256: '4740939e9ad6dbd2dd0de54c090e63776d114f192bcfd852f0bcd49df7335b5e',
+  semantics_manifest_sha256: '0c31a33e7e7325593a3619f569f15d1b1e5f9cc2b6cd162376de697421ccff02',
 };
 
 test('the request carries the source and the input the way a submit does', () => {

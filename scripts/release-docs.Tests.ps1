@@ -118,7 +118,7 @@ $hcodeTutorial = Get-Content -LiteralPath $hcodeTutorialPath -Raw -Encoding UTF8
 Assert-Contains -DocumentName "docs/HCODE_RUNTIME.md" -DocumentText $hcodeRuntime -ExpectedValues @(
     'hcode-semantics.json',
     'managed-function-v0-semantics.json',
-    '4740939e9ad6dbd2dd0de54c090e63776d114f192bcfd852f0bcd49df7335b5e',
+    '0c31a33e7e7325593a3619f569f15d1b1e5f9cc2b6cd162376de697421ccff02',
     'Coordinated upgrade',
     'hard wire rename',
     'hcode-tutorial.zh-TW.md'
