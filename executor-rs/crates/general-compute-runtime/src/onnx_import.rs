@@ -985,12 +985,10 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
     })
 }
 
+/// Builds real ONNX bytes for tests here and in the lowering module.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A small protobuf encoder, so the tests build real ONNX bytes.
-    fn varint(mut value: u64, out: &mut Vec<u8>) {
+pub(crate) mod fixtures {
+    pub(crate) fn varint(mut value: u64, out: &mut Vec<u8>) {
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
@@ -1001,24 +999,24 @@ mod tests {
             out.push(byte | 0x80);
         }
     }
-    fn field_varint(field: u32, value: u64) -> Vec<u8> {
+    pub(crate) fn field_varint(field: u32, value: u64) -> Vec<u8> {
         let mut out = Vec::new();
         varint(u64::from(field) << 3, &mut out);
         varint(value, &mut out);
         out
     }
-    fn field_bytes(field: u32, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn field_bytes(field: u32, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         varint((u64::from(field) << 3) | 2, &mut out);
         varint(data.len() as u64, &mut out);
         out.extend_from_slice(data);
         out
     }
-    fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
         parts.concat()
     }
 
-    fn value_info(name: &str, dims: &[Option<u64>]) -> Vec<u8> {
+    pub(crate) fn value_info(name: &str, dims: &[Option<u64>]) -> Vec<u8> {
         let dims_msg: Vec<u8> = dims
             .iter()
             .flat_map(|dim| match dim {
@@ -1030,12 +1028,12 @@ mod tests {
         let type_proto = field_bytes(1, &tensor);
         cat(&[field_bytes(1, name.as_bytes()), field_bytes(2, &type_proto)])
     }
-    fn fixed(name: &str, dims: &[u64]) -> Vec<u8> {
+    pub(crate) fn fixed(name: &str, dims: &[u64]) -> Vec<u8> {
         let dims: Vec<Option<u64>> = dims.iter().map(|d| Some(*d)).collect();
         value_info(name, &dims)
     }
 
-    fn float_init(name: &str, dims: &[u64], values: &[f32]) -> Vec<u8> {
+    pub(crate) fn float_init(name: &str, dims: &[u64], values: &[f32]) -> Vec<u8> {
         let mut parts: Vec<Vec<u8>> = dims.iter().map(|d| field_varint(1, *d)).collect();
         parts.push(field_varint(2, 1));
         parts.push(field_bytes(8, name.as_bytes()));
@@ -1043,7 +1041,7 @@ mod tests {
         parts.push(field_bytes(9, &raw));
         cat(&parts)
     }
-    fn int_init(name: &str, values: &[i64]) -> Vec<u8> {
+    pub(crate) fn int_init(name: &str, values: &[i64]) -> Vec<u8> {
         let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         cat(&[
             field_varint(1, values.len() as u64),
@@ -1053,24 +1051,24 @@ mod tests {
         ])
     }
 
-    fn node(op: &str, inputs: &[&str], output: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn node(op: &str, inputs: &[&str], output: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
         let mut parts: Vec<Vec<u8>> = inputs.iter().map(|i| field_bytes(1, i.as_bytes())).collect();
         parts.push(field_bytes(2, output.as_bytes()));
         parts.push(field_bytes(4, op.as_bytes()));
         parts.extend(attrs.iter().map(|a| field_bytes(5, a)));
         cat(&parts)
     }
-    fn attr_int(name: &str, value: i64) -> Vec<u8> {
+    pub(crate) fn attr_int(name: &str, value: i64) -> Vec<u8> {
         cat(&[field_bytes(1, name.as_bytes()), field_varint(3, value as u64), field_varint(20, 2)])
     }
-    fn attr_ints(name: &str, values: &[i64]) -> Vec<u8> {
+    pub(crate) fn attr_ints(name: &str, values: &[i64]) -> Vec<u8> {
         let mut parts = vec![field_bytes(1, name.as_bytes())];
         parts.extend(values.iter().map(|v| field_varint(8, *v as u64)));
         parts.push(field_varint(20, 7));
         cat(&parts)
     }
 
-    fn model(opsets: &[(&str, i64)], nodes: Vec<Vec<u8>>, inits: Vec<Vec<u8>>, ins: Vec<Vec<u8>>, outs: Vec<Vec<u8>>) -> Vec<u8> {
+    pub(crate) fn model(opsets: &[(&str, i64)], nodes: Vec<Vec<u8>>, inits: Vec<Vec<u8>>, ins: Vec<Vec<u8>>, outs: Vec<Vec<u8>>) -> Vec<u8> {
         let mut graph: Vec<Vec<u8>> = nodes.iter().map(|n| field_bytes(1, n)).collect();
         graph.extend(inits.iter().map(|t| field_bytes(5, t)));
         graph.extend(ins.iter().map(|i| field_bytes(11, i)));
@@ -1082,6 +1080,13 @@ mod tests {
         parts.push(field_bytes(7, &cat(&graph)));
         cat(&parts)
     }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
 
     /// y = relu(x[2,3] @ w[3,4] + b[4]) as Gemm then Relu, then Softmax.
     fn mlp() -> Vec<u8> {

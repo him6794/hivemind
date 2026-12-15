@@ -21,6 +21,7 @@ pub mod monte_carlo;
 pub mod numeric;
 pub mod ode;
 pub mod onnx;
+pub mod onnx_hcode;
 pub mod onnx_import;
 pub mod production;
 pub mod reference;

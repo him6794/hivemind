@@ -69,7 +69,10 @@
   - `executor-rs/crates/general-compute-runtime/src/onnx_import.rs`：不依賴外部套件、不遞迴且全程檢查邊界的 protobuf 讀取器；只接受預設算子域、opset 13–21、靜態 float32 形狀；14 個白名單算子（Add、Concat、Exp、Gelu、Gemm、Identity、Log、MatMul、Mul、Relu、Reshape、Softmax、Tanh、Transpose），各自限定屬性（Gemm 的 alpha／beta 必須為 1、Reshape 目標形狀必須是常數且不含 0）。
   - 明確拒絕（附原因）：自訂算子域與 opset、模型內函式、子圖與 tensor 屬性、外部資料、稀疏 initializer、非 float32 資料（Reshape 的形狀常數除外）、動態形狀、超過 6 維、超過 4096 個節點、單一張量超過 64 MiB、中間張量合計超過 256 MiB、未定義或重複的值、宣告輸出與推論形狀不符。
   - 回傳依相依順序排列的節點、各節點推論形狀、initializer 位元組、參數與中間張量位元組數及矩陣乘加次數估計，供之後計價與執行使用。
-  - 未完成：匯入結果尚未對接 hcode 的執行入口（只驗證與描述，不執行）；浮點輸出是否與參考實作逐位一致還沒有逐算子的對照測試。
+  - 已完成：`onnx_hcode.rs` 把匯入結果降成 hcode 程式加 safetensors 權重包（單一輸入、單一輸出）。hcode 沒有的核心一律拒絕並附原因：張量的 Exp／Log／Tanh、非最後一軸的 Softmax、非第 0 軸的 Concat、非二維的 Transpose、erf 形式的 Gelu（只有 `approximate="tanh"` 有核心），以及偏置列以外的廣播；偏置列最多展開 256 列。
+  - 驗證：在真實的 hcode runtime 上執行降級後的程式，與獨立的純 Rust f64 參考計算比對（相對誤差 1e-9）：Gemm（含 transB 與偏置廣播）加 Relu 加 Softmax，以及 MatMul、Add、Gelu、Transpose、Reshape、Concat；同一份程式與權重重複執行得到相同輸出；輸入形狀錯誤時在 runtime 內失敗。
+  - 語意注意：程式以 hcode 的決定性 f64 計算，結果是該模型的 hcode 語意，不保證與其他 runtime 逐位一致；權重 f32 先轉 f64。
+  - 未完成：Nodepool／CLI 尚無「提交 ONNX」的入口（需要把程式與權重包當 hcode 任務與 artifact 提交）；定價用的資源估計還沒接到計價。
 - [ ] GPU 模型執行路徑：定義數值及驗證契約後接入，不直接套用 CPU 逐位一致的假設。
 - [ ] 若採用專用數學驗證，先建立 Nodepool 權威驗證、輸出承諾和挑戰契約。既有 deterministic Freivalds 診斷不得直接升格為安全證明。
 
