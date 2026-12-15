@@ -33,6 +33,8 @@
 - [x] 逐次 live read lease 與宿主共用來源讀取服務；租約綁定當前副本、來源代際與 immutable chunk。
 - [x] 派工前來源可用性探測與 Worker 來源查詢：探測由 Nodepool 抽樣並驗證完整 manifest chunk；只有目前已指派的 Worker 能查到有效期內的來源觀察。
 - [ ] P2P-only 派工閘門與傳輸模式：派工只接受已探測來源，來源失效時不回退為 Nodepool 位元組。
+  - 已完成（`b03e143c`）：`general_compute_artifacts.transport_mode`（`central`／`p2p`）與 `find_pending`／`hcode_artifacts_ready` 閘門；p2p 任務只在有未過期、未撤銷且已探測的來源時可派工，來源失效即回到等待，不讀 Nodepool 位元組。傳輸模式只能在派工前設定。真 PostgreSQL 測試涵蓋無來源、僅登錄、探測通過、探測過期、來源撤銷與派工後不可切換。
+  - 未完成：提交端（Master／CLI／proto）尚無選擇 p2p 的入口，目前只有 `TaskRepository::set_hcode_artifact_transport`；Worker 端仍走原下載路徑。
 - [ ] Master／CLI 受控提供來源，Worker 依任務租約直接下載與驗證，不經 Nodepool 搬運大檔。
 - [ ] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
 - [ ] 連線重用、部分下載恢復與 cancellation；有限重試，不得退回未授權來源。
