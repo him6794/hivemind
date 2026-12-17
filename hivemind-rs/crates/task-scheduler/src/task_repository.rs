@@ -10852,6 +10852,69 @@ mod tests {
         fixture.cleanup().await.ok();
     }
 
+    async fn plain_task(repo: &TaskRepository, status: &str) -> String {
+        let owner = format!("plain-owner-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 0)",
+        )
+        .bind(&owner)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let task_id = format!("plain-task-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO tasks (task_id, owner, status) VALUES ($1, $2, $3)")
+            .bind(&task_id)
+            .bind(&owner)
+            .bind(status)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        task_id
+    }
+
+    /// Cancelling and failing move only live tasks. A task that already ended keeps its
+    /// final state, and a repeated request is refused instead of rewriting history.
+    #[tokio::test]
+    async fn cancel_and_fail_move_only_live_tasks_to_a_final_state() {
+        let (pool, fixture) = match pool("cancel_and_fail_move_only_live_tasks").await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let repo = TaskRepository::new(pool);
+
+        for live in ["PENDING", "QUEUED", "ASSIGNED", "RUNNING"] {
+            let cancelled_id = plain_task(&repo, live).await;
+            let cancelled = repo.cancel(&cancelled_id).await.unwrap();
+            assert_eq!(cancelled.status, TaskStatus::Cancelled, "{live}");
+            assert!(cancelled.completed_at.is_some(), "{live}");
+            assert!(repo.cancel(&cancelled_id).await.is_err(), "cancelling twice, {live}");
+            assert!(repo.fail(&cancelled_id, "late").await.is_err(), "failing a cancelled task");
+
+            let failed_id = plain_task(&repo, live).await;
+            let failed = repo.fail(&failed_id, "worker lost").await.unwrap();
+            assert_eq!(failed.status, TaskStatus::Failed, "{live}");
+            assert_eq!(failed.status_message.as_deref(), Some("worker lost"));
+            assert!(failed.completed_at.is_some(), "{live}");
+            assert!(repo.cancel(&failed_id).await.is_err(), "cancelling a failed task");
+        }
+
+        for done in ["COMPLETED", "FAILED", "CANCELLED"] {
+            let id = plain_task(&repo, done).await;
+            assert!(repo.cancel(&id).await.is_err(), "cancel {done}");
+            assert!(repo.fail(&id, "again").await.is_err(), "fail {done}");
+            let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
+                .bind(&id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+            assert_eq!(status, done, "a finished task keeps its state");
+        }
+
+        assert!(repo.cancel("no-such-task").await.is_err());
+        assert!(repo.fail("no-such-task", "x").await.is_err());
+        fixture.cleanup().await.ok();
+    }
+
     #[tokio::test]
     async fn retiring_v0_cancels_only_nonterminal_tasks_without_creating_v1_holds() {
         let (pool, fixture) = match pool("retiring_v0_cancels_only_nonterminal_tasks").await {
