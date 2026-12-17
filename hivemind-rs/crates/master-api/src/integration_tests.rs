@@ -110,6 +110,9 @@ async fn nodepool_test_fixture_with_account(
     let artifact_svc = GeneralComputeArtifactServiceServer::new(
         GrpcGeneralComputeArtifactService::new(state.clone()),
     );
+    let job_svc = hivemind_proto::job_service_server::JobServiceServer::new(
+        hivemind_node_manager::jobs::GrpcJobService::new(state.clone()),
+    );
     let master_svc = MasterNodeServiceServer::new(GrpcMasterNodeService::new(state));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -119,6 +122,7 @@ async fn nodepool_test_fixture_with_account(
             .add_service(node_svc)
             .add_service(artifact_svc)
             .add_service(master_svc)
+            .add_service(job_svc)
             .serve_with_shutdown(addr, async move {
                 let _ = shutdown_rx.await;
             })
@@ -1549,4 +1553,150 @@ async fn requester_first_run_from_registration_to_a_task_that_says_why_it_waits(
     );
     fixture.cleanup().await;
     let _ = std::fs::remove_dir_all(&outbox);
+}
+
+/// Inserts a verified-enough account and returns an HTTP router and its session token.
+async fn router_for_new_user(
+    fixture: &mut NodepoolTestFixture,
+    username: &str,
+    balance: i64,
+) -> (axum::Router, String) {
+    let password = "integration-pass-example";
+    sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, $2, $3)")
+        .bind(username)
+        .bind(bcrypt::hash(password, 4).unwrap())
+        .bind(balance)
+        .execute(&fixture.db.pool)
+        .await
+        .unwrap();
+    let mut client = fixture.take_client().unwrap();
+    let login = client.login(username, password).await.unwrap();
+    assert!(login.success, "{}", login.status_message);
+    let app = crate::routes::create_router(crate::handlers::AppState {
+        grpc_client: client,
+        config: fixture.api_config(),
+        task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
+            crate::handlers::TaskSubmitRateLimiter::new(),
+        )),
+    });
+    (app, login.token)
+}
+
+/// API tokens: create, list, use as a credential, revoke, and refuse unauthenticated callers.
+#[tokio::test]
+async fn api_token_routes_cover_the_whole_lifecycle() {
+    let mut fixture = nodepool_test_fixture()
+        .await
+        .expect("isolated test database required");
+    let (app, token) = router_for_new_user(&mut fixture, "token-owner", 100).await;
+
+    let (status, created) = master_json(
+        app.clone(),
+        "POST",
+        "/api/tokens",
+        &token,
+        Some(serde_json::json!({ "name": "ci", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["success"], true);
+    let token_id = created["token_id"].as_str().unwrap().to_owned();
+    let api_token = created["api_token"].as_str().unwrap().to_owned();
+    assert!(!api_token.is_empty());
+
+    let (status, listed) = master_json(app.clone(), "GET", "/api/tokens", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let entry = listed["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["token_id"] == token_id.as_str())
+        .unwrap_or_else(|| panic!("the new token is not listed: {listed}"));
+    assert_eq!(entry["name"], "ci");
+    // The list never carries the secret itself.
+    assert!(!listed.to_string().contains(&api_token));
+
+    // The new credential works wherever a session token does.
+    let (status, balance) = master_json(app.clone(), "GET", "/api/balance", &api_token, None).await;
+    assert_eq!(status, StatusCode::OK, "{balance}");
+    assert_eq!(balance["balance"], 100);
+
+    let (status, revoked) = master_json(
+        app.clone(),
+        "DELETE",
+        &format!("/api/tokens/{token_id}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let (status, again) = master_json(
+        app.clone(),
+        "DELETE",
+        &format!("/api/tokens/{token_id}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{again}");
+    let (status, _) = master_json(app.clone(), "GET", "/api/balance", &api_token, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for (method, uri) in [("GET", "/api/tokens"), ("POST", "/api/tokens"), ("GET", "/api/balance")] {
+        let (status, _) = master_json(app.clone(), method, uri, "not-a-token", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+    fixture.cleanup().await;
+}
+
+/// Workers and jobs for an account with nothing yet: empty lists, and unknown ids are refused.
+#[tokio::test]
+async fn worker_and_job_routes_answer_for_an_account_with_no_activity() {
+    let mut fixture = nodepool_test_fixture()
+        .await
+        .expect("isolated test database required");
+    let (app, token) = router_for_new_user(&mut fixture, "idle-owner", 0).await;
+
+    let (status, workers) = master_json(app.clone(), "GET", "/api/workers", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{workers}");
+    assert!(workers["workers"].as_array().map_or(true, Vec::is_empty), "{workers}");
+
+    let (status, jobs) = master_json(app.clone(), "GET", "/api/jobs", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{jobs}");
+    assert!(jobs["jobs"].as_array().map_or(true, Vec::is_empty), "{jobs}");
+
+    for (method, uri) in [
+        ("GET", "/api/jobs/no-such-job"),
+        ("GET", "/api/jobs/no-such-job/items"),
+        ("POST", "/api/jobs/no-such-job/cancel"),
+    ] {
+        let (status, body) = master_json(app.clone(), method, uri, &token, None).await;
+        // Cancel reports a malformed id as a conflict; the reads use 404 or 400.
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+            ),
+            "{method} {uri} answered {status}: {body}"
+        );
+        assert_eq!(body["success"], false, "{method} {uri}: {body}");
+    }
+
+    // A well-formed id nobody owns is refused the same way and never reaches a server error.
+    let unknown = uuid::Uuid::new_v4();
+    for (method, uri) in [
+        ("GET", format!("/api/jobs/{unknown}")),
+        ("GET", format!("/api/jobs/{unknown}/items")),
+        ("POST", format!("/api/jobs/{unknown}/cancel")),
+    ] {
+        let (status, body) = master_json(app.clone(), method, &uri, &token, None).await;
+        assert!(status.is_client_error(), "{method} {uri} answered {status}: {body}");
+        assert_eq!(body["success"], false, "{method} {uri}: {body}");
+    }
+
+    for (method, uri) in [("GET", "/api/workers"), ("GET", "/api/jobs"), ("POST", "/api/jobs/x/cancel")] {
+        let (status, _) = master_json(app.clone(), method, uri, "not-a-token", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+    fixture.cleanup().await;
 }

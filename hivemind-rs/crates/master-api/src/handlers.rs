@@ -2235,8 +2235,12 @@ pub async fn get_balance(
                 balance: resp.balance,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        // A rejected credential is the caller's problem, not a server fault.
+        Err(status) => (
+            match status.code() {
+                tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
             Json(BalanceResponse {
                 success: false,
                 balance: 0,
