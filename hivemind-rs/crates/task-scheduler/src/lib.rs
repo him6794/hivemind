@@ -1,6 +1,7 @@
 pub mod dispatcher;
 pub mod hcode_probes;
 pub mod hcode_read_leases;
+pub mod output_storage;
 pub mod scheduler;
 pub mod task_repository;
 

@@ -2318,6 +2318,47 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    // Sealed task outputs kept on storage Workers. Nodepool holds only digests,
+    // placement and billing state, never keys or content.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS output_objects (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            task_id VARCHAR(255) NOT NULL,
+            name VARCHAR(64) NOT NULL,
+            owner VARCHAR(255) NOT NULL,
+            sealed_sha256 VARCHAR(71) NOT NULL,
+            sealed_size BIGINT NOT NULL,
+            charged_cpt BIGINT NOT NULL,
+            refunded_cpt BIGINT NOT NULL DEFAULT 0,
+            cpt_per_mib_day BIGINT NOT NULL,
+            state VARCHAR(16) NOT NULL DEFAULT 'active',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL,
+            UNIQUE (task_id, name)
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS output_shards (
+            object_id UUID NOT NULL REFERENCES output_objects(id) ON DELETE CASCADE,
+            shard_index SMALLINT NOT NULL,
+            worker_id VARCHAR(255) NOT NULL,
+            sha256 VARCHAR(71) NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            state VARCHAR(16) NOT NULL DEFAULT 'assigned',
+            PRIMARY KEY (object_id, shard_index),
+            UNIQUE (object_id, worker_id)
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_output_shards_worker ON output_shards(worker_id);",
+    )
+    .execute(&mut *tx)
+    .await?;
+
     tracing::info!("Database migrations completed successfully");
     tx.commit().await?;
     Ok(())
