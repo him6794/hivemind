@@ -55,6 +55,7 @@ pub struct TaskOutputArtifact {
     pub size_bytes: u64,
     /// Workers whose replicas reported exactly these bytes. They are the only
     /// sources Nodepool has evidence for.
+    pub shard_sha256: Vec<String>,
     pub holder_worker_ids: Vec<String>,
 }
 
@@ -5372,9 +5373,22 @@ impl TaskRepository {
                 name: claim.name,
                 sha256: claim.sha256,
                 size_bytes: claim.size_bytes,
+                shard_sha256: claim.shard_sha256,
                 holder_worker_ids: holders.clone(),
             })
             .collect())
+    }
+
+    /// The key and salt the task's owner asked its outputs to be sealed with.
+    pub async fn task_output_key(&self, task_id: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(sqlx::query_as(
+            "SELECT k.recipient_key, k.salt FROM task_output_keys k
+             JOIN tasks t ON t.task_id = k.task_id AND t.owner = k.owner
+             WHERE k.task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// True when any tensor artifact of the task is served by peers only.
@@ -16358,6 +16372,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let claim = |name: &str, hex: char| hivemind_proto::OutputArtifactClaim {
+            shard_sha256: Vec::new(),
             name: name.into(),
             sha256: format!("sha256:{}", hex.to_string().repeat(64)),
             size_bytes: 48,

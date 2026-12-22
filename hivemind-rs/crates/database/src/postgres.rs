@@ -2359,6 +2359,36 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "ALTER TABLE output_objects ADD COLUMN IF NOT EXISTS holders TEXT NOT NULL DEFAULT '[]';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    for statement in [
+        "CREATE TABLE IF NOT EXISTS task_output_keys (
+            task_id VARCHAR(255) NOT NULL,
+            owner VARCHAR(255) NOT NULL,
+            recipient_key BYTEA NOT NULL,
+            salt BYTEA NOT NULL,
+            retention_secs BIGINT NOT NULL,
+            placed_at TIMESTAMPTZ,
+            PRIMARY KEY (task_id, owner)
+        )",
+        "CREATE TABLE IF NOT EXISTS output_shard_staging (
+            object_id UUID NOT NULL REFERENCES output_objects(id) ON DELETE CASCADE,
+            shard_index SMALLINT NOT NULL,
+            bytes BYTEA NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (object_id, shard_index)
+        )",
+        "CREATE TABLE IF NOT EXISTS output_fetch_requests (
+            object_id UUID PRIMARY KEY REFERENCES output_objects(id) ON DELETE CASCADE,
+            expires_at TIMESTAMPTZ NOT NULL
+        )",
+    ] {
+        sqlx::query(statement).execute(&mut *tx).await?;
+    }
+
     tracing::info!("Database migrations completed successfully");
     tx.commit().await?;
     Ok(())

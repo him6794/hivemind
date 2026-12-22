@@ -914,6 +914,12 @@ pub fn start_registration_loop(
     registration: RegistrationLoopConfig,
 ) -> watch::Sender<bool> {
     let (tx, mut rx) = watch::channel(false);
+    crate::output_agent::start_output_agent(
+        registration.nodepool_addr.clone(),
+        registration.worker_id.clone(),
+        registration.token.clone(),
+        tx.subscribe(),
+    );
     tokio::spawn(async move {
         let mut endpoint = String::new();
         let mut client: Option<NodeManagerServiceClient<Channel>> = None;

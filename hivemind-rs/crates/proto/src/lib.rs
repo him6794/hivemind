@@ -264,8 +264,19 @@ pub fn validate_output_artifact_claims(
             return Err("output artifact size is invalid");
         }
         total = total.saturating_add(claim.size_bytes);
+        let shard_ok = |digest: &String| {
+            digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+        if !claim.shard_sha256.is_empty()
+            && (claim.shard_sha256.len() != 5 || !claim.shard_sha256.iter().all(shard_ok))
+        {
+            return Err("output artifact shard digests are invalid");
+        }
     }
-    if total > OUTPUT_ARTIFACT_MAX_TOTAL_BYTES {
+    // Sealing adds a fixed overhead to each output.
+    if total > OUTPUT_ARTIFACT_MAX_TOTAL_BYTES + 64 * claims.len() as u64 {
         return Err("output artifacts exceed the size limit");
     }
     Ok(())
@@ -1481,6 +1492,7 @@ mod tests {
 
     fn claim(name: &str, hex: char, size: u64) -> OutputArtifactClaim {
         OutputArtifactClaim {
+            shard_sha256: Vec::new(),
             name: name.into(),
             sha256: format!("sha256:{}", hex.to_string().repeat(64)),
             size_bytes: size,

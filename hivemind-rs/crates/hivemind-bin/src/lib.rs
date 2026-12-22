@@ -948,6 +948,27 @@ async fn run_service_inner(
         let user_svc = UserServiceServer::new(GrpcUserService::new(np_state.clone()));
         let node_svc = NodeManagerServiceServer::new(GrpcNodeManagerService::new(np_state.clone()));
         let master_svc = MasterNodeServiceServer::new(GrpcMasterNodeService::new(np_state.clone()));
+        let output_svc =
+            hivemind_proto::output_storage_service_server::OutputStorageServiceServer::new(
+                hivemind_node_manager::grpc::GrpcOutputStorageService::new(np_state.clone()),
+            );
+        let output_state = np_state.clone();
+        tokio::spawn(async move {
+            let repo = hivemind_task_scheduler::task_repository::TaskRepository::new(
+                output_state.scheduler.database().pool.clone(),
+            );
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                let storage = hivemind_node_manager::grpc::output_storage(&output_state);
+                if let Err(error) = storage.place_certified(&repo).await {
+                    tracing::warn!(error = %error, "output placement pass failed");
+                }
+                if let Err(error) = storage.maintain().await {
+                    tracing::warn!(error = %error, "output maintenance pass failed");
+                }
+            }
+        });
         let artifact_svc = GeneralComputeArtifactServiceServer::new(
             GrpcGeneralComputeArtifactService::new(np_state.clone()),
         )
@@ -1025,6 +1046,7 @@ async fn run_service_inner(
                         .max_encoding_message_size(max_msg),
                 )
                 .add_service(artifact_svc)
+                .add_service(output_svc)
                 .add_service(source_svc)
                 .add_service(read_lease_svc)
                 .add_service(probe_svc)

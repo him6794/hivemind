@@ -38,3 +38,6 @@ tokio-stream.workspace = true
 
 [dev-dependencies]
 hivemind-artifact-peer = { path = "../artifact-peer" }
+hivemind-output-storage = { path = "../output-storage" }
+hivemind-worker-executor = { path = "../worker-executor" }
+tempfile.workspace = true

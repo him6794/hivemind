@@ -50,6 +50,8 @@ pub struct PlacementRequest {
     pub sealed_size: i64,
     pub shards: Vec<ShardDigest>,
     pub retention_secs: i64,
+    /// Workers that computed the output and hold its sealed bytes.
+    pub holders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -238,8 +240,8 @@ impl OutputStorage {
         let row = sqlx::query_as::<_, ObjectRow>(sqlx::AssertSqlSafe(format!(
             "INSERT INTO output_objects
                  (task_id, name, owner, sealed_sha256, sealed_size, charged_cpt,
-                  cpt_per_mib_day, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() + make_interval(secs => $8))
+                  cpt_per_mib_day, expires_at, holders)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() + make_interval(secs => $8), $9)
              RETURNING {OBJECT_COLUMNS}"
         )))
         .bind(&request.task_id)
@@ -250,6 +252,7 @@ impl OutputStorage {
         .bind(price)
         .bind(self.cpt_per_mib_day)
         .bind(request.retention_secs as f64)
+        .bind(serde_json::to_string(&request.holders)?)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -444,6 +447,327 @@ impl OutputStorage {
     }
 }
 
+/// How long relayed ciphertext and a retrieval request stay in Nodepool.
+const STAGING_SECS: f64 = 600.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    Upload { object_id: Uuid, sealed_sha256: String },
+    Store { object_id: Uuid, index: i16, sha256: String, bytes: Vec<u8> },
+    Return { object_id: Uuid, index: i16, sha256: String },
+    Delete { object_id: Uuid, index: i16 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub sealed_sha256: String,
+    pub sealed_size: i64,
+    pub expires_at: DateTime<Utc>,
+    pub available: Vec<i16>,
+    pub bytes: Option<Vec<u8>>,
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+impl OutputStorage {
+    /// Records the key a task's outputs are sealed to. Written before the task
+    /// exists so no dispatch can miss it, and keyed by owner so another account
+    /// naming the same task id has no effect.
+    pub async fn set_task_key(
+        &self,
+        task_id: &str,
+        owner: &str,
+        recipient_key: &[u8],
+        salt: &[u8],
+        retention_secs: i64,
+    ) -> Result<()> {
+        ensure!(
+            recipient_key.len() == 32 && salt.len() == 32,
+            "output key and salt must be 32 bytes"
+        );
+        ensure!(
+            (0..=MAX_RETENTION_SECS).contains(&retention_secs),
+            "retention must be at most seven days"
+        );
+        sqlx::query(
+            "INSERT INTO task_output_keys (task_id, owner, recipient_key, salt, retention_secs)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        )
+        .bind(task_id)
+        .bind(owner)
+        .bind(recipient_key)
+        .bind(salt)
+        .bind(if retention_secs == 0 {
+            MAX_RETENTION_SECS
+        } else {
+            retention_secs
+        })
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Places the outputs of certified tasks that asked for storage. A task that
+    /// cannot be placed (balance, Workers) is retried for as long as the
+    /// computing Workers still hold the bytes.
+    pub async fn place_certified(&self, repo: &crate::task_repository::TaskRepository) -> Result<u64> {
+        let due: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT k.task_id, k.retention_secs FROM task_output_keys k
+             JOIN tasks t ON t.task_id = k.task_id AND t.owner = k.owner
+             JOIN managed_consensus_certificates c ON c.task_id = k.task_id
+             WHERE k.placed_at IS NULL AND c.created_at > NOW() - INTERVAL '24 hours'
+             LIMIT 32",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut placed = 0;
+        for (task_id, retention_secs) in due {
+            let mut complete = true;
+            for output in repo.task_output_artifacts(&task_id).await? {
+                if output.shard_sha256.len() != TOTAL_SHARDS {
+                    continue;
+                }
+                // Data shards carry a third of the sealed bytes, rounded up.
+                let shard_size = (output.size_bytes as i64 + 2) / 3;
+                let request = PlacementRequest {
+                    task_id: task_id.clone(),
+                    name: output.name,
+                    sealed_sha256: output.sha256,
+                    sealed_size: output.size_bytes as i64,
+                    shards: output
+                        .shard_sha256
+                        .into_iter()
+                        .map(|sha256| ShardDigest {
+                            sha256,
+                            size_bytes: shard_size,
+                        })
+                        .collect(),
+                    retention_secs,
+                    holders: output.holder_worker_ids,
+                };
+                match self.place(&request).await {
+                    Ok(_) => placed += 1,
+                    Err(error) => {
+                        complete = false;
+                        tracing::warn!(task_id = %task_id, error = %error, "output not stored yet");
+                    }
+                }
+            }
+            if complete {
+                sqlx::query("UPDATE task_output_keys SET placed_at = NOW() WHERE task_id = $1")
+                    .bind(&task_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(placed)
+    }
+
+    /// Expires objects and drops relayed bytes that are no longer needed.
+    pub async fn maintain(&self) -> Result<()> {
+        self.expire_due().await?;
+        sqlx::query(
+            "DELETE FROM output_shard_staging s USING output_objects o
+             WHERE o.id = s.object_id AND (s.expires_at <= NOW() OR o.state <> 'active')",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM output_fetch_requests WHERE expires_at <= NOW()")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What this Worker should do now. Byte-carrying work is one item per call
+    /// so a reply stays within the message limit.
+    pub async fn jobs_for(&self, worker_id: &str) -> Result<Vec<Job>> {
+        let mut jobs: Vec<Job> = self
+            .shards_to_delete(worker_id)
+            .await?
+            .into_iter()
+            .map(|(object_id, index)| Job::Delete { object_id, index })
+            .collect();
+
+        let uploads: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT o.id, o.sealed_sha256 FROM output_objects o
+             WHERE o.state = 'active' AND o.expires_at > NOW()
+               AND o.holders::jsonb ? $1
+               AND EXISTS (SELECT 1 FROM output_shards s
+                   WHERE s.object_id = o.id AND s.state = 'assigned'
+                     AND NOT EXISTS (SELECT 1 FROM output_shard_staging g
+                         WHERE g.object_id = s.object_id AND g.shard_index = s.shard_index))
+             ORDER BY o.created_at LIMIT 4",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+        jobs.extend(uploads.into_iter().map(|(object_id, sealed_sha256)| Job::Upload {
+            object_id,
+            sealed_sha256,
+        }));
+
+        let store: Option<(Uuid, i16, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT s.object_id, s.shard_index, s.sha256, g.bytes FROM output_shards s
+             JOIN output_objects o ON o.id = s.object_id
+             JOIN output_shard_staging g
+               ON g.object_id = s.object_id AND g.shard_index = s.shard_index
+             WHERE s.worker_id = $1 AND s.state = 'assigned'
+               AND o.state = 'active' AND o.expires_at > NOW()
+             LIMIT 1",
+        )
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((object_id, index, sha256, bytes)) = store {
+            jobs.push(Job::Store {
+                object_id,
+                index,
+                sha256,
+                bytes,
+            });
+        }
+
+        let returns: Vec<(Uuid, i16, String)> = sqlx::query_as(
+            "SELECT s.object_id, s.shard_index, s.sha256 FROM output_shards s
+             JOIN output_objects o ON o.id = s.object_id
+             JOIN output_fetch_requests f ON f.object_id = o.id AND f.expires_at > NOW()
+             WHERE s.worker_id = $1 AND s.state = 'stored'
+               AND o.state = 'active' AND o.expires_at > NOW()
+               AND NOT EXISTS (SELECT 1 FROM output_shard_staging g
+                   WHERE g.object_id = s.object_id AND g.shard_index = s.shard_index)
+             LIMIT 4",
+        )
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+        jobs.extend(returns.into_iter().map(|(object_id, index, sha256)| Job::Return {
+            object_id,
+            index,
+            sha256,
+        }));
+        Ok(jobs)
+    }
+
+    /// Accepts ciphertext from a computing Worker (upload) or from the shard's
+    /// own holder while the owner is asking for it. The bytes must match the
+    /// certified shard digest.
+    pub async fn put_shard(
+        &self,
+        worker_id: &str,
+        object_id: Uuid,
+        index: i16,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let expected: Option<(String,)> = sqlx::query_as(
+            "SELECT s.sha256 FROM output_shards s
+             JOIN output_objects o ON o.id = s.object_id
+             WHERE s.object_id = $1 AND s.shard_index = $2
+               AND o.state = 'active' AND o.expires_at > NOW()
+               AND ((o.holders::jsonb ? $3 AND s.state = 'assigned')
+                 OR (s.worker_id = $3 AND s.state = 'stored' AND EXISTS (
+                        SELECT 1 FROM output_fetch_requests f
+                        WHERE f.object_id = o.id AND f.expires_at > NOW())))",
+        )
+        .bind(object_id)
+        .bind(index)
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if expected.is_none_or(|(sha256,)| sha256 != sha256_of(bytes)) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO output_shard_staging (object_id, shard_index, bytes, expires_at)
+             VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))
+             ON CONFLICT (object_id, shard_index)
+             DO UPDATE SET bytes = EXCLUDED.bytes, expires_at = EXCLUDED.expires_at",
+        )
+        .bind(object_id)
+        .bind(index)
+        .bind(bytes)
+        .bind(STAGING_SECS)
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
+    }
+
+    /// Records a stored shard and releases its relayed copy.
+    pub async fn accept_stored(
+        &self,
+        worker_id: &str,
+        object_id: Uuid,
+        index: i16,
+        sha256: &str,
+    ) -> Result<bool> {
+        let accepted = self
+            .confirm_stored(worker_id, object_id, index, sha256)
+            .await?;
+        if accepted {
+            sqlx::query(
+                "DELETE FROM output_shard_staging WHERE object_id = $1 AND shard_index = $2",
+            )
+            .bind(object_id)
+            .bind(index)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(accepted)
+    }
+
+    /// The owner's retrieval. Asks the storing Workers for their shards and
+    /// reports which are here now; `index` returns that shard's bytes.
+    pub async fn fetch(
+        &self,
+        owner: &str,
+        task_id: &str,
+        name: &str,
+        index: Option<i16>,
+    ) -> Result<Option<Fetched>> {
+        let Some(object) = self.locate(owner, task_id, name).await? else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "INSERT INTO output_fetch_requests (object_id, expires_at)
+             VALUES ($1, NOW() + make_interval(secs => $2))
+             ON CONFLICT (object_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+        )
+        .bind(object.id)
+        .bind(STAGING_SECS)
+        .execute(&self.pool)
+        .await?;
+        let available: Vec<i16> = sqlx::query_scalar(
+            "SELECT shard_index FROM output_shard_staging
+             WHERE object_id = $1 AND expires_at > NOW() ORDER BY shard_index",
+        )
+        .bind(object.id)
+        .fetch_all(&self.pool)
+        .await?;
+        let bytes = match index {
+            Some(index) => {
+                sqlx::query_scalar(
+                    "SELECT bytes FROM output_shard_staging
+                     WHERE object_id = $1 AND shard_index = $2 AND expires_at > NOW()",
+                )
+                .bind(object.id)
+                .bind(index)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => None,
+        };
+        Ok(Some(Fetched {
+            sealed_sha256: object.sealed_sha256,
+            sealed_size: object.sealed_size,
+            expires_at: object.expires_at,
+            available,
+            bytes,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +789,7 @@ mod tests {
                 })
                 .collect(),
             retention_secs: 3 * DAY,
+            holders: vec!["w0".into()],
         }
     }
 
@@ -634,6 +959,66 @@ mod tests {
             .is_none());
         assert_eq!(storage.expire_due().await.unwrap(), 1);
         assert_eq!(balance(&pool, "payer").await, 520);
+
+        // Relay: the computing Worker uploads, a storing Worker takes and keeps
+        // the shard, and only the owner's request brings it back.
+        let data = vec![7u8; 100];
+        let mut relay = request("t1", "relay");
+        relay.holders = vec!["computer".into()];
+        relay.shards = (0..TOTAL_SHARDS)
+            .map(|_| ShardDigest {
+                sha256: sha256_of(&data),
+                size_bytes: 100,
+            })
+            .collect();
+        let object = storage.place(&relay).await.unwrap();
+        let keeper = object.shards[0].worker_id.clone();
+        assert!(storage
+            .jobs_for("computer")
+            .await
+            .unwrap()
+            .contains(&Job::Upload {
+                object_id: object.id,
+                sealed_sha256: relay.sealed_sha256.clone()
+            }));
+        assert!(!storage.put_shard("intruder", object.id, 0, &data).await.unwrap());
+        assert!(!storage.put_shard("computer", object.id, 0, b"wrong").await.unwrap());
+        assert!(storage.put_shard("computer", object.id, 0, &data).await.unwrap());
+        assert!(storage.jobs_for(&keeper).await.unwrap().iter().any(|job| matches!(
+            job,
+            Job::Store { bytes, .. } if *bytes == data
+        )));
+        assert!(storage
+            .accept_stored(&keeper, object.id, 0, &sha256_of(&data))
+            .await
+            .unwrap());
+        // Nothing returns until the owner asks, and a stranger's ask does nothing.
+        assert!(!storage.put_shard(&keeper, object.id, 0, &data).await.unwrap());
+        assert!(storage
+            .fetch("poor", "t1", "relay", None)
+            .await
+            .unwrap()
+            .is_none());
+        let asked = storage
+            .fetch("payer", "t1", "relay", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(asked.available.is_empty());
+        assert!(storage.jobs_for(&keeper).await.unwrap().contains(&Job::Return {
+            object_id: object.id,
+            index: 0,
+            sha256: sha256_of(&data)
+        }));
+        assert!(storage.put_shard(&keeper, object.id, 0, &data).await.unwrap());
+        let got = storage
+            .fetch("payer", "t1", "relay", Some(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.available, vec![0]);
+        assert_eq!(got.bytes.as_deref(), Some(&data[..]));
+        storage.maintain().await.unwrap();
         fixture.cleanup().await.ok();
     }
 }

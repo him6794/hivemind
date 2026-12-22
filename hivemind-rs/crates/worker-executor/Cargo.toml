@@ -36,6 +36,7 @@ hivemind-config = { path = "../config" }
 hivemind-client-runtime = { path = "../client-runtime" }
 hivemind-managed-consensus = { path = "../managed-consensus" }
 hivemind-auth = { path = "../auth" }
+hivemind-output-storage = { path = "../output-storage" }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
 

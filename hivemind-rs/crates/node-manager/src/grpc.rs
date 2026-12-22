@@ -2,6 +2,7 @@
 
 use crate::account;
 use hivemind_config::{HivemindConfig, ManagedConsensusRolloutMode};
+use hivemind_task_scheduler::output_storage::{Job, OutputStorage};
 use hivemind_proto::{
     batch_runtime_service_server::BatchRuntimeService,
     general_compute_artifact_service_server::GeneralComputeArtifactService,
@@ -3114,6 +3115,23 @@ impl GrpcMasterNodeService {
             completed_at: None,
         };
         let p2p_artifacts = req.p2p_artifacts;
+        if !req.output_recipient_key.is_empty() || !req.output_salt.is_empty() {
+            let stored = output_storage(&self.state)
+                .set_task_key(
+                    &task.task_id,
+                    &task.owner,
+                    &req.output_recipient_key,
+                    &req.output_salt,
+                    req.output_retention_secs,
+                )
+                .await;
+            if let Err(error) = stored {
+                return Ok(Response::new(UploadTaskResponse {
+                    success: false,
+                    status_message: format!("output storage request rejected: {error}"),
+                }));
+            }
+        }
         match self.state.scheduler.create_task(&task).await {
             Ok(t) => {
                 if p2p_artifacts {
@@ -3372,6 +3390,171 @@ pub struct GrpcBatchRuntimeService {
 /// Nodepool artifact control plane and compatibility byte storage.
 /// Uploads require an owner/admin session and immutable manifest coordinates;
 /// hcode reads require an execution token and the current replica assignment.
+/// The configured storage rate, `HIVEMIND_OUTPUT_CPT_PER_MIB_DAY`.
+pub fn output_storage(state: &NodepoolState) -> OutputStorage {
+    let rate = std::env::var("HIVEMIND_OUTPUT_CPT_PER_MIB_DAY")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(hivemind_task_scheduler::output_storage::DEFAULT_CPT_PER_MIB_DAY);
+    OutputStorage::new(state.scheduler.database().pool.clone(), rate)
+}
+
+/// Relays sealed shards between Workers and back to the task owner.
+pub struct GrpcOutputStorageService {
+    state: Arc<NodepoolState>,
+}
+
+impl GrpcOutputStorageService {
+    pub fn new(state: Arc<NodepoolState>) -> Self {
+        Self { state }
+    }
+
+    async fn worker(&self, token: &str, worker_id: &str) -> Result<(), Status> {
+        if !is_safe_worker_id(worker_id) {
+            return Err(Status::invalid_argument("Invalid worker_id"));
+        }
+        let nodes = GrpcNodeManagerService::new(self.state.clone());
+        match nodes.authorize_worker_report(token, worker_id).await? {
+            ReportAuthorization::Authorized => Ok(()),
+            ReportAuthorization::Denied(message) => Err(Status::permission_denied(message)),
+        }
+    }
+}
+
+fn storage_failure(error: anyhow::Error) -> Status {
+    tracing::error!(error = %error, "output storage request failed");
+    Status::internal("output storage is unavailable")
+}
+
+fn shard_ref(object_id: &str, index: u32) -> Result<(uuid::Uuid, i16), Status> {
+    let object_id = uuid::Uuid::parse_str(object_id)
+        .map_err(|_| Status::invalid_argument("invalid object_id"))?;
+    let index = i16::try_from(index)
+        .ok()
+        .filter(|index| (0..5).contains(index))
+        .ok_or_else(|| Status::invalid_argument("invalid shard index"))?;
+    Ok((object_id, index))
+}
+
+#[tonic::async_trait]
+impl hivemind_proto::output_storage_service_server::OutputStorageService
+    for GrpcOutputStorageService
+{
+    async fn poll(
+        &self,
+        request: Request<hivemind_proto::StoragePollRequest>,
+    ) -> Result<Response<hivemind_proto::StoragePollResponse>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let jobs = output_storage(&self.state)
+            .jobs_for(&req.worker_id)
+            .await
+            .map_err(storage_failure)?
+            .into_iter()
+            .map(|job| {
+                let (kind, object_id, shard_index, sha256, bytes) = match job {
+                    Job::Upload {
+                        object_id,
+                        sealed_sha256,
+                    } => ("upload", object_id, 0, sealed_sha256, Vec::new()),
+                    Job::Store {
+                        object_id,
+                        index,
+                        sha256,
+                        bytes,
+                    } => ("store", object_id, index, sha256, bytes),
+                    Job::Return {
+                        object_id,
+                        index,
+                        sha256,
+                    } => ("return", object_id, index, sha256, Vec::new()),
+                    Job::Delete { object_id, index } => {
+                        ("delete", object_id, index, String::new(), Vec::new())
+                    }
+                };
+                hivemind_proto::StorageJob {
+                    kind: kind.into(),
+                    object_id: object_id.to_string(),
+                    shard_index: shard_index as u32,
+                    sha256,
+                    bytes,
+                }
+            })
+            .collect();
+        Ok(Response::new(hivemind_proto::StoragePollResponse { jobs }))
+    }
+
+    async fn put_shard(
+        &self,
+        request: Request<hivemind_proto::PutShardRequest>,
+    ) -> Result<Response<hivemind_proto::StorageAck>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let (object_id, index) = shard_ref(&req.object_id, req.shard_index)?;
+        let accepted = output_storage(&self.state)
+            .put_shard(&req.worker_id, object_id, index, &req.bytes)
+            .await
+            .map_err(storage_failure)?;
+        Ok(Response::new(hivemind_proto::StorageAck { accepted }))
+    }
+
+    async fn confirm(
+        &self,
+        request: Request<hivemind_proto::ConfirmShardRequest>,
+    ) -> Result<Response<hivemind_proto::StorageAck>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let (object_id, index) = shard_ref(&req.object_id, req.shard_index)?;
+        let storage = output_storage(&self.state);
+        let accepted = if req.deleted {
+            storage
+                .confirm_deleted(&req.worker_id, object_id, index)
+                .await
+        } else {
+            storage
+                .accept_stored(&req.worker_id, object_id, index, &req.sha256)
+                .await
+        }
+        .map_err(storage_failure)?;
+        Ok(Response::new(hivemind_proto::StorageAck { accepted }))
+    }
+
+    async fn fetch_output(
+        &self,
+        request: Request<hivemind_proto::FetchOutputRequest>,
+    ) -> Result<Response<hivemind_proto::FetchOutputResponse>, Status> {
+        let req = request.into_inner();
+        if !is_safe_task_id(&req.task_id) {
+            return Err(Status::invalid_argument("Invalid task_id"));
+        }
+        let claims = self
+            .state
+            .auth
+            .validate_session(&req.token)
+            .await
+            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+        let index = match req.shard_index {
+            Some(index) => Some(
+                i16::try_from(index)
+                    .map_err(|_| Status::invalid_argument("invalid shard index"))?,
+            ),
+            None => None,
+        };
+        let found = output_storage(&self.state)
+            .fetch(&claims.sub, &req.task_id, &req.name, index)
+            .await
+            .map_err(storage_failure)?
+            .ok_or_else(|| Status::not_found("output not found"))?;
+        Ok(Response::new(hivemind_proto::FetchOutputResponse {
+            sealed_sha256: found.sealed_sha256,
+            sealed_size: found.sealed_size,
+            available_shards: found.available.into_iter().map(|i| i as u32).collect(),
+            bytes: found.bytes.unwrap_or_default(),
+            expires_at_unix_ms: found.expires_at.timestamp_millis(),
+        }))
+    }
+}
+
 pub struct GrpcGeneralComputeArtifactService {
     state: Arc<NodepoolState>,
 }
@@ -6951,6 +7134,172 @@ pub(crate) mod tests {
         cleanup(&service.state.scheduler, &task_id, &owner).await;
     }
 
+    /// The whole sealed-storage path over real gRPC: the computing Worker seals and
+    /// uploads, five storing Workers keep one shard each, and the owner gets the
+    /// shards back from any three of them and is the only one able to decrypt.
+    #[tokio::test]
+    async fn sealed_output_travels_to_storage_workers_and_back_to_its_owner() {
+        use hivemind_output_storage::{erasure, seal};
+        use hivemind_proto::{
+            output_storage_service_client::OutputStorageServiceClient,
+            output_storage_service_server::OutputStorageServiceServer, FetchOutputRequest,
+        };
+        use hivemind_task_scheduler::output_storage::{PlacementRequest, ShardDigest};
+        use hivemind_worker_executor::output_agent::{run_once, seal_claims, ShardStore};
+
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let Some((master, task_id, _other_token, owner)) = test_service().await else {
+            return;
+        };
+        let state = master.state.clone();
+        let pool = state.scheduler.database().pool.clone();
+        let nodes = GrpcNodeManagerService::new(state.clone());
+        let owner_token = token_for(&state.auth, &owner);
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', 1000)
+             ON CONFLICT (username) DO UPDATE SET balance = 1000",
+        )
+            .bind(&owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Other tests may leave Workers behind; only these six may be chosen.
+        sqlx::query("UPDATE worker_nodes SET provider_enabled = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let workers: Vec<String> = (0..6)
+            .map(|n| format!("sealed-{n}-{}", uuid::Uuid::new_v4().simple()))
+            .collect();
+        for worker in &workers {
+            register_report_worker(&nodes, &owner, worker).await;
+        }
+        let computer = workers[0].clone();
+        sqlx::query(
+            "UPDATE worker_nodes SET registered_at = NOW() - INTERVAL '2 days',
+                 provider_enabled = (worker_id <> $2) WHERE worker_id = ANY($1)",
+        )
+        .bind(&workers)
+        .bind(&computer)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let owner_secret = [21u8; 32];
+        let plain: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let dirs: Vec<_> = workers.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+        let stores: Vec<_> = dirs
+            .iter()
+            .map(|d| ShardStore::open(d.path(), 16 * 1024 * 1024).unwrap())
+            .collect();
+        let claims = seal_claims(
+            &[hivemind_proto::OutputArtifactClaim {
+                name: "weights".into(),
+                sha256: general_compute_runtime::sha256_digest(&plain),
+                size_bytes: plain.len() as u64,
+                shard_sha256: Vec::new(),
+            }],
+            &seal::public_key(&owner_secret),
+            &[4; 32],
+            &task_id,
+            &stores[0],
+            |_| Some(plain.clone()),
+        )
+        .unwrap();
+        let claim = &claims[0];
+        output_storage(&state)
+            .place(&PlacementRequest {
+                task_id: task_id.clone(),
+                name: claim.name.clone(),
+                sealed_sha256: claim.sha256.clone(),
+                sealed_size: claim.size_bytes as i64,
+                shards: claim
+                    .shard_sha256
+                    .iter()
+                    .map(|sha256| ShardDigest {
+                        sha256: sha256.clone(),
+                        size_bytes: (claim.size_bytes as i64 + 2) / 3,
+                    })
+                    .collect(),
+                retention_secs: 3600,
+                holders: vec![computer.clone()],
+            })
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(OutputStorageServiceServer::new(GrpcOutputStorageService::new(
+                    state.clone(),
+                )))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = OutputStorageServiceClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        // One pass lets the computer upload, the next lets the keepers store.
+        for _ in 0..2 {
+            for (worker, store) in workers.iter().zip(&stores) {
+                run_once(&mut client, &owner_token, worker, store)
+                    .await
+                    .unwrap();
+            }
+        }
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM output_shards s JOIN output_objects o ON o.id = s.object_id
+             WHERE o.task_id = $1 AND s.state = 'stored'",
+        )
+        .bind(&task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 5, "every shard is kept by its Worker");
+
+        let fetch = |index: Option<u32>| FetchOutputRequest {
+            token: owner_token.clone(),
+            task_id: task_id.clone(),
+            name: "weights".into(),
+            shard_index: index,
+        };
+        // Asking makes the keepers send their shards back.
+        let asked = client.fetch_output(fetch(None)).await.unwrap().into_inner();
+        assert!(asked.available_shards.is_empty());
+        // Only three keepers answer: two Workers being offline is tolerated.
+        for (worker, store) in workers.iter().zip(&stores).skip(3) {
+            run_once(&mut client, &owner_token, worker, store)
+                .await
+                .unwrap();
+        }
+        let ready = client.fetch_output(fetch(None)).await.unwrap().into_inner();
+        assert_eq!(ready.available_shards.len(), 3);
+        let mut shards = Vec::new();
+        for index in &ready.available_shards {
+            let got = client
+                .fetch_output(fetch(Some(*index)))
+                .await
+                .unwrap()
+                .into_inner();
+            shards.push(erasure::Shard {
+                index: *index as u8,
+                bytes: got.bytes,
+            });
+        }
+        let sealed = erasure::decode(&shards, 3, 5, ready.sealed_size as usize).unwrap();
+        assert_eq!(
+            general_compute_runtime::sha256_digest(&sealed),
+            ready.sealed_sha256
+        );
+        assert_eq!(
+            seal::open(&owner_secret, &task_id, "weights", &sealed).unwrap(),
+            plain
+        );
+        server.abort();
+        cleanup(&state.scheduler, &task_id, &owner).await;
+    }
+
     #[tokio::test]
     async fn only_the_owner_may_list_task_outputs() {
         let Some((master, task_id, other_token, owner)) = test_service().await else {
@@ -7025,6 +7374,9 @@ pub(crate) mod tests {
         let rejected_task_id = format!("grpc-runtime-bypass-{}", uuid::Uuid::new_v4());
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: rejected_task_id.clone(),
                 torrent: "{}".into(),
                 requirements: Some(ProtoResourceSpec::default()),
@@ -7069,6 +7421,9 @@ pub(crate) mod tests {
             let rejected_task_id = format!("grpc-retired-{runtime}-{}", uuid::Uuid::new_v4());
             let response = service
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_retention_secs: 0,
+                    output_salt: Vec::new(),
                     task_id: rejected_task_id,
                     torrent: "{}".into(),
                     requirements: Some(ProtoResourceSpec::default()),
@@ -9053,6 +9408,9 @@ pub(crate) mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: ".".into(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9140,6 +9498,9 @@ pub(crate) mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: invalid_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9209,6 +9570,9 @@ pub(crate) mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: broke_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9278,6 +9642,9 @@ pub(crate) mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: funded_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9346,6 +9713,9 @@ pub(crate) mod tests {
         let manifest = serde_json::to_vec(&request).unwrap();
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: gpu_task_id.clone(),
                 torrent: String::new(),
                 requirements: Some(ProtoResourceSpec::default()),
@@ -9419,6 +9789,9 @@ pub(crate) mod tests {
             let request = valid_managed_gpu_request(&gpu_task_id);
             let response = service
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_retention_secs: 0,
+                    output_salt: Vec::new(),
                     task_id: gpu_task_id.clone(),
                     torrent: torrent.into(),
                     requirements: Some(ProtoResourceSpec::default()),

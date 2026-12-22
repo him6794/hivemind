@@ -212,6 +212,7 @@ fn store_saved_outputs(
             return Err(format!("saved tensor {} could not be stored", tensor.name));
         }
         claims.push(hivemind_proto::OutputArtifactClaim {
+            shard_sha256: Vec::new(),
             name: tensor.name.clone(),
             sha256: tensor.sha256.clone(),
             size_bytes: tensor.safetensors.len() as u64,

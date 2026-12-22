@@ -1619,7 +1619,16 @@ impl WorkerNodeService for GrpcWorkerNodeService {
             )
             .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
+                if !consensus_request.output_recipient_key.is_empty()
+                    && !result.saved_outputs.is_empty()
+                {
+                    result.saved_outputs = seal_saved_outputs(
+                        &consensus_request,
+                        &task.task_id,
+                        &result.saved_outputs,
+                    )?;
+                }
                 let mut response = execute_response_from_result_for_runtime(
                     result,
                     is_managed_gpu,
@@ -2064,6 +2073,30 @@ fn execution_observation_from_metrics(
 }
 
 #[allow(clippy::result_large_err)]
+/// Replaces plaintext output claims with sealed ones. A Worker that cannot seal
+/// fails the call rather than report bytes the owner asked to have protected.
+fn seal_saved_outputs(
+    request: &ExecuteTaskRequest,
+    task_id: &str,
+    claims: &[hivemind_proto::OutputArtifactClaim],
+) -> Result<Vec<hivemind_proto::OutputArtifactClaim>, Status> {
+    let unavailable = || Status::internal("this Worker cannot seal outputs");
+    let shards = crate::output_agent::ShardStore::from_env().ok_or_else(unavailable)?;
+    let plain = crate::hcode_cache::shared_output_store_from_env().ok_or_else(unavailable)?;
+    crate::output_agent::seal_claims(
+        claims,
+        &request.output_recipient_key,
+        &request.output_salt,
+        task_id,
+        &shards,
+        |claim| plain.get(&claim.sha256, claim.size_bytes),
+    )
+    .map_err(|error| {
+        tracing::warn!(%error, "output sealing failed");
+        unavailable()
+    })
+}
+
 fn execute_response_from_result_for_runtime(
     result: TaskResult,
     managed_gpu: bool,
@@ -2608,6 +2641,7 @@ mod tests {
             response
         };
         let claim = |sha: &str| hivemind_proto::OutputArtifactClaim {
+            shard_sha256: Vec::new(),
             name: "w".into(),
             sha256: format!("sha256:{sha:0>64}"),
             size_bytes: 40,
@@ -2727,6 +2761,8 @@ mod tests {
         budget: i64,
     ) -> ExecuteTaskRequest {
         ExecuteTaskRequest {
+            output_recipient_key: Vec::new(),
+            output_salt: Vec::new(),
             task_id: "managed-contract-test".into(),
             torrent: input,
             resource_limits: None,
@@ -3952,6 +3988,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "unauthorized-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -4004,6 +4042,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "user-token-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -4036,6 +4076,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "requested-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -4068,6 +4110,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "../escape".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -4596,6 +4640,8 @@ mod tests {
         let execute = tokio::spawn(async move {
             execute_service
                 .execute_task(Request::new(ExecuteTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_salt: Vec::new(),
                     task_id: execute_task_id.clone(),
                     torrent: "null".into(),
                     resource_limits: Some(ResourceSpec {

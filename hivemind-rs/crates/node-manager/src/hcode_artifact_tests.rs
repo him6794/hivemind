@@ -783,6 +783,9 @@ mod hcode_artifacts {
 
     fn p2p_upload(token: String, task_id: String, runtime: &str, torrent: String, p2p: bool) -> UploadTaskRequest {
         UploadTaskRequest {
+            output_recipient_key: Vec::new(),
+            output_retention_secs: 0,
+            output_salt: Vec::new(),
             task_id,
             torrent,
             requirements: Some(ProtoResourceSpec {

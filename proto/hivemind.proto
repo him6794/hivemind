@@ -387,6 +387,10 @@ message UploadTaskRequest {
     // hcode only: tensor artifacts are served by registered peer sources and the
     // task waits for a live probed source instead of reading Nodepool bytes.
     bool p2p_artifacts = 19;
+    // Sealed output storage. All three are empty unless the owner asks for it.
+    bytes output_recipient_key = 20; // owner's X25519 public key, 32 bytes
+    bytes output_salt = 21;          // per-task random salt, 32 bytes
+    int64 output_retention_secs = 22; // 0 means the seven-day maximum
 }
 
 message UploadTaskResponse {
@@ -666,6 +670,9 @@ message ExecuteTaskRequest {
     // Nodepool-set transport hint for hcode tensor artifacts. When true the Worker
     // downloads only from authorized peer sources and never asks Nodepool for bytes.
     bool p2p_artifacts = 22;
+    // When set, saved outputs are sealed to this key before they are reported.
+    bytes output_recipient_key = 23;
+    bytes output_salt = 24;
 }
 
 // One tensor an hcode program kept with save_tensor. It is a claim by the
@@ -675,6 +682,9 @@ message OutputArtifactClaim {
     string name = 1;
     string sha256 = 2; // sha256:<64 hex> of the canonical safetensors bytes
     uint64 size_bytes = 3;
+    // Set only for sealed outputs: digests of the five erasure-coded shards.
+    // sha256 and size_bytes then describe the sealed bytes, not the plaintext.
+    repeated string shard_sha256 = 4;
 }
 
 message ManagedConsensusResult {
@@ -2064,4 +2074,67 @@ message WorkerLlmInferChunk {
 service WorkerLlmService {
     rpc Infer(WorkerLlmInferRequest) returns (WorkerLlmInferResponse);
     rpc InferStream(WorkerLlmInferRequest) returns (stream WorkerLlmInferChunk);
+}
+
+// Sealed shard transport. Every Worker call is outbound and authenticated with
+// its own token; Nodepool only ever handles ciphertext.
+message StoragePollRequest {
+    string token = 1;
+    string worker_id = 2;
+}
+
+message StorageJob {
+    string kind = 1; // upload | store | return | delete
+    string object_id = 2;
+    uint32 shard_index = 3;
+    string sha256 = 4; // sealed object digest for upload, shard digest otherwise
+    bytes bytes = 5;   // store jobs only
+}
+
+message StoragePollResponse {
+    repeated StorageJob jobs = 1;
+}
+
+message PutShardRequest {
+    string token = 1;
+    string worker_id = 2;
+    string object_id = 3;
+    uint32 shard_index = 4;
+    bytes bytes = 5;
+}
+
+message ConfirmShardRequest {
+    string token = 1;
+    string worker_id = 2;
+    string object_id = 3;
+    uint32 shard_index = 4;
+    string sha256 = 5;
+    bool deleted = 6;
+}
+
+message StorageAck {
+    bool accepted = 1;
+}
+
+// Owner retrieval. Asking also asks the storing Workers to send their shards.
+message FetchOutputRequest {
+    string token = 1;
+    string task_id = 2;
+    string name = 3;
+    optional uint32 shard_index = 4; // set to receive that shard's bytes
+}
+
+message FetchOutputResponse {
+    string sealed_sha256 = 1;
+    int64 sealed_size = 2;
+    repeated uint32 available_shards = 3;
+    bytes bytes = 4;
+    int64 expires_at_unix_ms = 5;
+}
+
+service OutputStorageService {
+    rpc Poll(StoragePollRequest) returns (StoragePollResponse);
+    rpc PutShard(PutShardRequest) returns (StorageAck);
+    rpc Confirm(ConfirmShardRequest) returns (StorageAck);
+    rpc FetchOutput(FetchOutputRequest) returns (FetchOutputResponse);
 }

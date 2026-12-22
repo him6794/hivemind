@@ -317,6 +317,9 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str, index: i32) -> UploadT
     };
     let replicas = u32::try_from(job.replica_count).unwrap_or(0);
     UploadTaskRequest {
+        output_recipient_key: Vec::new(),
+        output_retention_secs: 0,
+        output_salt: Vec::new(),
         task_id: task_id.into(),
         torrent: input.into(),
         requirements: Some(ProtoResourceSpec {

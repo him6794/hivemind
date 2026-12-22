@@ -497,6 +497,9 @@ impl GrpcClient {
             clients
                 .master
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_retention_secs: 0,
+                    output_salt: Vec::new(),
                     task_id,
                     torrent,
                     requirements: Some(requirements),
