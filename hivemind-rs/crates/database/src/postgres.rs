@@ -2393,6 +2393,14 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
 
+    for statement in [
+        "ALTER TABLE output_objects ADD COLUMN IF NOT EXISTS audited_at TIMESTAMPTZ",
+        "ALTER TABLE output_objects ADD COLUMN IF NOT EXISTS settled BOOLEAN NOT NULL DEFAULT false",
+        "ALTER TABLE output_shards ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ",
+    ] {
+        sqlx::query(statement).execute(&mut *tx).await?;
+    }
+
     tracing::info!("Database migrations completed successfully");
     tx.commit().await?;
     Ok(())

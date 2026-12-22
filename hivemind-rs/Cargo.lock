@@ -2437,6 +2437,7 @@ dependencies = [
  "hivemind-database",
  "hivemind-managed-consensus",
  "hivemind-models",
+ "hivemind-output-storage",
  "hivemind-proto",
  "jsonwebtoken",
  "libc",

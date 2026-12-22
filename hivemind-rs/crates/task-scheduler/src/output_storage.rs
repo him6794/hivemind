@@ -6,6 +6,7 @@
 
 use anyhow::{bail, ensure, Result};
 use chrono::{DateTime, Utc};
+use hivemind_output_storage::{erasure, DATA_SHARDS};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -19,6 +20,15 @@ pub const MAX_SEALED_BYTES: i64 = 8 * 1024 * 1024 + 64;
 /// kept, so this is a lower bound on age and not a measured availability.
 pub const STABLE_MIN_AGE_SECS: i64 = 24 * 60 * 60;
 pub const STABLE_HEARTBEAT_SECS: i64 = 120;
+
+/// A keeper silent for this long is replaced.
+pub const REPAIR_AFTER_SECS: i64 = 30 * 60;
+/// How often a fully stored object's keepers must send their shards back.
+pub const AUDIT_EVERY_SECS: i64 = 24 * 60 * 60;
+/// A keeper is paid only if it proved possession this close to the end.
+const PROOF_WINDOW_SECS: i64 = 2 * AUDIT_EVERY_SECS;
+/// Share of the fee paid to keepers; the rest is the platform's.
+const KEEPER_PERCENT: i64 = 90;
 
 const MIB: i64 = 1024 * 1024;
 const DAY: i64 = 24 * 60 * 60;
@@ -657,6 +667,9 @@ impl OutputStorage {
     /// Expires objects and drops relayed bytes that are no longer needed.
     pub async fn maintain(&self) -> Result<()> {
         self.expire_due().await?;
+        self.settle_ended().await?;
+        self.audit_due().await?;
+        self.repair_lost().await?;
         sqlx::query(
             "DELETE FROM output_shard_staging s USING output_objects o
              WHERE o.id = s.object_id AND (s.expires_at <= NOW() OR o.state <> 'active')",
@@ -667,6 +680,196 @@ impl OutputStorage {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn request_shards(&self, object_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO output_fetch_requests (object_id, expires_at)
+             VALUES ($1, NOW() + make_interval(secs => $2))
+             ON CONFLICT (object_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+        )
+        .bind(object_id)
+        .bind(STAGING_SECS)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Asks the keepers of fully stored objects to prove they still have them.
+    pub async fn audit_due(&self) -> Result<u64> {
+        let due: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE output_objects o SET audited_at = NOW()
+             WHERE o.state = 'active' AND o.expires_at > NOW()
+               AND (o.audited_at IS NULL OR o.audited_at <= NOW() - make_interval(secs => $1))
+               AND NOT EXISTS (SELECT 1 FROM output_shards s
+                   WHERE s.object_id = o.id AND s.state <> 'stored')
+             RETURNING o.id",
+        )
+        .bind(AUDIT_EVERY_SECS as f64)
+        .fetch_all(&self.pool)
+        .await?;
+        for object_id in &due {
+            self.request_shards(*object_id).await?;
+        }
+        Ok(due.len() as u64)
+    }
+
+    /// Pays the keepers of ended objects, once. Each proven shard earns a fifth
+    /// of the keepers' share of what the owner actually paid.
+    pub async fn settle_ended(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let ended: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+            "UPDATE output_objects SET settled = TRUE
+             WHERE state = 'deleted' AND NOT settled
+             RETURNING id, task_id, owner, charged_cpt - refunded_cpt",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut paid = 0;
+        for (object_id, task_id, owner, fee) in ended {
+            let share = fee.saturating_mul(KEEPER_PERCENT) / 100 / TOTAL_SHARDS as i64;
+            if share <= 0 {
+                continue;
+            }
+            let keepers: Vec<(i16, String, String)> = sqlx::query_as(
+                "SELECT s.shard_index, s.worker_id, w.username FROM output_shards s
+                 JOIN worker_nodes w ON w.worker_id = s.worker_id
+                 WHERE s.object_id = $1
+                   AND s.verified_at >= NOW() - make_interval(secs => $2)",
+            )
+            .bind(object_id)
+            .bind(PROOF_WINDOW_SECS as f64)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (index, worker_id, provider) in keepers {
+                let credited = sqlx::query(
+                    "UPDATE users SET balance = balance + $1, updated_at = NOW()
+                     WHERE username = $2",
+                )
+                .bind(share)
+                .bind(&provider)
+                .execute(&mut *tx)
+                .await?;
+                if credited.rows_affected() != 1 {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO ledger_entries (task_id, payer_user, provider_worker_id,
+                         provider_user, kind, amount_cpt, currency, status, idempotency_key)
+                     VALUES ($1, $2, $3, $4, 'output_storage_provider_credit', $5, 'CPT',
+                         'settled', $6)",
+                )
+                .bind(&task_id)
+                .bind(&owner)
+                .bind(&worker_id)
+                .bind(&provider)
+                .bind(share)
+                .bind(format!("output-storage-credit:{object_id}:{index}"))
+                .execute(&mut *tx)
+                .await?;
+                paid += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(paid)
+    }
+
+    /// Moves the shards of silent keepers to other stable Workers. A shard that
+    /// was stored is rebuilt from any three of the others. Nodepool handles
+    /// ciphertext only, and each rebuilt shard must match its certified digest.
+    pub async fn repair_lost(&self) -> Result<u64> {
+        let lost: Vec<(Uuid, i16, String, i64, String)> = sqlx::query_as(
+            "SELECT s.object_id, s.shard_index, s.state, o.sealed_size, s.sha256
+             FROM output_shards s
+             JOIN output_objects o ON o.id = s.object_id
+             LEFT JOIN worker_nodes w ON w.worker_id = s.worker_id
+             WHERE o.state = 'active' AND o.expires_at > NOW()
+               AND (w.worker_id IS NULL OR NOT w.provider_enabled
+                    OR w.last_heartbeat < NOW() - make_interval(secs => $1))
+             ORDER BY s.object_id, s.shard_index
+             LIMIT 64",
+        )
+        .bind(REPAIR_AFTER_SECS as f64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut moved = 0;
+        for (object_id, index, state, sealed_size, sha256) in lost {
+            let replacement: Option<String> = sqlx::query_scalar(
+                "SELECT w.worker_id FROM worker_nodes w
+                 WHERE w.status IN ('ACTIVE', 'IDLE', 'BUSY') AND w.provider_enabled
+                   AND w.storage_available_gb > 0
+                   AND w.registered_at <= NOW() - make_interval(secs => $2)
+                   AND w.last_heartbeat >= NOW() - make_interval(secs => $3)
+                   AND NOT EXISTS (SELECT 1 FROM output_shards s
+                       WHERE s.object_id = $1 AND s.worker_id = w.worker_id)
+                 ORDER BY random() LIMIT 1",
+            )
+            .bind(object_id)
+            .bind(STABLE_MIN_AGE_SECS as f64)
+            .bind(STABLE_HEARTBEAT_SECS as f64)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(replacement) = replacement else {
+                continue;
+            };
+            // A shard never stored can still be uploaded by the computing Worker.
+            if state == "stored" {
+                let staged: Vec<(i16, Vec<u8>)> = sqlx::query_as(
+                    "SELECT shard_index, bytes FROM output_shard_staging
+                     WHERE object_id = $1 AND expires_at > NOW()",
+                )
+                .bind(object_id)
+                .fetch_all(&self.pool)
+                .await?;
+                if staged.len() < DATA_SHARDS {
+                    self.request_shards(object_id).await?;
+                    continue;
+                }
+                let shards: Vec<erasure::Shard> = staged
+                    .into_iter()
+                    .map(|(i, bytes)| erasure::Shard {
+                        index: i as u8,
+                        bytes,
+                    })
+                    .collect();
+                let sealed =
+                    erasure::decode(&shards, DATA_SHARDS, TOTAL_SHARDS, sealed_size as usize)?;
+                let rebuilt = erasure::encode(&sealed, DATA_SHARDS, TOTAL_SHARDS)?
+                    .swap_remove(index as usize);
+                if rebuilt.sha256() != sha256 {
+                    tracing::warn!(%object_id, index, "rebuilt shard does not match; not moved");
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO output_shard_staging (object_id, shard_index, bytes, expires_at)
+                     VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))
+                     ON CONFLICT (object_id, shard_index)
+                     DO UPDATE SET bytes = EXCLUDED.bytes, expires_at = EXCLUDED.expires_at",
+                )
+                .bind(object_id)
+                .bind(index)
+                .bind(rebuilt.bytes)
+                .bind(STAGING_SECS)
+                .execute(&self.pool)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE output_shards SET worker_id = $3, state = 'assigned', verified_at = NULL
+                 WHERE object_id = $1 AND shard_index = $2",
+            )
+            .bind(object_id)
+            .bind(index)
+            .bind(&replacement)
+            .execute(&self.pool)
+            .await?;
+            // The new keeper is audited once it has stored the shard.
+            sqlx::query("UPDATE output_objects SET audited_at = NULL WHERE id = $1")
+                .bind(object_id)
+                .execute(&self.pool)
+                .await?;
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// What this Worker should do now. Byte-carrying work is one item per call
@@ -775,6 +978,16 @@ impl OutputStorage {
         if expected.is_none_or(|(sha256,)| sha256 != sha256_of(bytes)) {
             return Ok(false);
         }
+        // A keeper returning the exact bytes proves it still has them.
+        sqlx::query(
+            "UPDATE output_shards SET verified_at = NOW()
+             WHERE object_id = $1 AND shard_index = $2 AND worker_id = $3 AND state = 'stored'",
+        )
+        .bind(object_id)
+        .bind(index)
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "INSERT INTO output_shard_staging (object_id, shard_index, bytes, expires_at)
              VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))
@@ -1171,6 +1384,115 @@ mod tests {
         assert_eq!(got.available, vec![0]);
         assert_eq!(got.bytes.as_deref(), Some(&data[..]));
         storage.maintain().await.unwrap();
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn silent_keepers_are_replaced_and_proven_keepers_are_paid_once() {
+        let Ok(fixture) =
+            hivemind_database::postgres::create_isolated_test_pool("output_storage_repair").await
+        else {
+            return;
+        };
+        let pool = fixture.pool.clone();
+        hivemind_database::postgres::run_migrations(&pool)
+            .await
+            .unwrap();
+        for (user, funds) in [("payer", 1000), ("provider", 0)] {
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', $2)",
+            )
+            .bind(user)
+            .bind(funds as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO tasks (task_id, owner) VALUES ('t', 'payer')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for n in 0..5 {
+            worker(&pool, &format!("w{n}"), 2 * DAY).await;
+        }
+        let sealed: Vec<u8> = (0..100u8).collect();
+        let shards = erasure::encode(&sealed, DATA_SHARDS, TOTAL_SHARDS).unwrap();
+        let storage = OutputStorage::new(pool.clone(), 1000);
+        let mut wanted = request("t", "out");
+        wanted.sealed_size = sealed.len() as i64;
+        wanted.holders = vec!["computer".into()];
+        wanted.retention_secs = DAY;
+        wanted.shards = shards
+            .iter()
+            .map(|s| ShardDigest {
+                sha256: s.sha256(),
+                size_bytes: s.bytes.len() as i64,
+            })
+            .collect();
+        let object = storage.place(&wanted).await.unwrap();
+        let keeper = |i: usize| object.shards[i].worker_id.clone();
+        for (i, shard) in shards.iter().enumerate() {
+            assert!(storage
+                .put_shard("computer", object.id, i as i16, &shard.bytes)
+                .await
+                .unwrap());
+            assert!(storage
+                .accept_stored(&keeper(i), object.id, i as i16, &shard.sha256())
+                .await
+                .unwrap());
+        }
+
+        // Keeper 0 goes silent and a spare appears.
+        worker(&pool, "spare", 2 * DAY).await;
+        sqlx::query(
+            "UPDATE worker_nodes SET last_heartbeat = NOW() - INTERVAL '1 hour'
+             WHERE worker_id = $1",
+        )
+        .bind(keeper(0))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // First pass only asks the others for their shards.
+        assert_eq!(storage.repair_lost().await.unwrap(), 0);
+        for (i, shard) in shards.iter().enumerate().skip(1) {
+            assert!(storage
+                .put_shard(&keeper(i), object.id, i as i16, &shard.bytes)
+                .await
+                .unwrap());
+        }
+        assert_eq!(storage.repair_lost().await.unwrap(), 1);
+        assert!(storage
+            .jobs_for("spare")
+            .await
+            .unwrap()
+            .contains(&Job::Store {
+                object_id: object.id,
+                index: 0,
+                sha256: shards[0].sha256(),
+                bytes: shards[0].bytes.clone(),
+            }));
+        assert!(storage
+            .accept_stored("spare", object.id, 0, &shards[0].sha256())
+            .await
+            .unwrap());
+
+        // The spare proves possession when audited; then the object expires.
+        assert_eq!(storage.audit_due().await.unwrap(), 1);
+        assert_eq!(storage.audit_due().await.unwrap(), 0, "not again today");
+        assert!(storage
+            .put_shard("spare", object.id, 0, &shards[0].bytes)
+            .await
+            .unwrap());
+        sqlx::query("UPDATE output_objects SET expires_at = NOW() WHERE id = $1")
+            .bind(object.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        storage.maintain().await.unwrap();
+        storage.maintain().await.unwrap();
+        // 1000 charged, 90% split five ways: 180 for each of the five keepers.
+        assert_eq!(balance(&pool, "provider").await, 900);
+        assert_eq!(balance(&pool, "payer").await, 0);
         fixture.cleanup().await.ok();
     }
 }
