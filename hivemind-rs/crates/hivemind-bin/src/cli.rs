@@ -85,6 +85,8 @@ pub struct SubmitCommand {
     pub output_key: Option<String>,
     /// Days to keep them, at most seven.
     pub output_days: Option<i64>,
+    /// `name=task-id/output`: an earlier stored output used as an input artifact.
+    pub from_outputs: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +160,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         replicas: None,
         output_key: None,
         output_days: None,
+        from_outputs: Vec::new(),
     };
 
     let mut i = 3;
@@ -196,9 +199,22 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
                 }
                 submit.output_days = Some(days);
             }
+            "--from-output" => submit
+                .from_outputs
+                .push(output::parse_from_output(value)?),
             _ => return Err(anyhow!("unknown submit flag {}", flag)),
         }
         i += 2;
+    }
+    if !submit.from_outputs.is_empty() {
+        if submit.output_key.is_none() {
+            return Err(anyhow!(
+                "--from-output needs --output-key, the key that opens the earlier output"
+            ));
+        }
+        if submit.max_cpt_auto {
+            return Err(anyhow!("--from-output cannot be used with --max-cpt auto"));
+        }
     }
     Ok(CliCommand::Submit(submit))
 }
@@ -456,8 +472,6 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
     } else {
         None
     };
-    let prepared = artifacts::PreparedArtifacts::prepare(&submit.input, &submit.artifacts).await?;
-
     let client = reqwest::Client::new();
     let token = login(
         &client,
@@ -466,6 +480,10 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
         &submit.password,
     )
     .await?;
+    let earlier = output::fetch_earlier(&client, &submit, &token).await?;
+    let prepared =
+        artifacts::PreparedArtifacts::prepare_with(&submit.input, &submit.artifacts, earlier)
+            .await?;
 
     let mut max_cpt = submit.max_cpt;
     if let Some(budget) = &local_budget {

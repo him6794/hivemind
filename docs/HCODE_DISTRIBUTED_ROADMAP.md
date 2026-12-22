@@ -67,8 +67,9 @@
     - 設定：Nodepool `HIVEMIND_OUTPUT_CPT_PER_MIB_DAY`（預設 40）；Worker `HIVEMIND_OUTPUT_SHARD_DIR`（可設 `off`）、`HIVEMIND_OUTPUT_SHARD_MB`（預設 1024）。
   - 限制：至少要 5 台註冊滿 24 小時且 120 秒內有心跳的 Worker（不含被停用者）；執行 Worker 要在 24 小時內在線才能上傳分片；執行 Worker 本機的明文輸出仍依輸出儲存的 TTL 保留最多 24 小時；私鑰遺失無法復原。
   - 抽查、修補與分潤（本機實跑驗證）：儲存完成後及其後每 24 小時，持有者須傳回分片並符合雜湊；持有者失聯 30 分鐘即由任 3 片重建並放到另一台穩定 Worker；物件結束時，實付儲存費的 90% 平分 5 份，只付給 48 小時內通過抽查的持有者，10% 歸平台（費用過低、單份不足 1 CPT 時不分配）。
-  - 限制：儲存收益記為 `output_storage_provider_credit`，尚未顯示在 Provider 收益頁面；抽查會讓完整分片經 Nodepool 傳輸一次。
-  - 未完成：後續任務以 `load_tensor` 讀上游輸出、Python／JS SDK 與網頁介面。
+  - 限制：儲存收益記為 `output_storage_provider_credit`，併入 Provider 收益查詢；抽查會讓完整分片經 Nodepool 傳輸一次。
+  - 串接：`hivemind submit … --output-key owner.key --from-output 別名=<任務ID>/<輸出名>`，CLI 在擁有者端取回解密後當成輸入上傳，程式以 `load_tensor("別名", "輸出名")` 讀取。因為是一般輸入，Nodepool 與執行 Worker 會看到其內容。
+  - 未完成：Python／JS SDK 與網頁介面。
   - 未完成：Worker 在 overlay 上提供輸出的讀取端點、複製到其他 Worker、後續任務以 P2P 讀取輸出、保存期限的 Nodepool 端記錄與清除、對外 API。
 - [ ] Nodepool 擁有父 Job、子任務與依賴圖；限制節點數、深度、資料量並拒絕循環。
 - [ ] map／reduce、固定分片與合併順序，以及計畫身分綁定。

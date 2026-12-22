@@ -38,14 +38,7 @@ pub fn parse_output_args(args: &[String]) -> Result<OutputCommand> {
         Some("fetch") if args.len() >= 5 => {
             let (task_id, name) = (args[3].clone(), args[4].clone());
             ensure!(super::is_safe_task_id(&task_id), "invalid task id");
-            ensure!(
-                !name.is_empty()
-                    && name.len() <= 64
-                    && name
-                        .bytes()
-                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')),
-                "invalid output name"
-            );
+            ensure!(is_output_name(&name), "invalid output name");
             let (mut key, mut out, mut username, mut password) = (None, None, None, None);
             let mut api_base = default_api_base();
             for pair in args[5..].chunks(2) {
@@ -146,7 +139,19 @@ pub async fn fetch_output(
     let url = format!("{api_base}/api/tasks/{task_id}/outputs/{name}");
     let deadline = std::time::Instant::now() + wait;
     let ready = loop {
-        let reply = get(client, &url, token).await?;
+        let reply = match get(client, &url, token).await {
+            Ok(reply) => reply,
+            // A task that has just finished is placed within seconds. Other
+            // refusals (balance, Workers, expiry) are reported at once.
+            Err(error)
+                if error.to_string().contains("placement is pending")
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(retry).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if reply.available_shards.len() >= DATA_SHARDS {
             break reply;
         }
@@ -171,6 +176,64 @@ pub async fn fetch_output(
         "the rebuilt output does not match its certified digest"
     );
     seal::open(owner_key, task_id, name, &sealed)
+}
+
+/// Parses `name=task-id/output`.
+pub fn parse_from_output(spec: &str) -> Result<(String, String, String)> {
+    let (alias, source) = spec
+        .split_once('=')
+        .context("--from-output requires name=task-id/output")?;
+    let (task_id, name) = source
+        .split_once('/')
+        .context("--from-output requires name=task-id/output")?;
+    ensure!(
+        !alias.is_empty() && super::is_safe_task_id(task_id) && is_output_name(name),
+        "invalid --from-output value"
+    );
+    Ok((alias.to_owned(), task_id.to_owned(), name.to_owned()))
+}
+
+/// Fetches and decrypts, on this machine, the earlier outputs a submission uses.
+/// They are then uploaded like any other input, so Nodepool and the executing
+/// Workers see their content.
+pub async fn fetch_earlier(
+    client: &reqwest::Client,
+    submit: &super::SubmitCommand,
+    token: &str,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    if submit.from_outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key_file = submit
+        .output_key
+        .as_ref()
+        .context("--from-output needs --output-key")?;
+    let key = read_owner_key(key_file)?;
+    let mut artifacts = Vec::new();
+    for (alias, task_id, name) in &submit.from_outputs {
+        let bytes = fetch_output(
+            client,
+            &submit.api_base,
+            token,
+            task_id,
+            name,
+            &key,
+            WAIT_FOR_SHARDS,
+            RETRY_EVERY,
+        )
+        .await
+        .with_context(|| format!("cannot use output {name} of task {task_id}"))?;
+        artifacts.push((alias.clone(), bytes));
+    }
+    Ok(artifacts)
+}
+
+fn is_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
 pub async fn run_output(command: OutputCommand) -> Result<()> {
@@ -241,6 +304,25 @@ mod tests {
         bad[4] = "../x";
         assert!(parse_output_args(&args(&bad)).is_err());
         assert!(parse_output_args(&args(&["hivemind", "output"])).is_err());
+    }
+
+    #[test]
+    fn from_output_names_an_alias_a_task_and_an_output() {
+        assert_eq!(
+            parse_from_output("w=task-1/weights").unwrap(),
+            ("w".into(), "task-1".into(), "weights".into())
+        );
+        for bad in ["weights", "w=task", "=t/o", "w=../x/o", "w=t/Bad Name"] {
+            assert!(parse_from_output(bad).is_err(), "{bad}");
+        }
+        let submit = |extra: &[&str]| {
+            let mut all = vec!["hivemind", "submit", "job.hc", "--from-output", "w=t/o"];
+            all.extend_from_slice(extra);
+            crate::cli::parse_cli_args(&args(&all))
+        };
+        assert!(submit(&["--output-key", "k"]).is_ok());
+        assert!(submit(&[]).is_err());
+        assert!(submit(&["--output-key", "k", "--max-cpt", "auto"]).is_err());
     }
 
     #[test]

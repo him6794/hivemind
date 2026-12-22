@@ -4827,7 +4827,8 @@ impl MasterNodeService for GrpcMasterNodeService {
             "SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT
              FROM ledger_entries
              WHERE status = 'settled'
-               AND (kind = 'provider_credit' OR kind ~ '^consensus_provider_credit_[0-9]+$')
+               AND (kind IN ('provider_credit', 'output_storage_provider_credit')
+                    OR kind ~ '^consensus_provider_credit_[0-9]+$')
                AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
                     SELECT worker_id FROM worker_nodes WHERE username = $1
                )))",
@@ -4850,7 +4851,8 @@ impl MasterNodeService for GrpcMasterNodeService {
             "SELECT task_id, payer_user, provider_worker_id, amount_cpt, status, created_at
              FROM ledger_entries
              WHERE status = 'settled'
-               AND (kind = 'provider_credit' OR kind ~ '^consensus_provider_credit_[0-9]+$')
+               AND (kind IN ('provider_credit', 'output_storage_provider_credit')
+                    OR kind ~ '^consensus_provider_credit_[0-9]+$')
                AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
                     SELECT worker_id FROM worker_nodes WHERE username = $1
                )))
@@ -12724,6 +12726,13 @@ pub(crate) mod tests {
                 400,
                 "settled",
             ),
+            (
+                "output_storage_provider_credit",
+                Some(worker_id.as_str()),
+                Some(owner.as_str()),
+                50,
+                "settled",
+            ),
         ];
         for (index, (kind, provider_worker_id, provider_user, amount, status)) in
             rows.into_iter().enumerate()
@@ -12756,8 +12765,8 @@ pub(crate) mod tests {
             .unwrap()
             .into_inner();
         assert!(owner_response.success);
-        assert_eq!(owner_response.total_earned_cpt, 100);
-        assert_eq!(owner_response.entries.len(), 4);
+        assert_eq!(owner_response.total_earned_cpt, 150);
+        assert_eq!(owner_response.entries.len(), 5);
         assert!(owner_response
             .entries
             .iter()
@@ -12768,7 +12777,7 @@ pub(crate) mod tests {
             .map(|entry| entry.amount_cpt)
             .collect::<Vec<_>>();
         owner_amounts.sort_unstable();
-        assert_eq!(owner_amounts, vec![10, 20, 30, 40]);
+        assert_eq!(owner_amounts, vec![10, 20, 30, 40, 50]);
         assert_eq!(
             owner_response
                 .entries

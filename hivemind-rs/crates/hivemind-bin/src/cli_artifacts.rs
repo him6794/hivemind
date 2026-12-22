@@ -32,10 +32,20 @@ impl PreparedArtifacts {
     }
 
     pub async fn prepare(input: &str, specs: &[(String, String)]) -> Result<Option<Self>> {
-        if specs.is_empty() {
+        Self::prepare_with(input, specs, Vec::new()).await
+    }
+
+    /// Like `prepare`, plus artifacts already in memory, so decrypted bytes never
+    /// have to be written to disk first.
+    pub async fn prepare_with(
+        input: &str,
+        specs: &[(String, String)],
+        in_memory: Vec<(String, Vec<u8>)>,
+    ) -> Result<Option<Self>> {
+        if specs.is_empty() && in_memory.is_empty() {
             return Ok(None);
         }
-        if specs.len() > MAX_ARTIFACTS {
+        if specs.len() + in_memory.len() > MAX_ARTIFACTS {
             bail!("too many tensor artifacts");
         }
         let input: serde_json::Value = serde_json::from_str(if input.trim().is_empty() {
@@ -46,11 +56,8 @@ impl PreparedArtifacts {
         let mut files = Vec::new();
         let mut names = std::collections::BTreeSet::new();
         let mut total = 0;
+        let mut sources = Vec::new();
         for (name, path) in specs {
-            validate_artifact_id(name).map_err(anyhow::Error::msg)?;
-            if !names.insert(name) {
-                bail!("duplicate artifact name: {name}");
-            }
             let file = tokio::fs::File::open(path)
                 .await
                 .map_err(|error| anyhow!("cannot open artifact {path}: {error}"))?;
@@ -62,8 +69,16 @@ impl PreparedArtifacts {
             file.take(MAX_FILE_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .await?;
+            sources.push((name.clone(), bytes));
+        }
+        sources.extend(in_memory);
+        for (name, bytes) in sources {
+            validate_artifact_id(&name).map_err(anyhow::Error::msg)?;
+            if !names.insert(name.clone()) {
+                bail!("duplicate artifact name: {name}");
+            }
             if bytes.len() as u64 > MAX_FILE_BYTES {
-                bail!("artifact exceeds 64 MiB: {path}");
+                bail!("artifact exceeds 64 MiB: {name}");
             }
             total += bytes.len() as u64;
             if total > MAX_TOTAL_BYTES {
@@ -81,7 +96,7 @@ impl PreparedArtifacts {
                 })
                 .collect();
             let manifest = ArtifactManifest {
-                artifact_id: name.clone(),
+                artifact_id: name,
                 role: ArtifactRole::Input,
                 size_bytes: bytes.len() as u64,
                 mime_type: "application/x-safetensors".into(),
