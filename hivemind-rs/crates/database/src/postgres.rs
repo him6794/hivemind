@@ -2389,6 +2389,10 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
         sqlx::query(statement).execute(&mut *tx).await?;
     }
 
+    sqlx::query("ALTER TABLE task_output_keys ADD COLUMN IF NOT EXISTS problem TEXT;")
+        .execute(&mut *tx)
+        .await?;
+
     tracing::info!("Database migrations completed successfully");
     tx.commit().await?;
     Ok(())

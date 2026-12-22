@@ -47,8 +47,16 @@ fn associated_data(task_id: &str, name: &str) -> Vec<u8> {
     [task_id.as_bytes(), b"\0", name.as_bytes()].concat()
 }
 
-fn message_key(shared: &[u8; 32], ephemeral: &[u8; 32], recipient: &[u8; 32], aad: &[u8]) -> [u8; 32] {
-    hmac(shared, &[b"hivemind-output-key-v2\0", ephemeral, recipient, aad])
+fn message_key(
+    shared: &[u8; 32],
+    ephemeral: &[u8; 32],
+    recipient: &[u8; 32],
+    aad: &[u8],
+) -> [u8; 32] {
+    hmac(
+        shared,
+        &[b"hivemind-output-key-v2\0", ephemeral, recipient, aad],
+    )
 }
 
 fn nonce(key: &[u8; 32]) -> [u8; NONCE_BYTES] {
@@ -69,7 +77,12 @@ pub fn seal(
     let aad = associated_data(task_id, name);
     let ephemeral_secret = StaticSecret::from(hmac(
         salt,
-        &[b"hivemind-output-ephemeral-v2\0", recipient, &aad, plaintext],
+        &[
+            b"hivemind-output-ephemeral-v2\0",
+            recipient,
+            &aad,
+            plaintext,
+        ],
     ));
     let ephemeral_public = PublicKey::from(&ephemeral_secret).to_bytes();
     let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(*recipient));
@@ -78,7 +91,10 @@ pub fn seal(
     let body = ChaCha20Poly1305::new((&key).into())
         .encrypt(
             Nonce::from_slice(&nonce(&key)),
-            Payload { msg: plaintext, aad: &aad },
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
         )
         .map_err(|_| anyhow::anyhow!("sealing failed"))?;
     let mut out = Vec::with_capacity(KEY_BYTES + body.len());
@@ -102,13 +118,19 @@ pub fn open(
     let secret = StaticSecret::from(*owner_secret);
     let recipient = PublicKey::from(&secret).to_bytes();
     let shared = secret.diffie_hellman(&PublicKey::from(ephemeral));
-    ensure!(shared.was_contributory(), "sealed output failed verification");
+    ensure!(
+        shared.was_contributory(),
+        "sealed output failed verification"
+    );
     let aad = associated_data(task_id, name);
     let key = message_key(shared.as_bytes(), &ephemeral, &recipient, &aad);
     ChaCha20Poly1305::new((&key).into())
         .decrypt(
             Nonce::from_slice(&nonce(&key)),
-            Payload { msg: body, aad: &aad },
+            Payload {
+                msg: body,
+                aad: &aad,
+            },
         )
         .map_err(|_| anyhow::anyhow!("sealed output failed verification"))
 }
@@ -138,7 +160,10 @@ mod tests {
         assert_ne!(a, seal(&pk, &SALT, "t", "n", b"other").unwrap());
         assert_ne!(a, seal(&pk, &[4; 32], "t", "n", b"same").unwrap());
         assert_ne!(a, seal(&pk, &SALT, "t", "m", b"same").unwrap());
-        assert_ne!(a, seal(&public_key(&[11; 32]), &SALT, "t", "n", b"same").unwrap());
+        assert_ne!(
+            a,
+            seal(&public_key(&[11; 32]), &SALT, "t", "n", b"same").unwrap()
+        );
     }
 
     #[test]
@@ -167,9 +192,12 @@ mod tests {
     fn sealed_output_survives_sharding() {
         let plain: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
         let sealed = seal(&public_key(&OWNER), &SALT, "t", "n", &plain).unwrap();
-        let shards = crate::erasure::encode(&sealed, crate::DATA_SHARDS, crate::TOTAL_SHARDS).unwrap();
+        let shards =
+            crate::erasure::encode(&sealed, crate::DATA_SHARDS, crate::TOTAL_SHARDS).unwrap();
         let pick = vec![shards[4].clone(), shards[0].clone(), shards[2].clone()];
-        let rebuilt = crate::erasure::decode(&pick, crate::DATA_SHARDS, crate::TOTAL_SHARDS, sealed.len()).unwrap();
+        let rebuilt =
+            crate::erasure::decode(&pick, crate::DATA_SHARDS, crate::TOTAL_SHARDS, sealed.len())
+                .unwrap();
         assert_eq!(open(&OWNER, "t", "n", &rebuilt).unwrap(), plain);
     }
 }

@@ -82,7 +82,10 @@ impl ShardStore {
     fn shard_path(&self, object_id: &str, index: u32) -> Result<PathBuf> {
         let id = uuid::Uuid::parse_str(object_id).context("invalid object id")?;
         ensure!((index as usize) < TOTAL_SHARDS, "invalid shard index");
-        Ok(self.root.join("shards").join(format!("{}-{index}", id.simple())))
+        Ok(self
+            .root
+            .join("shards")
+            .join(format!("{}-{index}", id.simple())))
     }
 
     fn used_bytes(&self) -> u64 {
@@ -152,7 +155,9 @@ pub fn seal_claims(
     store: &ShardStore,
     plaintext: impl Fn(&OutputArtifactClaim) -> Option<Vec<u8>>,
 ) -> Result<Vec<OutputArtifactClaim>> {
-    let recipient: [u8; 32] = recipient_key.try_into().context("output key must be 32 bytes")?;
+    let recipient: [u8; 32] = recipient_key
+        .try_into()
+        .context("output key must be 32 bytes")?;
     let salt: [u8; 32] = salt.try_into().context("output salt must be 32 bytes")?;
     claims
         .iter()
@@ -166,7 +171,10 @@ pub fn seal_claims(
                 name: claim.name.clone(),
                 sha256,
                 size_bytes: sealed.len() as u64,
-                shard_sha256: shards_of(&sealed)?.iter().map(erasure::Shard::sha256).collect(),
+                shard_sha256: shards_of(&sealed)?
+                    .iter()
+                    .map(erasure::Shard::sha256)
+                    .collect(),
             })
         })
         .collect()
@@ -207,7 +215,10 @@ async fn run_job(
         }
         "store" => {
             ensure!(sha256_of(&job.bytes) == job.sha256, "shard does not match");
-            store.write(&store.shard_path(&job.object_id, job.shard_index)?, &job.bytes)?;
+            store.write(
+                &store.shard_path(&job.object_id, job.shard_index)?,
+                &job.bytes,
+            )?;
             client.confirm(confirm(false)).await?;
         }
         "return" => {
@@ -340,9 +351,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ShardStore::open(dir.path(), 10).unwrap();
         assert!(store.shard_path("../escape", 0).is_err());
-        assert!(store.shard_path(&uuid::Uuid::new_v4().to_string(), 5).is_err());
+        assert!(store
+            .shard_path(&uuid::Uuid::new_v4().to_string(), 5)
+            .is_err());
         assert!(store.sealed_path("sha256:../x").is_err());
-        let path = store.shard_path(&uuid::Uuid::new_v4().to_string(), 1).unwrap();
+        let path = store
+            .shard_path(&uuid::Uuid::new_v4().to_string(), 1)
+            .unwrap();
         assert!(store.write(&path, &[0; 11]).is_err());
         store.write(&path, &[0; 10]).unwrap();
         store.sweep(SystemTime::now() + SHARD_TTL + Duration::from_secs(60));

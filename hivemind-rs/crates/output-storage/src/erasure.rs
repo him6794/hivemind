@@ -30,8 +30,8 @@ fn tables() -> &'static Tables {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x: u16 = 1;
-        for i in 0..255 {
-            exp[i] = x as u8;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x as u8;
             log[x as usize] = i as u8;
             x <<= 1;
             if x & 0x100 != 0 {
@@ -207,7 +207,11 @@ mod tests {
                 for b in a + 1..5 {
                     for c in b + 1..5 {
                         let pick = vec![shards[c].clone(), shards[a].clone(), shards[b].clone()];
-                        assert_eq!(decode(&pick, 3, 5, len).unwrap(), data, "{a}{b}{c} len {len}");
+                        assert_eq!(
+                            decode(&pick, 3, 5, len).unwrap(),
+                            data,
+                            "{a}{b}{c} len {len}"
+                        );
                     }
                 }
             }
@@ -239,6 +243,9 @@ mod tests {
 
     #[test]
     fn encoding_is_deterministic() {
-        assert_eq!(encode(&sample(77), 3, 5).unwrap(), encode(&sample(77), 3, 5).unwrap());
+        assert_eq!(
+            encode(&sample(77), 3, 5).unwrap(),
+            encode(&sample(77), 3, 5).unwrap()
+        );
     }
 }

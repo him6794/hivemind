@@ -3540,11 +3540,20 @@ impl hivemind_proto::output_storage_service_server::OutputStorageService
             ),
             None => None,
         };
-        let found = output_storage(&self.state)
+        let storage = output_storage(&self.state);
+        let Some(found) = storage
             .fetch(&claims.sub, &req.task_id, &req.name, index)
             .await
             .map_err(storage_failure)?
-            .ok_or_else(|| Status::not_found("output not found"))?;
+        else {
+            let reason = storage
+                .why_missing(&claims.sub, &req.task_id, &req.name)
+                .await
+                .map_err(storage_failure)?;
+            return Err(Status::not_found(
+                reason.unwrap_or_else(|| "output not found".into()),
+            ));
+        };
         Ok(Response::new(hivemind_proto::FetchOutputResponse {
             sealed_sha256: found.sealed_sha256,
             sealed_size: found.sealed_size,

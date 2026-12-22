@@ -119,10 +119,9 @@ fn validate(request: &PlacementRequest) -> Result<()> {
     );
     ensure!(
         request.shards.len() == TOTAL_SHARDS
-            && request
-                .shards
-                .iter()
-                .all(|s| is_digest(&s.sha256) && s.size_bytes > 0 && s.size_bytes <= MAX_SEALED_BYTES),
+            && request.shards.iter().all(|s| is_digest(&s.sha256)
+                && s.size_bytes > 0
+                && s.size_bytes <= MAX_SEALED_BYTES),
         "exactly five valid shard digests are required"
     );
     Ok(())
@@ -200,7 +199,7 @@ impl OutputStorage {
 
         let workers: Vec<String> = sqlx::query_scalar(
             "SELECT worker_id FROM worker_nodes
-             WHERE status = 'ACTIVE' AND provider_enabled
+             WHERE status IN ('ACTIVE', 'IDLE', 'BUSY') AND provider_enabled
                AND storage_available_gb > 0
                AND registered_at <= NOW() - make_interval(secs => $1)
                AND last_heartbeat >= NOW() - make_interval(secs => $2)
@@ -452,10 +451,25 @@ const STAGING_SECS: f64 = 600.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
-    Upload { object_id: Uuid, sealed_sha256: String },
-    Store { object_id: Uuid, index: i16, sha256: String, bytes: Vec<u8> },
-    Return { object_id: Uuid, index: i16, sha256: String },
-    Delete { object_id: Uuid, index: i16 },
+    Upload {
+        object_id: Uuid,
+        sealed_sha256: String,
+    },
+    Store {
+        object_id: Uuid,
+        index: i16,
+        sha256: String,
+        bytes: Vec<u8>,
+    },
+    Return {
+        object_id: Uuid,
+        index: i16,
+        sha256: String,
+    },
+    Delete {
+        object_id: Uuid,
+        index: i16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -513,7 +527,10 @@ impl OutputStorage {
     /// Places the outputs of certified tasks that asked for storage. A task that
     /// cannot be placed (balance, Workers) is retried for as long as the
     /// computing Workers still hold the bytes.
-    pub async fn place_certified(&self, repo: &crate::task_repository::TaskRepository) -> Result<u64> {
+    pub async fn place_certified(
+        &self,
+        repo: &crate::task_repository::TaskRepository,
+    ) -> Result<u64> {
         let due: Vec<(String, i64)> = sqlx::query_as(
             "SELECT k.task_id, k.retention_secs FROM task_output_keys k
              JOIN tasks t ON t.task_id = k.task_id AND t.owner = k.owner
@@ -553,6 +570,20 @@ impl OutputStorage {
                     Err(error) => {
                         complete = false;
                         tracing::warn!(task_id = %task_id, error = %error, "output not stored yet");
+                        // Only the reasons an owner can act on are kept verbatim.
+                        let text = error.to_string();
+                        let problem = if text.starts_with("not enough stable Workers")
+                            || text.starts_with("insufficient balance")
+                        {
+                            text
+                        } else {
+                            "storage is temporarily unavailable".to_owned()
+                        };
+                        sqlx::query("UPDATE task_output_keys SET problem = $2 WHERE task_id = $1")
+                            .bind(&task_id)
+                            .bind(problem)
+                            .execute(&self.pool)
+                            .await?;
                     }
                 }
             }
@@ -564,6 +595,63 @@ impl OutputStorage {
             }
         }
         Ok(placed)
+    }
+
+    /// Why the owner's output cannot be fetched. `None` for a task that is not
+    /// theirs, so the answer never reveals that another account's task exists.
+    pub async fn why_missing(
+        &self,
+        owner: &str,
+        task_id: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 AND owner = $2")
+                .bind(task_id)
+                .bind(owner)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(status) = status else {
+            return Ok(None);
+        };
+        let gone: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM output_objects
+                 WHERE task_id = $1 AND name = $2 AND owner = $3)",
+        )
+        .bind(task_id)
+        .bind(name)
+        .bind(owner)
+        .fetch_one(&self.pool)
+        .await?;
+        if gone {
+            return Ok(Some("this output has expired or was deleted".into()));
+        }
+        let request: Option<(bool, Option<String>, bool, bool)> = sqlx::query_as(
+            "SELECT k.placed_at IS NOT NULL, k.problem, c.task_id IS NOT NULL,
+                    COALESCE(c.created_at <= NOW() - INTERVAL '24 hours', FALSE)
+             FROM task_output_keys k
+             LEFT JOIN managed_consensus_certificates c ON c.task_id = k.task_id
+             WHERE k.task_id = $1 AND k.owner = $2",
+        )
+        .bind(task_id)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Some(match request {
+            None => "this task did not ask for output storage (submit with --output-key)".into(),
+            Some((true, ..)) => "the task saved no output with this name".into(),
+            Some((_, _, false, _)) => {
+                format!("the task has no certified result yet (status {status})")
+            }
+            Some((_, problem, _, gave_up)) => {
+                let problem = problem.unwrap_or_else(|| "placement is pending".into());
+                if gave_up {
+                    format!("the output was not stored within 24 hours and is lost: {problem}")
+                } else {
+                    format!("not stored yet, Nodepool keeps retrying: {problem}")
+                }
+            }
+        }))
     }
 
     /// Expires objects and drops relayed bytes that are no longer needed.
@@ -604,10 +692,14 @@ impl OutputStorage {
         .bind(worker_id)
         .fetch_all(&self.pool)
         .await?;
-        jobs.extend(uploads.into_iter().map(|(object_id, sealed_sha256)| Job::Upload {
-            object_id,
-            sealed_sha256,
-        }));
+        jobs.extend(
+            uploads
+                .into_iter()
+                .map(|(object_id, sealed_sha256)| Job::Upload {
+                    object_id,
+                    sealed_sha256,
+                }),
+        );
 
         let store: Option<(Uuid, i16, String, Vec<u8>)> = sqlx::query_as(
             "SELECT s.object_id, s.shard_index, s.sha256, g.bytes FROM output_shards s
@@ -643,11 +735,15 @@ impl OutputStorage {
         .bind(worker_id)
         .fetch_all(&self.pool)
         .await?;
-        jobs.extend(returns.into_iter().map(|(object_id, index, sha256)| Job::Return {
-            object_id,
-            index,
-            sha256,
-        }));
+        jobs.extend(
+            returns
+                .into_iter()
+                .map(|(object_id, index, sha256)| Job::Return {
+                    object_id,
+                    index,
+                    sha256,
+                }),
+        );
         Ok(jobs)
     }
 
@@ -845,7 +941,8 @@ mod tests {
     #[tokio::test]
     async fn placement_charges_once_and_deletion_refunds_and_reaches_the_workers() {
         let Ok(fixture) =
-            hivemind_database::postgres::create_isolated_test_pool("output_storage_lifecycle").await
+            hivemind_database::postgres::create_isolated_test_pool("output_storage_lifecycle")
+                .await
         else {
             return;
         };
@@ -854,12 +951,14 @@ mod tests {
             .await
             .unwrap();
         for (user, funds) in [("payer", 1000), ("poor", 10)] {
-            sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', $2)")
-                .bind(user)
-                .bind(funds as i64)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', $2)",
+            )
+            .bind(user)
+            .bind(funds as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         for (task, owner) in [("t1", "payer"), ("t2", "poor")] {
             sqlx::query("INSERT INTO tasks (task_id, owner) VALUES ($1, $2)")
@@ -880,6 +979,13 @@ mod tests {
         assert_eq!(balance(&pool, "payer").await, 1000);
 
         worker(&pool, "w4", 2 * DAY).await;
+        // A heartbeat reports IDLE or BUSY, not the column default.
+        sqlx::query(
+            "UPDATE worker_nodes SET status = CASE WHEN worker_id = 'w0' THEN 'BUSY' ELSE 'IDLE' END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         // 3 MiB (rounded up) for 3 days at 40.
         let placed = storage.place(&request("t1", "out")).await.unwrap();
         assert_eq!(placed.charged_cpt, 360);
@@ -928,7 +1034,11 @@ mod tests {
         );
         assert_eq!(balance(&pool, "payer").await, 880);
         assert_eq!(storage.delete("payer", "t1", "out").await.unwrap(), None);
-        assert!(storage.locate("payer", "t1", "out").await.unwrap().is_none());
+        assert!(storage
+            .locate("payer", "t1", "out")
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             storage.shards_to_delete(&first.worker_id).await.unwrap(),
             vec![(placed.id, 0)]
@@ -957,6 +1067,24 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        let why = |owner: &'static str, task: &'static str| {
+            let storage = &storage;
+            async move { storage.why_missing(owner, task, "second").await.unwrap() }
+        };
+        assert_eq!(why("poor", "t1").await, None, "not their task");
+        assert!(why("payer", "t1")
+            .await
+            .unwrap()
+            .contains("expired or was deleted"));
+        assert!(why("poor", "t2").await.unwrap().contains("did not ask"));
+        storage
+            .set_task_key("t2", "poor", &[1; 32], &[2; 32], 0)
+            .await
+            .unwrap();
+        assert!(why("poor", "t2")
+            .await
+            .unwrap()
+            .contains("no certified result"));
         assert_eq!(storage.expire_due().await.unwrap(), 1);
         assert_eq!(balance(&pool, "payer").await, 520);
 
@@ -981,19 +1109,36 @@ mod tests {
                 object_id: object.id,
                 sealed_sha256: relay.sealed_sha256.clone()
             }));
-        assert!(!storage.put_shard("intruder", object.id, 0, &data).await.unwrap());
-        assert!(!storage.put_shard("computer", object.id, 0, b"wrong").await.unwrap());
-        assert!(storage.put_shard("computer", object.id, 0, &data).await.unwrap());
-        assert!(storage.jobs_for(&keeper).await.unwrap().iter().any(|job| matches!(
-            job,
-            Job::Store { bytes, .. } if *bytes == data
-        )));
+        assert!(!storage
+            .put_shard("intruder", object.id, 0, &data)
+            .await
+            .unwrap());
+        assert!(!storage
+            .put_shard("computer", object.id, 0, b"wrong")
+            .await
+            .unwrap());
+        assert!(storage
+            .put_shard("computer", object.id, 0, &data)
+            .await
+            .unwrap());
+        assert!(storage
+            .jobs_for(&keeper)
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| matches!(
+                job,
+                Job::Store { bytes, .. } if *bytes == data
+            )));
         assert!(storage
             .accept_stored(&keeper, object.id, 0, &sha256_of(&data))
             .await
             .unwrap());
         // Nothing returns until the owner asks, and a stranger's ask does nothing.
-        assert!(!storage.put_shard(&keeper, object.id, 0, &data).await.unwrap());
+        assert!(!storage
+            .put_shard(&keeper, object.id, 0, &data)
+            .await
+            .unwrap());
         assert!(storage
             .fetch("poor", "t1", "relay", None)
             .await
@@ -1005,12 +1150,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(asked.available.is_empty());
-        assert!(storage.jobs_for(&keeper).await.unwrap().contains(&Job::Return {
-            object_id: object.id,
-            index: 0,
-            sha256: sha256_of(&data)
-        }));
-        assert!(storage.put_shard(&keeper, object.id, 0, &data).await.unwrap());
+        assert!(storage
+            .jobs_for(&keeper)
+            .await
+            .unwrap()
+            .contains(&Job::Return {
+                object_id: object.id,
+                index: 0,
+                sha256: sha256_of(&data)
+            }));
+        assert!(storage
+            .put_shard(&keeper, object.id, 0, &data)
+            .await
+            .unwrap());
         let got = storage
             .fetch("payer", "t1", "relay", Some(0))
             .await

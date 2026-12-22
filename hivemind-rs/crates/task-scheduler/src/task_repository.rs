@@ -16464,6 +16464,24 @@ mod tests {
             repo.task_output_key(&task.task_id).await.unwrap(),
             Some((vec![1; 32], vec![2; 32]))
         );
+        // Without money the reason is kept for the owner, and a later pass succeeds.
+        sqlx::query("UPDATE users SET balance = 0 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0);
+        let why = storage
+            .why_missing(&task.owner, &task.task_id, "a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("insufficient balance"), "{why}");
+        sqlx::query("UPDATE users SET balance = 1000 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
         assert_eq!(storage.place_certified(&repo).await.unwrap(), 2);
         assert_eq!(storage.place_certified(&repo).await.unwrap(), 0);
         let stored = storage

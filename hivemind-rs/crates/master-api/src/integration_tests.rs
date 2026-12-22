@@ -1665,11 +1665,11 @@ async fn worker_and_job_routes_answer_for_an_account_with_no_activity() {
 
     let (status, workers) = master_json(app.clone(), "GET", "/api/workers", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{workers}");
-    assert!(workers["workers"].as_array().map_or(true, Vec::is_empty), "{workers}");
+    assert!(workers["workers"].as_array().is_none_or(Vec::is_empty), "{workers}");
 
     let (status, jobs) = master_json(app.clone(), "GET", "/api/jobs", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{jobs}");
-    assert!(jobs["jobs"].as_array().map_or(true, Vec::is_empty), "{jobs}");
+    assert!(jobs["jobs"].as_array().is_none_or(Vec::is_empty), "{jobs}");
 
     for (method, uri) in [
         ("GET", "/api/jobs/no-such-job"),

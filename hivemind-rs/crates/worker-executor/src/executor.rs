@@ -462,7 +462,7 @@ fn execute_managed_function_task_with_artifacts(
     );
 
     Ok(super::TaskResult {
-        saved_outputs: saved_outputs,
+        saved_outputs,
         task_id: task.task_id.clone(),
         success: true,
         output: Some(output),

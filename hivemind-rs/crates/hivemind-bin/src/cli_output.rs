@@ -102,10 +102,7 @@ pub fn read_owner_key(path: &str) -> Result<[u8; 32]> {
 /// The public key and a fresh salt to send with a submission.
 pub fn submission_fields(key_file: &str) -> Result<(String, String)> {
     let public = seal::public_key(&read_owner_key(key_file)?);
-    Ok((
-        hex::encode(public),
-        hex::encode(rand::random::<[u8; 32]>()),
-    ))
+    Ok((hex::encode(public), hex::encode(rand::random::<[u8; 32]>())))
 }
 
 #[derive(serde::Deserialize)]
@@ -135,6 +132,7 @@ async fn get(client: &reqwest::Client, url: &str, token: &str) -> Result<FetchRe
 }
 
 /// Waits for enough shards, rebuilds the sealed bytes and decrypts them here.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_output(
     client: &reqwest::Client,
     api_base: &str,
@@ -223,8 +221,19 @@ mod tests {
     #[test]
     fn parsing_requires_the_key_and_refuses_unsafe_names() {
         let base = [
-            "hivemind", "output", "fetch", "t1", "weights", "--key", "k", "--out", "o",
-            "--username", "u", "--password", "p",
+            "hivemind",
+            "output",
+            "fetch",
+            "t1",
+            "weights",
+            "--key",
+            "k",
+            "--out",
+            "o",
+            "--username",
+            "u",
+            "--password",
+            "p",
         ];
         assert!(parse_output_args(&args(&base)).is_ok());
         assert!(parse_output_args(&args(&base[..5])).is_err());
@@ -314,13 +323,14 @@ mod fetch_tests {
         let wait = Duration::from_secs(5);
         let fetch = |base: String, key: [u8; 32]| {
             let client = client.clone();
-            async move {
-                fetch_output(&client, &base, "token", "t1", "weights", &key, wait, wait).await
-            }
+            async move { fetch_output(&client, &base, "token", "t1", "weights", &key, wait, wait).await }
         };
         let good = master(sealed.clone(), false).await;
         assert_eq!(fetch(good.clone(), owner).await.unwrap(), plain);
-        assert!(fetch(good, [4; 32]).await.is_err(), "another key opens nothing");
+        assert!(
+            fetch(good, [4; 32]).await.is_err(),
+            "another key opens nothing"
+        );
         assert!(fetch(master(sealed, true).await, owner).await.is_err());
     }
 }
