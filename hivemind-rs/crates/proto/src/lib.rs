@@ -276,7 +276,8 @@ pub fn validate_output_artifact_claims(
         }
     }
     // Sealing adds a fixed overhead to each output.
-    if total > OUTPUT_ARTIFACT_MAX_TOTAL_BYTES + 64 * claims.len() as u64 {
+    let sealed = claims.iter().filter(|c| !c.shard_sha256.is_empty()).count() as u64;
+    if total > OUTPUT_ARTIFACT_MAX_TOTAL_BYTES + 64 * sealed {
         return Err("output artifacts exceed the size limit");
     }
     Ok(())

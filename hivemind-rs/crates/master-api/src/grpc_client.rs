@@ -2,6 +2,7 @@
 
 use hivemind_proto::job_service_client::JobServiceClient;
 use hivemind_proto::llm_inference_service_client::LlmInferenceServiceClient;
+use hivemind_proto::output_storage_service_client::OutputStorageServiceClient;
 use hivemind_proto::{
     general_compute_artifact_service_client::GeneralComputeArtifactServiceClient,
     master_node_service_client::MasterNodeServiceClient,
@@ -45,6 +46,7 @@ struct ConnectedClients {
     node_mgr: NodeManagerServiceClient<Channel>,
     artifact: GeneralComputeArtifactServiceClient<Channel>,
     job: JobServiceClient<Channel>,
+    output: OutputStorageServiceClient<Channel>,
     llm: LlmInferenceServiceClient<Channel>,
 }
 
@@ -128,6 +130,8 @@ impl GrpcClient {
                 .max_decoding_message_size(max_msg)
                 .max_encoding_message_size(max_msg),
             node_mgr: NodeManagerServiceClient::new(channel.clone()),
+            output: OutputStorageServiceClient::new(channel.clone())
+                .max_decoding_message_size(max_msg),
             job: JobServiceClient::new(channel.clone())
                 .max_decoding_message_size(max_msg)
                 .max_encoding_message_size(max_msg),
@@ -321,6 +325,29 @@ impl GrpcClient {
         .await
     }
 
+    pub async fn fetch_output(
+        &mut self,
+        task_id: &str,
+        name: &str,
+        shard_index: Option<u32>,
+        token: &str,
+    ) -> Result<hivemind_proto::FetchOutputResponse, tonic::Status> {
+        let request = hivemind_proto::FetchOutputRequest {
+            token: token.to_string(),
+            task_id: task_id.to_string(),
+            name: name.to_string(),
+            shard_index,
+        };
+        self.with_clients(|mut clients| async move {
+            clients
+                .output
+                .fetch_output(Request::new(request))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
     pub async fn list_jobs(&mut self, token: &str) -> Result<ListJobsResponse, tonic::Status> {
         let token = token.to_string();
         self.with_clients(|mut clients| async move {
@@ -481,6 +508,7 @@ impl GrpcClient {
         managed_replica_count: u32,
         managed_quorum: u32,
         p2p_artifacts: bool,
+        output_storage: (Vec<u8>, Vec<u8>, i64),
     ) -> Result<UploadTaskResponse, tonic::Status> {
         let task_id = task_id.to_string();
         let torrent = torrent.to_string();
@@ -497,9 +525,9 @@ impl GrpcClient {
             clients
                 .master
                 .upload_task(Request::new(UploadTaskRequest {
-                    output_recipient_key: Vec::new(),
-                    output_retention_secs: 0,
-                    output_salt: Vec::new(),
+                    output_recipient_key: output_storage.0,
+                    output_salt: output_storage.1,
+                    output_retention_secs: output_storage.2,
                     task_id,
                     torrent,
                     requirements: Some(requirements),

@@ -85,6 +85,10 @@ hivemind-models = { path = "../models" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 hivemind-common = { path = "../common" }
 hivemind-proto = { path = "../proto" }
+hivemind-output-storage = { path = "../output-storage" }
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime", optional = true }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime", optional = true }
 hivemind-config = { path = "../config" }
@@ -108,3 +112,6 @@ windows-core = { version = "0.61", optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", default-features = false, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

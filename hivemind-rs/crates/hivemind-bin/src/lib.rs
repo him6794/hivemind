@@ -175,6 +175,9 @@ pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
     if let cli::CliCommand::Model(model) = command {
         return cli::model::run_model(model).await;
     }
+    if let cli::CliCommand::Output(output) = command {
+        return cli::output::run_output(output).await;
+    }
     let service = match command {
         cli::CliCommand::Service(service) => service,
         _ => unreachable!(),

@@ -142,6 +142,10 @@ pub fn create_router(state: AppState) -> Router {
             get(super::handlers::get_task_log),
         )
         .route(
+            "/api/tasks/:task_id/outputs/:name",
+            get(super::handlers::get_task_output),
+        )
+        .route(
             "/api/tasks/:task_id/result",
             get(super::handlers::get_task_result),
         )

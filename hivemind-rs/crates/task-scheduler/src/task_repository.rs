@@ -16372,7 +16372,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let claim = |name: &str, hex: char| hivemind_proto::OutputArtifactClaim {
-            shard_sha256: Vec::new(),
+            shard_sha256: vec![format!("sha256:{}", "e".repeat(64)); 5],
             name: name.into(),
             sha256: format!("sha256:{}", hex.to_string().repeat(64)),
             size_bytes: 48,
@@ -16437,6 +16437,48 @@ mod tests {
             [("a", 48), ("b", 48)]
         );
         assert!(artifacts.iter().all(|a| a.holder_worker_ids == expected_holders));
+
+        // A task that asked for storage is placed once from its certificate.
+        sqlx::query("UPDATE users SET balance = 1000 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        for n in 0..5 {
+            sqlx::query(
+                "INSERT INTO worker_nodes (worker_id, username, ip, storage_available_gb, registered_at)
+                 VALUES ($1, 'provider', '127.0.0.1', 10, NOW() - INTERVAL '2 days')",
+            )
+            .bind(format!("keeper-{n}-{}", task.task_id))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+        let storage = crate::output_storage::OutputStorage::new(repo.pool.clone(), 40);
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0, "no key, nothing stored");
+        storage
+            .set_task_key(&task.task_id, &task.owner, &[1; 32], &[2; 32], 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.task_output_key(&task.task_id).await.unwrap(),
+            Some((vec![1; 32], vec![2; 32]))
+        );
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 2);
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0);
+        let stored = storage
+            .locate(&task.owner, &task.task_id, "a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.shards.len(), 5);
+        // Two outputs under 1 MiB for seven days at 40.
+        let balance: i64 = sqlx::query_scalar("SELECT balance FROM users WHERE username = $1")
+            .bind(&task.owner)
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(balance, 1000 - 2 * 280);
 
         // Persisted evidence that disagrees must surface as an error.
         let other = result_with_claims(&task, &output, vec![claim("a", 'f')]);

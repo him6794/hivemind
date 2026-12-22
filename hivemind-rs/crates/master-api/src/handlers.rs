@@ -146,6 +146,14 @@ pub struct CreateTaskBody {
     /// hcode only. Serve tensor artifacts from registered peer sources.
     #[serde(default)]
     pub p2p_artifacts: Option<bool>,
+    /// hcode only. Seal saved outputs to this X25519 public key (64 hex) and keep
+    /// them on storage Workers. Needs `output_salt` (64 hex).
+    #[serde(default)]
+    pub output_recipient_key: Option<String>,
+    #[serde(default)]
+    pub output_salt: Option<String>,
+    #[serde(default)]
+    pub output_retention_secs: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2045,6 +2053,19 @@ async fn create_task_from_submission(
             return budget_guard_response(quoted_cpt, mc);
         }
     }
+    let output_storage = match output_storage_fields(&body) {
+        Ok(fields) => fields,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(TaskResponse {
+                    success: false,
+                    message: message.into(),
+                    task: None,
+                }),
+            )
+        }
+    };
     // managed-function-v0 tasks carry their JSON input in the `torrent` field;
     // nodepool stores it verbatim as the task input reference.
     let ts = body.torrent.clone().unwrap_or_default();
@@ -2095,6 +2116,7 @@ async fn create_task_from_submission(
             body.managed_replica_count.unwrap_or(0),
             body.managed_quorum.unwrap_or(0),
             body.p2p_artifacts.unwrap_or(false),
+            output_storage,
         )
         .await
     {
@@ -2477,6 +2499,65 @@ pub async fn get_task_log(
             },
             Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
         ),
+    }
+}
+
+/// Both hex fields or neither, each 32 bytes.
+fn output_storage_fields(body: &CreateTaskBody) -> Result<(Vec<u8>, Vec<u8>, i64), &'static str> {
+    let decode = |value: &Option<String>| match value {
+        None => Ok(Vec::new()),
+        Some(text) => hex::decode(text)
+            .ok()
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or("output_recipient_key and output_salt must be 64 hex characters"),
+    };
+    let key = decode(&body.output_recipient_key)?;
+    let salt = decode(&body.output_salt)?;
+    if key.is_empty() != salt.is_empty() {
+        return Err("output_recipient_key and output_salt are required together");
+    }
+    let retention = body.output_retention_secs.unwrap_or(0);
+    if !(0..=7 * 24 * 60 * 60).contains(&retention) {
+        return Err("output_retention_secs must be at most seven days");
+    }
+    Ok((key, salt, retention))
+}
+
+/// GET /api/tasks/:task_id/outputs/:name[?shard=N]
+pub async fn get_task_output(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath((task_id, name)): AxumPath<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success":false,"message":message})),
+        )
+    };
+    let Some(task_id) = normalized_task_id(&task_id) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid task_id");
+    };
+    let shard = match query.get("shard").map(|value| value.parse::<u32>()) {
+        None => None,
+        Some(Ok(index)) if index < 5 => Some(index),
+        Some(_) => return refuse(StatusCode::BAD_REQUEST, "shard must be 0 to 4"),
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc.fetch_output(&task_id, &name, shard, &token).await {
+        Ok(reply) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "sealed_sha256": reply.sealed_sha256,
+                "sealed_size": reply.sealed_size,
+                "available_shards": reply.available_shards,
+                "data_hex": hex::encode(reply.bytes),
+                "expires_at_unix_ms": reply.expires_at_unix_ms,
+            })),
+        ),
+        Err(status) => refuse(token_status_code(&status), status.message()),
     }
 }
 
@@ -3584,6 +3665,9 @@ mod tests {
         budget: i64,
     ) -> CreateTaskBody {
         CreateTaskBody {
+            output_recipient_key: None,
+            output_retention_secs: None,
+            output_salt: None,
             task_id: "managed-contract-test".into(),
             torrent: input,
             runtime: runtime.map(str::to_owned),

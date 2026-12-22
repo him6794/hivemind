@@ -9,6 +9,8 @@ mod artifacts;
 mod check;
 #[path = "cli_model.rs"]
 pub mod model;
+#[path = "cli_output.rs"]
+pub mod output;
 #[path = "cli_pipeline.rs"]
 mod pipeline;
 
@@ -25,6 +27,7 @@ pub enum CliCommand {
     Check(CheckCommand),
     Pipeline(PipelineCommand),
     Model(model::ModelCommand),
+    Output(output::OutputCommand),
 }
 
 /// One function run over many inputs. Inputs come one JSON value per line of `inputs_path`.
@@ -78,6 +81,10 @@ pub struct SubmitCommand {
     pub max_cpt_auto: bool,
     /// Replicas to request. The network default applies when this is `None`.
     pub replicas: Option<u16>,
+    /// Owner key file: saved outputs are sealed to it and kept on the network.
+    pub output_key: Option<String>,
+    /// Days to keep them, at most seven.
+    pub output_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +122,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
     if command == "model" {
         return Ok(CliCommand::Model(model::parse_model_args(args)?));
     }
+    if command == "output" {
+        return Ok(CliCommand::Output(output::parse_output_args(args)?));
+    }
 
     if command != "submit" {
         return Ok(CliCommand::Service(command.to_string()));
@@ -146,6 +156,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         max_cpt: None,
         max_cpt_auto: false,
         replicas: None,
+        output_key: None,
+        output_days: None,
     };
 
     let mut i = 3;
@@ -176,6 +188,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
                 submit.max_cpt_auto = false;
             }
             "--replicas" => submit.replicas = Some(check::parse_replicas(flag, value)?),
+            "--output-key" => submit.output_key = Some(value.clone()),
+            "--output-days" => {
+                let days = parse_i64_flag(flag, value)?;
+                if !(1..=7).contains(&days) {
+                    return Err(anyhow!("--output-days must be between 1 and 7"));
+                }
+                submit.output_days = Some(days);
+            }
             _ => return Err(anyhow!("unknown submit flag {}", flag)),
         }
         i += 2;
@@ -507,6 +527,15 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
         // A policy needs both numbers: a replica count with the default quorum can be invalid.
         body["managed_replica_count"] = serde_json::Value::from(replicas);
         body["managed_quorum"] = serde_json::Value::from(check::majority(replicas));
+    }
+
+    if let Some(key_file) = &submit.output_key {
+        let (public_key, salt) = output::submission_fields(key_file)?;
+        body["output_recipient_key"] = serde_json::Value::String(public_key);
+        body["output_salt"] = serde_json::Value::String(salt);
+        if let Some(days) = submit.output_days {
+            body["output_retention_secs"] = serde_json::Value::from(days * 24 * 60 * 60);
+        }
     }
 
     let create_url = format!("{}/api/tasks", submit.api_base);

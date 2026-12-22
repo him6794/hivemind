@@ -61,8 +61,12 @@
   - 已完成（本地）：任務擁有者可向 Nodepool 列出任務保存的輸出（`ListTaskOutputs`）。只有擁有者能查，別人的任務與不存在的任務都回 not found；回覆只含名稱、sha256、大小與持有者數量，不含位元組或 Worker 身分。
   - 設計決定（取代上面的過渡版明文整份保存）：輸出在離開執行 Worker 前，用任務擁有者（Master 端）的公鑰加密；解密私鑰只留在 Master，Worker 與 Nodepool 只看得到密文；密文拆成 5 塊糾刪碼（任 3 塊可還原），放在 Nodepool 依在線紀錄挑選的穩定 Worker 上；最長保存 7 天，到期由 Nodepool 強制刪除；儲存費由提交任務的 Master 帳戶按「位元組 × 天數」預扣，提前刪除退還未用部分，餘額不足時不保存（任務本身不受影響）。
   - 儲存單價：預設 40 CPT／MiB·天（不足 1 MiB 或 1 天以進位），設定值，可由營運者調整。依據：外部物件儲存約 US$7–8／TB·月（Backblaze B2 約 6.95、Wasabi 約 7.99），乘上 5/3 的糾刪碼冗餘後，約等於 1 MiB 存 7 天相當 0.25 個核心秒的算力；以現行任務額度規模（約 1000 CPT 對應 1 核心秒）換算約 36 CPT／MiB·天，取整為 40。CPT 本身不是貨幣、沒有法幣兌換比率，這個價格是相對算力成本的比例，不是匯率。8 MiB 存滿 7 天最多 2240 CPT。
-  - 已完成（函式庫層，尚未接上任務流程）：`hivemind-output-storage` 的公鑰加密與 3-of-5 糾刪碼；Nodepool 的 `output_storage` 模組（挑選穩定 Worker、向擁有者預扣、重送不重複收費、提前刪除退款、到期刪除、Worker 回報存放與刪除）。「穩定」目前指註冊滿 24 小時且 120 秒內有心跳，沒有實際在線率紀錄。
-  - 未完成：任務提交帶公鑰與鹽值、執行 Worker 加密與拆塊、分片傳輸、Worker 存放／刪除／讀取、定期呼叫到期清除、費率設定、儲存 Worker 的收益、擁有者取回與解密（CLI／Master）、後續任務以 `load_tensor` 讀上游輸出。
+  - 已完成（本地，測試通過；未部署、未跨主機實測）：加密儲存整條路徑。
+    - 使用方式：`hivemind output keygen owner.key`；提交時加 `--output-key owner.key [--output-days 1-7]`；完成後 `hivemind output fetch <task-id> <名稱> --key owner.key --out <檔案> --username … --password …`。
+    - 私鑰只在擁有者端。執行 Worker 回報前用公鑰加密並算出 5 個分片雜湊；Nodepool 依憑證放置、預扣費用；分片經 Nodepool 暫存中轉（10 分鐘），所有 Worker 只需對外連線；擁有者任取 3 片即可還原。
+    - 設定：Nodepool `HIVEMIND_OUTPUT_CPT_PER_MIB_DAY`（預設 40）；Worker `HIVEMIND_OUTPUT_SHARD_DIR`（可設 `off`）、`HIVEMIND_OUTPUT_SHARD_MB`（預設 1024）。
+  - 限制：至少要 5 台註冊滿 24 小時且 120 秒內有心跳的 Worker（不含被停用者）；執行 Worker 要在 24 小時內在線才能上傳分片；執行 Worker 本機的明文輸出仍依輸出儲存的 TTL 保留最多 24 小時；遺失的分片不會自動補到其他 Worker；沒有定期抽查；儲存 Worker 沒有收益分配；私鑰遺失無法復原。
+  - 未完成：後續任務以 `load_tensor` 讀上游輸出、Python／JS SDK 與網頁介面。
   - 未完成：Worker 在 overlay 上提供輸出的讀取端點、複製到其他 Worker、後續任務以 P2P 讀取輸出、保存期限的 Nodepool 端記錄與清除、對外 API。
 - [ ] Nodepool 擁有父 Job、子任務與依賴圖；限制節點數、深度、資料量並拒絕循環。
 - [ ] map／reduce、固定分片與合併順序，以及計畫身分綁定。
