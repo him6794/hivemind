@@ -3,11 +3,17 @@
 # The application uses jsonwebtoken's rust_crypto provider for EdDSA and HMAC
 # tokens. The provider's optional RSA implementation pulls rsa 0.9.10 into the
 # lockfile, but Hivemind has no RSA JWT key, Algorithm::RS*, or RSA signing/
-# decryption call path. Do not add an ignore without updating the dependency
-# audit documentation with the exact reachability and re-review trigger.
+# decryption call path. Do not add an ignore without updating
+# docs/DEPENDENCY_ADVISORIES.md with the exact reachability and re-review trigger.
 
 [advisories]
 ignore = [
-    # rsa 0.9.10 - Marvin timing side channel; no fixed release is available.
+    # rsa 0.9.10 - Marvin timing side channel; jsonwebtoken 10 needs this version.
     "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5.5 - timing; reached only through ES256/ES384 tokens, which Hivemind does not use.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 - AVX-512 code, which its build script leaves out on a stable toolchain.
+    "RUSTSEC-2026-0620",
+    # libsqlite3-sys 0.30.1 - in the lockfile only; the sqlite feature of sqlx is off, so it is never built.
+    "RUSTSEC-2026-0459",
 ]
