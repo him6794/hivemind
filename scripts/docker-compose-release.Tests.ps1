@@ -27,6 +27,20 @@ foreach ($expectedPortMapping in @(
     }
 }
 
+foreach ($expectedLocalPort in @(
+    '"${DATA_BIND_ADDR:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"',
+    '"${DATA_BIND_ADDR:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"',
+    '"${WORKER_CONTROL_BIND_ADDR:-127.0.0.1}:${WORKER_CONTROL_HOST_PORT:-18080}:18080"'
+)) {
+    if (!$composeText.Contains($expectedLocalPort)) {
+        throw "docker-compose.yml must publish data stores and Worker control on this machine only by default via '$expectedLocalPort'."
+    }
+}
+
+if ($composeText.Contains('["CMD-SHELL", "true"]') -or !$composeText.Contains('/dev/tcp/127.0.0.1/50051')) {
+    throw "docker-compose.yml must report the nodepool healthy only once its gRPC port answers."
+}
+
 foreach ($expectedVolumeName in @(
     '${REDIS_VOLUME_NAME:-hivemind-redis-data}',
     '${POSTGRES_VOLUME_NAME:-hivemind-postgres-data}',

@@ -6,8 +6,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # Redis has no password: only this machine may reach the published port.
     ports:
-      - "${REDIS_HOST_PORT:-6379}:6379"
+      - "${DATA_BIND_ADDR:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -26,7 +27,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-hivemind}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     ports:
-      - "${POSTGRES_HOST_PORT:-5432}:5432"
+      - "${DATA_BIND_ADDR:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -93,11 +94,13 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "true"]
-      interval: 30s
+      # The port opens once the schema is up to date. The first start of a new
+      # version can take minutes on a large database, hence the long start period.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/50051"]
+      interval: 5s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 6
+      start_period: 900s
     networks:
       - hivemind-network
     volumes:
@@ -127,7 +130,8 @@ services:
     ports:
       - "${MASTER_HTTP_HOST_PORT:-8082}:8082"  # HTTP API (master)
     depends_on:
-      - nodepool
+      nodepool:
+        condition: service_healthy
     networks:
       - hivemind-network
     volumes:
@@ -177,9 +181,10 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "${WORKER_GRPC_HOST_PORT:-50053}:50053"        # gRPC (worker)
-      - "${WORKER_CONTROL_HOST_PORT:-18080}:18080"     # HTTP API (local worker control)
+      - "${WORKER_CONTROL_BIND_ADDR:-127.0.0.1}:${WORKER_CONTROL_HOST_PORT:-18080}:18080"  # HTTP API (local worker control)
     depends_on:
-      - nodepool
+      nodepool:
+        condition: service_healthy
     networks:
       - hivemind-network
     volumes:
