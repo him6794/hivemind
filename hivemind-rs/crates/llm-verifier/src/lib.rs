@@ -1,5 +1,4 @@
-//! Quality verification, node reputation, and anti-sybil economics for Hivemind.
+//! Quality verification and node reputation for Hivemind.
 
 pub mod answer_check;
-pub mod economics;
 pub mod reputation;

@@ -3,8 +3,7 @@ name = "hivemind-llm-verifier"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Non-deterministic LLM quality verification, node reputation, and anti-sybil economics"
+description = "Non-deterministic LLM quality verification and node reputation"
 
 [dependencies]
 serde.workspace = true
-thiserror.workspace = true
