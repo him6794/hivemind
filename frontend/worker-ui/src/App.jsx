@@ -139,12 +139,13 @@ export default function WorkerApp() {
       const disabled = res.data?.code === 'website_sign_in_disabled';
       throw new WorkerLoginError(disabled ? 'authorization-disabled' : 'authorization-start', res.status);
     }
-    return parseWebAuthorizationStart(res.data);
+    return { authorizeUrl: parseWebAuthorizationStart(res.data), statusKey: String(res.data.status_key || '') };
   }
 
-  async function readWebAuthorizationStatus({ signal }) {
+  async function readWebAuthorizationStatus(statusKey, { signal }) {
     const res = await fetchWithDeadline(fetch, `${workerControlBase}/api/auth/status`, {
       method: 'GET',
+      headers: { Authorization: `Bearer ${statusKey}` },
       cache: 'no-store',
       signal,
     }, {
@@ -469,14 +470,14 @@ export default function WorkerApp() {
 
         if (kind === 'login') {
           requireCurrent();
-          const authorizeUrl = await startWebAuthorization({ signal });
+          const { authorizeUrl, statusKey } = await startWebAuthorization({ signal });
           requireCurrent();
           setWebAuthorizationUrl(authorizeUrl);
           // With noopener, window.open returns null even when a window opened,
           // so the result is not checked. The visible link covers a blocked pop-up.
           window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
           setStatus('Waiting for authorization in the browser...');
-          const authorization = await pollWebAuthorization({ readStatus: readWebAuthorizationStatus, signal });
+          const authorization = await pollWebAuthorization({ readStatus: (options) => readWebAuthorizationStatus(statusKey, options), signal });
           requireCurrent();
 
           authToken = authorization.token;

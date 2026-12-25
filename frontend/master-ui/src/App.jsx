@@ -520,7 +520,7 @@ export default function MasterApp() {
       }
       throw localeError('Sign-in could not be started. Try again.');
     }
-    return parseMasterSignInStart(data);
+    return { authorizeUrl: parseMasterSignInStart(data), statusKey: String(data.status_key || '') };
   }
 
   async function handleSignIn() {
@@ -544,13 +544,13 @@ export default function MasterApp() {
     setBalanceError('');
 
     try {
-      const authorizeUrl = await startWebSignIn(controller.signal);
+      const { authorizeUrl, statusKey } = await startWebSignIn(controller.signal);
       setSignInUrl(authorizeUrl);
       // The browser may block a window that opens after the start answer. The link on the page opens the same address.
       window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
       setStatus('Waiting for you to authorize this console on the Hivemind website');
       const authorization = await pollMasterSignIn({
-        readStatus: async ({ signal }) => (await api('GET', '/api/auth/status', undefined, '', signal)).data,
+        readStatus: async ({ signal }) => (await api('GET', '/api/auth/status', undefined, statusKey, signal)).data,
         signal: controller.signal,
       });
       // The bearer JWT lives only in tab session storage: closing the Master

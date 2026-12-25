@@ -11,6 +11,8 @@ use tracing::{info, warn};
 #[cfg(feature = "cli")]
 mod cli;
 #[cfg(any(feature = "master", feature = "worker"))]
+mod local_requests;
+#[cfg(any(feature = "master", feature = "worker"))]
 mod local_ui_server;
 #[cfg(feature = "worker")]
 mod peer_port;

@@ -1244,6 +1244,8 @@ struct WebAuthStartResponse {
     success: bool,
     message: String,
     authorize_url: String,
+    /// Sent back as the bearer token of `/api/auth/status`.
+    status_key: String,
 }
 
 #[derive(Serialize)]
@@ -1313,13 +1315,16 @@ async fn web_auth_start(State(state): State<ControlApiState>) -> Response {
         &attempt_state,
         &code_challenge,
     );
-    state
-        .web_auth_slot()
-        .begin(Instant::now(), attempt_state, code_verifier);
+    let status_key = {
+        let mut slot = state.web_auth_slot();
+        slot.begin(Instant::now(), attempt_state, code_verifier);
+        slot.status_key().to_owned()
+    };
     Json(WebAuthStartResponse {
         success: true,
         message: "Continue the sign-in in your browser.".into(),
         authorize_url,
+        status_key,
     })
     .into_response()
 }
@@ -1378,8 +1383,14 @@ async fn web_auth_callback(
 
 /// Reports the sign-in state to the Worker UI. An authorized token is returned
 /// once; the next read reports the slot as idle.
-async fn web_auth_status(State(state): State<ControlApiState>) -> Json<WebAuthStatusResponse> {
-    let status = state.web_auth_slot().poll_status(Instant::now());
+///
+/// Only the page that started the sign-in has the key. Anyone else sees an idle slot.
+async fn web_auth_status(
+    State(state): State<ControlApiState>,
+    headers: axum::http::HeaderMap,
+) -> Json<WebAuthStatusResponse> {
+    let key = bearer_token(&headers).unwrap_or_default();
+    let status = state.web_auth_slot().poll_status(Instant::now(), &key);
     Json(match status {
         WebAuthStatus::Idle => WebAuthStatusResponse::new("idle"),
         WebAuthStatus::Pending => WebAuthStatusResponse::new("pending"),
@@ -2033,7 +2044,11 @@ mod tests {
             "/authorize-worker?redirect_uri=http%3A%2F%2F127.0.0.1%3A19081%2Fapi%2Fauth%2Fcallback&state="
         ));
         assert!(url.contains("&code_challenge="));
-        let status = slot.lock().unwrap().poll_status(std::time::Instant::now());
+        let status = {
+            let mut slot = slot.lock().unwrap();
+            let key = slot.status_key().to_owned();
+            slot.poll_status(std::time::Instant::now(), &key)
+        };
         assert_eq!(status, super::WebAuthStatus::Pending);
     }
 
@@ -2118,7 +2133,11 @@ mod tests {
         ] {
             assert!(!body.contains(secret));
         }
-        let status = slot.lock().unwrap().poll_status(std::time::Instant::now());
+        let status = {
+            let mut slot = slot.lock().unwrap();
+            let key = slot.status_key().to_owned();
+            slot.poll_status(std::time::Instant::now(), &key)
+        };
         assert_eq!(status, super::WebAuthStatus::Pending);
     }
 
@@ -2141,12 +2160,14 @@ mod tests {
                 }),
             ));
         }
+        let key = format!("Bearer {}", slot.lock().unwrap().status_key());
         let app = super::router_with_allowed_origins(state, &[]);
         let first = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/auth/status")
+                    .header(axum::http::header::AUTHORIZATION, &key)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2163,6 +2184,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/auth/status")
+                    .header(axum::http::header::AUTHORIZATION, &key)
                     .body(Body::empty())
                     .unwrap(),
             )

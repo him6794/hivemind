@@ -324,6 +324,25 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
 
     test_sign_in
     test_database_error
+    test_other_websites
+}
+
+test_other_websites() {
+    echo "== another website cannot use the local API"
+    local base network key
+    for base in "http://127.0.0.1:18080 worker1" "http://127.0.0.1:8082 master"; do
+        network=container:$P-${base#* }
+        base=${base% *}
+        ask_local() { docker run --rm --label "$NET" --network "$network" --entrypoint curl curlimages/curl:latest -sS -o /dev/null -w '%{http_code}' "$@" "$base/api/auth/status"; }
+        check "$network answers its own page" 200 "$(ask_local -H 'sec-fetch-site: same-origin')"
+        check "$network refuses a public name pointed at it" 403 "$(ask_local -H 'host: evil.example:18080')"
+        check "$network refuses a request from another site" 403 "$(ask_local -H 'sec-fetch-site: cross-site' -H 'sec-fetch-mode: no-cors')"
+        local_curl() { docker run --rm --label "$NET" --network "$network" --entrypoint curl curlimages/curl:latest -sS "$@"; }
+        key=$(local_curl -X POST "$base/api/auth/start" | json status_key)
+        check "$network shows a sign-in to the page that started it" pending \
+            "$(local_curl -H "authorization: Bearer $key" "$base/api/auth/status" | json state)"
+        check "$network hides it from everyone else" idle "$(local_curl "$base/api/auth/status" | json state)"
+    done
 }
 
 test_database_error() {

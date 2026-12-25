@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use axum::{
     extract::{rejection::QueryRejection, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -62,6 +62,8 @@ struct StartResponse {
     success: bool,
     message: &'static str,
     authorize_url: String,
+    /// Sent back as the bearer token of `/api/auth/status`.
+    status_key: String,
 }
 
 #[derive(Serialize)]
@@ -116,11 +118,16 @@ async fn start(State(state): State<MasterWebAuthState>) -> Response {
             "The Master HTTP port is not valid for website sign-in.",
         );
     };
-    let authorize_url = begin_attempt(&mut state.slot(), Instant::now(), &website_base, port);
+    let (authorize_url, status_key) = {
+        let mut slot = state.slot();
+        let url = begin_attempt(&mut slot, Instant::now(), &website_base, port);
+        (url, slot.status_key().to_owned())
+    };
     Json(StartResponse {
         success: true,
         message: "Continue the sign-in in your browser.",
         authorize_url,
+        status_key,
     })
     .into_response()
 }
@@ -196,8 +203,14 @@ async fn callback(
 
 /// Reports the sign-in state to the UI. An authorized token is returned once; the next read
 /// reports the slot as idle. The response is never cached, because it can carry a token.
-async fn status(State(state): State<MasterWebAuthState>) -> Response {
-    let body = match state.slot().poll_status(Instant::now()) {
+///
+/// Only the page that started the sign-in has the key. Anyone else sees an idle slot.
+async fn status(State(state): State<MasterWebAuthState>, headers: HeaderMap) -> Response {
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let body = match state.slot().poll_status(Instant::now(), key) {
         WebAuthStatus::Idle => StatusResponse::new("idle"),
         WebAuthStatus::Pending => StatusResponse::new("pending"),
         WebAuthStatus::Authorized { token, username } => StatusResponse {
@@ -273,7 +286,8 @@ mod tests {
             "https://hivemind.example/authorize-master?redirect_uri=http%3A%2F%2F127.0.0.1%3A8082%2Fapi%2Fauth%2Fcallback&state="
         ));
         assert!(url.contains("&code_challenge="));
-        assert_eq!(slot.poll_status(now), WebAuthStatus::Pending);
+        let key = slot.status_key().to_owned();
+        assert_eq!(slot.poll_status(now, &key), WebAuthStatus::Pending);
     }
 
     #[tokio::test]

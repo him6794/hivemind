@@ -1,3 +1,4 @@
+use crate::local_requests::{self, LocalRequests};
 use anyhow::Result;
 use axum::{
     extract::{Request, State},
@@ -161,6 +162,13 @@ fn ui_router(state: UiState, allowed_origins: &[String], role: ClientRole) -> Ro
         .fallback(dispatch)
         .with_state(state)
         .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
+            LocalRequests::new(
+                allowed_origins,
+                &std::env::var("HIVEMIND_ALLOWED_HOSTS").unwrap_or_default(),
+            ),
+            local_requests::guard,
+        ))
 }
 
 async fn startup_status(State(state): State<UiState>) -> impl IntoResponse {

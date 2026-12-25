@@ -86,6 +86,7 @@ pub struct WebAuthSlot {
     pending: Option<PendingAttempt>,
     status: WebAuthStatus,
     latest_attempt_id: u64,
+    status_key: String,
 }
 
 impl WebAuthSlot {
@@ -100,6 +101,13 @@ impl WebAuthSlot {
             started_at: now,
         });
         self.status = WebAuthStatus::Pending;
+        self.status_key = crate::web_auth_random_token(32);
+    }
+
+    /// The secret that reads the outcome of the latest attempt. Only the page that started the attempt gets it:
+    /// the app may be reachable from other machines, and the outcome holds an account token.
+    pub fn status_key(&self) -> &str {
+        &self.status_key
     }
 
     /// Applies a browser callback.
@@ -167,7 +175,12 @@ impl WebAuthSlot {
     ///
     /// A pending attempt older than the TTL becomes Failed here. An authorized
     /// outcome is returned once, and the slot then goes back to Idle.
-    pub fn poll_status(&mut self, now: Instant) -> WebAuthStatus {
+    ///
+    /// A caller without the key of the latest attempt sees an idle slot and changes nothing.
+    pub fn poll_status(&mut self, now: Instant, key: &str) -> WebAuthStatus {
+        if key.is_empty() || !constant_time_eq(self.status_key.as_bytes(), key.as_bytes()) {
+            return WebAuthStatus::Idle;
+        }
         if self
             .pending
             .as_ref()
@@ -279,6 +292,33 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn poll(slot: &mut WebAuthSlot, now: Instant) -> WebAuthStatus {
+        let key = slot.status_key().to_owned();
+        slot.poll_status(now, &key)
+    }
+
+    #[test]
+    fn only_the_page_that_started_the_attempt_reads_its_token() {
+        let now = Instant::now();
+        let mut slot = WebAuthSlot::default();
+        assert_eq!(slot.poll_status(now, ""), WebAuthStatus::Idle);
+        slot.begin(now, "first".into(), "verifier".into());
+        let replaced = slot.status_key().to_owned();
+        slot.begin(now, "second".into(), "verifier".into());
+        let authorization = WebAuthorization {
+            token: "account-token".into(),
+            username: "alice".into(),
+        };
+        assert!(slot.finish_exchange(2, Some(authorization)));
+        for key in ["", "guess", replaced.as_str()] {
+            assert_eq!(slot.poll_status(now, key), WebAuthStatus::Idle);
+        }
+        assert!(matches!(
+            poll(&mut slot, now),
+            WebAuthStatus::Authorized { .. }
+        ));
+    }
+
     const STATE: &str = "state-under-test";
     const VERIFIER: &str = "verifier-under-test";
 
@@ -348,12 +388,12 @@ mod tests {
         let started = Instant::now();
         let mut slot = slot_with_attempt(started);
         assert_eq!(
-            slot.poll_status(started + WEB_AUTH_TTL),
+            poll(&mut slot, started + WEB_AUTH_TTL),
             WebAuthStatus::Pending
         );
         let late = started + WEB_AUTH_TTL + Duration::from_secs(1);
         assert_eq!(
-            slot.poll_status(late),
+            poll(&mut slot, late),
             WebAuthStatus::Failed {
                 message: WEB_AUTH_TIMED_OUT_MESSAGE.into()
             }
@@ -372,7 +412,7 @@ mod tests {
             slot.accept_callback(now, "forged-state", Some("code"), false),
             CallbackDecision::NoMatch
         ));
-        assert_eq!(slot.poll_status(now), WebAuthStatus::Pending);
+        assert_eq!(poll(&mut slot, now), WebAuthStatus::Pending);
         match slot.accept_callback(now, STATE, Some("code-1"), false) {
             CallbackDecision::Exchange(exchange) => {
                 assert_eq!(exchange.attempt_id, 1);
@@ -414,13 +454,13 @@ mod tests {
             }),
         ));
         assert_eq!(
-            slot.poll_status(now),
+            poll(&mut slot, now),
             WebAuthStatus::Authorized {
                 token: "account-token-value".into(),
                 username: "alice".into(),
             }
         );
-        assert_eq!(slot.poll_status(now), WebAuthStatus::Idle);
+        assert_eq!(poll(&mut slot, now), WebAuthStatus::Idle);
     }
 
     #[test]
@@ -432,7 +472,7 @@ mod tests {
             CallbackDecision::Failed { message } if message == WEB_AUTH_CANCELLED_MESSAGE
         ));
         assert_eq!(
-            slot.poll_status(now),
+            poll(&mut slot, now),
             WebAuthStatus::Failed {
                 message: WEB_AUTH_CANCELLED_MESSAGE.into()
             }
@@ -452,7 +492,7 @@ mod tests {
             CallbackDecision::Failed { message } if message == WEB_AUTH_FAILED_MESSAGE
         ));
         assert_eq!(
-            slot.poll_status(now),
+            poll(&mut slot, now),
             WebAuthStatus::Failed {
                 message: WEB_AUTH_FAILED_MESSAGE.into()
             }
@@ -469,7 +509,7 @@ mod tests {
             CallbackDecision::Failed { message } if message == WEB_AUTH_TIMED_OUT_MESSAGE
         ));
         assert_eq!(
-            slot.poll_status(late),
+            poll(&mut slot, late),
             WebAuthStatus::Failed {
                 message: WEB_AUTH_TIMED_OUT_MESSAGE.into()
             }
@@ -492,7 +532,7 @@ mod tests {
                 username: "stale-user".into(),
             }),
         ));
-        assert_eq!(slot.poll_status(now), WebAuthStatus::Pending);
+        assert_eq!(poll(&mut slot, now), WebAuthStatus::Pending);
         assert!(matches!(
             slot.accept_callback(now, "new-state", Some("code"), false),
             CallbackDecision::Exchange(_)

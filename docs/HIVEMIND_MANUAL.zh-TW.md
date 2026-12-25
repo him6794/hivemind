@@ -409,6 +409,8 @@ Windows、Linux 與 macOS 的 Master／Worker 內建 overlay client，不需另�
 - 同一帳號連續輸錯密碼 10 次後會暫停驗證密碼，之後每 90 秒恢復一次機會；登入、綁定信箱與改密碼共用這個次數。已登入的裝置不受影響。次數只存在記憶體，Nodepool 重啟後歸零。
 - User JWT default TTL 是 24 小時，依 configuration 可變；不是永遠有效。現有 `RefreshToken` RPC 重編相同 claims，沒有延長 `exp`；HTTP surfaces 也沒有一般 refresh route。
 - Master 本機 middleware 會讀 claims／expiry 做 routing／quota，不持平台 signing secret；Worker local status 某些路徑只看 Bearer presence。最終 authorization 仍須 Nodepool 驗證，不能把 local UI accepted state 當簽章已驗證。
+- Master 與 Worker 的本機介面只接受以 IP、`localhost`、單一主機名稱（例如 Docker 的 `master`）或 `.local`／`.internal`／`.home.arpa` 開啟，也拒絕其他網站發出的請求，避免惡意網頁取得剛登入的 token。以自己的網域（反向代理、Tailscale 名稱）開啟時會看到 403，請把網域加入 `HIVEMIND_ALLOWED_HOSTS`（逗號分隔）；CORS 允許清單中的網域會自動接受。
+- 瀏覽器登入的結果只交給發起登入的那個頁面：`/api/auth/start` 回傳 `status_key`，`/api/auth/status` 要以它作為 Bearer 才會回傳狀態與 token；其他人一律看到 `idle`。
 - 不保存 password、reusable Headscale key 或平台私鑰。
 - Windows singleton／named-pipe protocol 主要限制到同一 logon SID／role／UI port，**不驗證 executable identity**；same-logon malicious process 不在它的對抗保證內。
 - Native SHOW／Quit／window actions 不可被擴展成任意 host command surface。
