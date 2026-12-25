@@ -2035,6 +2035,8 @@ impl GrpcLlmInferenceService {
              FROM llm_worker_models wm
              LEFT JOIN worker_device_metadata dm ON dm.worker_id = wm.worker_id
              WHERE wm.model_id = $1 AND wm.state = 'loaded'
+               AND NOT EXISTS (SELECT 1 FROM worker_nodes n
+                               WHERE n.worker_id = wm.worker_id AND n.status = 'OFFLINE')
                AND wm.updated_at > NOW() - ($2::int * INTERVAL '1 second')",
         )
         .bind(&model.model_id)
@@ -2679,7 +2681,7 @@ mod reconcile_tests {
     use super::*;
     use hivemind_database::postgres::create_isolated_test_pool;
 
-    fn sample_model() -> ModelEntry {
+    pub(super) fn sample_model() -> ModelEntry {
         ModelEntry {
             artifact_format: hivemind_model_catalog::ArtifactFormat::Gguf,
             model_id: "reconcile-model".to_owned(),
@@ -2923,6 +2925,74 @@ mod dispatch_helper_tests {
         assert!(require_catalog_admin_in("", "alice").is_err());
     }
 
+    fn service_on(pool: &PgPool, auth: &hivemind_auth::AuthManager) -> GrpcLlmInferenceService {
+        let db = hivemind_database::DatabaseManager { pool: pool.clone() };
+        let config = hivemind_config::HivemindConfig::for_test();
+        let state = Arc::new(NodepoolState {
+            auth: auth.clone(),
+            worker_execution_private_key_pem: config.auth.worker_execution_private_key_pem.clone(),
+            worker_execution_public_key_pem: config.auth.worker_execution_public_key_pem.clone(),
+            managed_consensus_rollout_mode: config.managed_consensus.rollout_mode,
+            managed_consensus_replica_count: config.managed_consensus.replica_count,
+            managed_consensus_quorum: config.managed_consensus.quorum,
+            managed_consensus_max_replicas: config.managed_consensus.max_replicas,
+            managed_consensus_timeout_secs: config.managed_consensus.timeout_secs,
+            node_manager: Arc::new(crate::NodeManager::new(&config, db.clone())),
+            session_registry: hivemind_client_core::SessionRegistry::shared(Default::default()),
+            dispatcher: None,
+            scheduler: hivemind_task_scheduler::TaskScheduler::new(db.clone(), auth.clone()),
+            artifact_root: std::env::temp_dir().join("hivemind-b3-artifacts"),
+        });
+        GrpcLlmInferenceService::new(state, pool.clone())
+    }
+
+    /// A Worker that said it is leaving gets no request, although its last model report is fresh.
+    #[tokio::test]
+    async fn a_worker_that_left_is_no_candidate() {
+        let Ok(fixture) =
+            hivemind_database::postgres::create_isolated_test_pool("llm_worker_left").await
+        else {
+            assert!(std::env::var("HIVEMIND_REQUIRE_TEST_DATABASE").is_err());
+            return;
+        };
+        let pool = fixture.pool.clone();
+        hivemind_database::postgres::run_migrations(&pool)
+            .await
+            .expect("run migrations");
+        let db = hivemind_database::DatabaseManager { pool: pool.clone() };
+        let auth = hivemind_auth::AuthManager::new(&db, "llm-worker-left-secret", 24);
+        let service = service_on(&pool, &auth);
+        let model = super::reconcile_tests::sample_model();
+        for worker in ["stays", "leaves", "unregistered"] {
+            sqlx::query(
+                "INSERT INTO llm_worker_models (worker_id, owner, model_id, state) VALUES ($1, 'o', $2, 'loaded')",
+            )
+            .bind(worker)
+            .bind(&model.model_id)
+            .execute(&pool)
+            .await
+            .expect("report the model");
+        }
+        sqlx::query(
+            "INSERT INTO worker_nodes (worker_id, username, ip, status)
+             VALUES ('stays', 'o', '10.0.0.1', 'IDLE'), ('leaves', 'o', '10.0.0.2', 'OFFLINE')",
+        )
+        .execute(&pool)
+        .await
+        .expect("register the Workers");
+        let mut left: Vec<String> = service
+            .load_candidates_for_model(&model)
+            .await
+            .expect("candidates")
+            .into_iter()
+            .map(|candidate| candidate.worker_id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["stays", "unregistered"]);
+        pool.close().await;
+        fixture.cleanup().await.ok();
+    }
+
     /// B3 acceptance against a real database: a non-administrator's publish is refused and no
     /// catalog row is stored. Runs on the isolated test database; with
     /// `HIVEMIND_REQUIRE_TEST_DATABASE=1` a missing database fails the test instead of skipping it.
@@ -2949,29 +3019,13 @@ mod dispatch_helper_tests {
             .expect("seed the publisher");
 
         let db = hivemind_database::DatabaseManager { pool: pool.clone() };
-        let config = hivemind_config::HivemindConfig::for_test();
         let auth = hivemind_auth::AuthManager::new(&db, "b3-catalog-test-secret", 24);
         let token = auth
             .authenticate(&username, password)
             .await
             .expect("sign in")
             .expect("the seeded account signs in");
-        let state = Arc::new(NodepoolState {
-            auth: auth.clone(),
-            worker_execution_private_key_pem: config.auth.worker_execution_private_key_pem.clone(),
-            worker_execution_public_key_pem: config.auth.worker_execution_public_key_pem.clone(),
-            managed_consensus_rollout_mode: config.managed_consensus.rollout_mode,
-            managed_consensus_replica_count: config.managed_consensus.replica_count,
-            managed_consensus_quorum: config.managed_consensus.quorum,
-            managed_consensus_max_replicas: config.managed_consensus.max_replicas,
-            managed_consensus_timeout_secs: config.managed_consensus.timeout_secs,
-            node_manager: Arc::new(crate::NodeManager::new(&config, db.clone())),
-            session_registry: hivemind_client_core::SessionRegistry::shared(Default::default()),
-            dispatcher: None,
-            scheduler: hivemind_task_scheduler::TaskScheduler::new(db.clone(), auth.clone()),
-            artifact_root: std::env::temp_dir().join("hivemind-b3-artifacts"),
-        });
-        let service = GrpcLlmInferenceService::new(state, pool.clone());
+        let service = service_on(&pool, &auth);
 
         let refused = service
             .publish_model_catalog(Request::new(PublishModelCatalogRequest {

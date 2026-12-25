@@ -326,6 +326,7 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
     test_sign_in
     test_database_error
     test_other_websites
+    test_stop
 }
 
 test_openai_api() {
@@ -340,6 +341,27 @@ test_openai_api() {
         "$(refusal -H "authorization: Bearer $key" -d '{' http://master:8082/v1/chat/completions)"
     check "JSON mode is refused, not ignored" unsupported_parameter \
         "$(refusal -H "authorization: Bearer $key" -d '{"model":"m","messages":[{"role":"user","content":"a"}],"response_format":{"type":"json_object"}}' http://master:8082/v1/chat/completions)"
+}
+
+test_stop() {
+    echo "== every role ends in order when the system asks it to"
+    local name begun
+    stop() { # container suffix; prints the exit code, or how long it took if that was too long
+        begun=$SECONDS
+        docker stop -t 30 "$P-$1" >/dev/null
+        if [ $((SECONDS - begun)) -gt 9 ]; then echo "took $((SECONDS - begun)) s"; else docker inspect -f '{{.State.ExitCode}}' "$P-$1"; fi
+    }
+    check "a Worker ends by itself" 0 "$(stop worker1)"
+    check "Nodepool knew at once that it left" OFFLINE "$(q "SELECT status FROM worker_nodes WHERE worker_id='ov-worker-1'")"
+    docker start "$P-worker1" >/dev/null
+    back() { [ "$(q "SELECT status FROM worker_nodes WHERE worker_id='ov-worker-1'")" != OFFLINE ]; }
+    wait_for 90 "the Worker to come back" back
+    for name in master nodepool website; do
+        check "$name ends by itself" 0 "$(stop "$name")"
+        docker start "$P-$name" >/dev/null
+    done
+    signed_in() { [ -n "$(token 0 2>/dev/null)" ]; }
+    wait_for 90 "the services to come back" signed_in
 }
 
 test_other_websites() {

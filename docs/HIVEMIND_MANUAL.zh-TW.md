@@ -238,6 +238,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-stack-smoke.
 
 執行瀏覽器 QA 前，將 `HIVEMIND_SITE_URL`、`HIVEMIND_MASTER_UI_URL`、`HIVEMIND_WORKER_UI_URL` 設為腳本輸出的 URL，再於 `frontend/` 執行 `npm run test:e2e`。Managed task success 需有足量 eligible Workers。
 
+每個角色收到 SIGTERM（`docker stop`、systemd）或 Ctrl+C 都會有序結束：Worker 先告知 Nodepool 自己要離線，不再接新任務，再用最多 6 秒做完手上的任務。9 秒內一定結束；再按一次 Ctrl+C 會立即結束。
+
 停止自己建立的 stack 可用 `docker compose down`；Compose 仍須有足以解析設定的 environment。`docker compose down -v` 會刪除 volumes；不要用它或 `make db-reset` 清理不明環境。
 
 <a id="configuration"></a>

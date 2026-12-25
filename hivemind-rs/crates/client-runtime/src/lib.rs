@@ -2220,7 +2220,13 @@ fn local_ui_shutdown_signal() -> &'static tokio::sync::watch::Sender<bool> {
     LOCAL_UI_SHUTDOWN.get_or_init(|| tokio::sync::watch::channel(false).0)
 }
 
-/// Only the packaged helper's private pipe can request client shutdown.
+/// Asks every part of this process that waits for a shutdown to begin it.
+pub fn request_shutdown() {
+    local_ui_shutdown_signal().send_replace(true);
+}
+
+/// Only the packaged helper's private pipe, or the system through `request_shutdown`, can request
+/// client shutdown.
 /// Browser tabs closing and unexpected helper exits leave the runtime running.
 pub async fn wait_for_local_ui_shutdown() {
     let mut receiver = local_ui_shutdown_signal().subscribe();

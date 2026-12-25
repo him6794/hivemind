@@ -216,6 +216,21 @@ async fn workers_of_one_account_get_layers_and_serve_once_all_are_loaded() {
         .expect("ready")
         .is_empty());
 
+    // One that said it is leaving is not asked, although its report is fresh.
+    sqlx::query("INSERT INTO worker_nodes (worker_id, username, ip, status) VALUES ($1, $2, '10.0.0.1', 'OFFLINE')")
+        .bind(&names[1])
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .expect("register the Worker");
+    let staying = ready(&pool, &owner, &model).await.expect("ready");
+    assert!(!coverage(&staying).0);
+    sqlx::query("DELETE FROM worker_nodes WHERE worker_id = $1")
+        .bind(&names[1])
+        .execute(&pool)
+        .await
+        .expect("remove the Worker");
+
     forget(&pool, &names[1]).await.expect("forget");
     let left = ready(&pool, &owner, &model).await.expect("ready");
     assert!(!coverage(&left).0);

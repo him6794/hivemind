@@ -16,6 +16,7 @@ mod local_requests;
 mod local_ui_server;
 #[cfg(feature = "worker")]
 mod peer_port;
+mod shutdown;
 
 #[cfg(feature = "nodepool")]
 mod metrics;
@@ -966,6 +967,7 @@ async fn run_service_inner(
     #[cfg(not(any(feature = "master", feature = "worker")))]
     let _ = &service_arguments;
 
+    shutdown::watch_for_stop();
     let config = HivemindConfig::load_with_dotenv_policy(dotenv_policy)?;
     #[cfg(feature = "worker")]
     let mut config = config;
@@ -1055,6 +1057,9 @@ async fn run_service_inner(
         not(feature = "worker")
     ))]
     let shutdown_handles: Vec<watch::Sender<bool>> = Vec::new();
+
+    #[cfg(feature = "worker")]
+    let mut leaving_worker = None;
 
     let (activation_tx, mut activation_rx) = watch::channel(false);
     #[cfg(not(any(feature = "master", feature = "worker")))]
@@ -1593,6 +1598,10 @@ async fn run_service_inner(
             registered_identity: registered_identity.clone(),
         };
         let registration_slot = control_state.registration_shutdown.clone();
+        leaving_worker = Some(shutdown::LeavingWorker {
+            executor: executor.clone(),
+            registration: registration_slot.clone(),
+        });
         let control_router = hivemind_worker_executor::control_api::router_with_ui_dir(
             control_state,
             &config.server.worker_control_cors_allowed_origins,
@@ -1767,18 +1776,18 @@ async fn run_service_inner(
 
     info!("Hivemind running. Press Ctrl+C to stop.");
     tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            info!("Shutdown requested");
-        }
         changed = activation_rx.changed() => {
             if changed.is_ok() && *activation_rx.borrow() {
                 info!("Verified client update activation requested; shutting down for restart");
             }
         }
         _ = client_runtime::wait_for_local_ui_shutdown() => {
-            info!("Local UI quit confirmed; shutting down client services");
+            info!("Shutting down client services");
         }
+    }
+    #[cfg(feature = "worker")]
+    if let Some(worker) = leaving_worker {
+        worker.leave().await;
     }
 
     for handle in shutdown_handles {

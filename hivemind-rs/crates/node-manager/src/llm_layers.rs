@@ -554,6 +554,8 @@ pub async fn ready(
          FROM llm_layer_workers lw
          LEFT JOIN worker_device_metadata dm ON dm.worker_id = lw.worker_id
          WHERE lw.owner = $1 AND lw.model_id = $2 AND NOT COALESCE(dm.paused, FALSE)
+           AND NOT EXISTS (SELECT 1 FROM worker_nodes n
+                           WHERE n.worker_id = lw.worker_id AND n.status = 'OFFLINE')
            AND lw.ready_end > lw.ready_start
            AND lw.ready_start = lw.assigned_start AND lw.ready_end = lw.assigned_end
            AND lw.ready_context = lw.assigned_context

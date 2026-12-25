@@ -911,6 +911,28 @@ async fn current_registration_worker_addr(
     Ok(current_addr)
 }
 
+/// Tells Nodepool that this Worker is leaving, so no task is sent to it. Without this, Nodepool
+/// finds out only when heartbeats stop.
+async fn say_offline(
+    client: &mut NodeManagerServiceClient<Channel>,
+    executor: &WorkerExecutor,
+    registration: &RegistrationLoopConfig,
+) {
+    let request = build_status_request_with_capability_report(
+        &registration.worker_id,
+        "OFFLINE",
+        executor.get_resource_usage(),
+        &registration.token.current(),
+        capability_report_to_proto(&executor.dynamic_capability_report()).ok(),
+        None,
+        None,
+    );
+    match tokio::time::timeout(Duration::from_secs(2), client.report_status(request)).await {
+        Ok(Ok(response)) if response.get_ref().success => {}
+        other => warn!(?other, "Nodepool was not told that this Worker is leaving"),
+    }
+}
+
 pub fn start_registration_loop(
     executor: Arc<WorkerExecutor>,
     registration: RegistrationLoopConfig,
@@ -1136,6 +1158,9 @@ pub fn start_registration_loop(
                 _ = rx.changed() => {
                     if *rx.borrow() {
                         info!("Worker registration loop shutting down");
+                        if let Some(connected) = client.as_mut() {
+                            say_offline(connected, &executor, &registration).await;
+                        }
                         break;
                     }
                 }
