@@ -1054,7 +1054,7 @@ impl LlmHost {
     }
 
     /// Hosts one size of a model family. `group` lists the family's sizes that are wanted, the larger file first.
-    /// The first size whose window reaches `PREFERRED_MIN_WINDOW` is hosted; when none does, the size with the
+    /// The first size whose window reaches `PREFERRED_MIN_WINDOW`, or all the model can use, is hosted; when none does, the size with the
     /// largest window is. The other sizes are not hosted, and the Worker page says so.
     async fn start_family(
         &self,
@@ -1083,7 +1083,7 @@ impl LlmHost {
         for id in group {
             match self.prepare_model(catalog, id, limits).await {
                 Ok(model) => {
-                    let preferred = model.plan.context_per_slot >= PREFERRED_MIN_WINDOW;
+                    let preferred = has_preferred_window(&model);
                     prepared.push(model);
                     if preferred {
                         break;
@@ -1105,7 +1105,7 @@ impl LlmHost {
         // Otherwise the size with the largest window is used; on a tie, the larger file.
         let chosen_index = prepared
             .iter()
-            .position(|model| model.plan.context_per_slot >= PREFERRED_MIN_WINDOW)
+            .position(has_preferred_window)
             .or_else(|| {
                 prepared
                     .iter()
@@ -1572,6 +1572,16 @@ struct PreparedModel {
     budget: ModuleMemoryBudget,
 }
 
+/// A smaller build is worth trying only when it can give a longer window, so a window as long as the model's own
+/// limit is good enough: the other builds are then not even downloaded.
+fn has_preferred_window(model: &PreparedModel) -> bool {
+    window_is_enough(model.plan.context_per_slot, model.entry.context_length)
+}
+
+fn window_is_enough(window: u32, model_limit: u32) -> bool {
+    window >= PREFERRED_MIN_WINDOW.min(model_limit)
+}
+
 /// Groups the models to start by family. Each group holds one family's sizes, the larger file first, and the groups
 /// keep the order in which their families first appear in `ids`. `key` gives a model's family and file size.
 fn variant_groups(ids: &[String], key: impl Fn(&str) -> (String, u64)) -> Vec<Vec<String>> {
@@ -1890,6 +1900,14 @@ mod tests {
             ..summary
         };
         assert!(check_quantization(&entry, &matching).is_ok());
+    }
+
+    #[test]
+    fn a_window_as_long_as_the_model_allows_needs_no_smaller_build() {
+        assert!(window_is_enough(2048, 2048));
+        assert!(!window_is_enough(2047, 2048));
+        assert!(window_is_enough(4096, 32_768));
+        assert!(!window_is_enough(3000, 32_768));
     }
 
     #[test]

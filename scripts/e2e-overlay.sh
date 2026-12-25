@@ -8,6 +8,9 @@
 #                                  and HIVEMIND_E2E_MODEL, a Q8_0 GGUF of 500 to 800 MB
 #                                  HIVEMIND_E2E_ISOLATION=required runs the model in its runc sandbox, with the runc
 #                                  of this machine in privileged containers
+#   scripts/e2e-overlay.sh test-versions
+#                                  a large and a small Worker choose the Q8 and the Q4 build of one model by themselves
+#                                  needs also HIVEMIND_E2E_MODEL_Q4, a Q4_K_M GGUF of the same model
 #   scripts/e2e-overlay.sh down    remove everything this script started
 # Every role runs in its own container, so ports never clash with a stack on this machine, and
 # clients reach Nodepool and each other only as deploy/headscale/policy.hujson allows.
@@ -149,7 +152,7 @@ YAML
     local catalog=()
     if [ -n "${HIVEMIND_E2E_ENGINE:-}" ]; then
         # Nodepool accepts only catalogs signed with the key it was started with.
-        make_catalog "$DIR/llm" "$HIVEMIND_E2E_ENGINE" "${HIVEMIND_E2E_MODEL:?}"
+        make_catalog "$DIR/llm" "$HIVEMIND_E2E_ENGINE" 1 "$MODEL_ID" Q8_0 "${HIVEMIND_E2E_MODEL:?}"
         catalog=(-v "$DIR/llm:/llm:ro" -e LLM_CATALOG_PUBLIC_KEY_FILE=/llm/catalog.public)
     fi
     role nodepool nodepool "${catalog[@]}" --network "container:$P-ts" \
@@ -278,25 +281,40 @@ HC
 SHARED=${HIVEMIND_E2E_SHARED_WORKERS:-4}
 MODEL_ID=e2e-shared-model
 
-make_catalog() { # directory, engine directory, model file
-    local dir=$1 engine=$2 model=$3 llm="$BIN_DIR/llm-local"
+make_catalog() { # directory, engine directory, generation, then a model id, quantization and file for each model
+    local dir=$1 engine=$2 generation=$3 llm="$BIN_DIR/llm-local" models=()
+    shift 3
     mkdir -p "$dir/metainfo" "$dir/seed/packages"
     cp "$engine"/*.zip "$dir/seed/packages/"
     cp "$engine"/*.metainfo "$dir/metainfo/"
-    cp "$model" "$dir/seed/model.gguf"
-    "$llm" keygen --secret "$dir/catalog.secret" --public "$dir/catalog.public" >/dev/null
-    "$llm" make-metainfo --file "$dir/seed/model.gguf" --piece-length 1048576 --out "$dir/model.metainfo" >"$dir/model.json"
-    mv "$dir/model.metainfo" "$dir/metainfo/$(json infohash <"$dir/model.json").metainfo"
-    python3 -I - "$dir" "$engine/package.json" "$MODEL_ID" <<'PY'
+    [ -e "$dir/catalog.secret" ] || "$llm" keygen --secret "$dir/catalog.secret" --public "$dir/catalog.public" >/dev/null
+    while (($#)); do
+        cp "$3" "$dir/seed/$1.gguf"
+        "$llm" make-metainfo --file "$dir/seed/$1.gguf" --piece-length 1048576 --out "$dir/model.metainfo" >"$dir/$1.json"
+        mv "$dir/model.metainfo" "$dir/metainfo/$(json infohash <"$dir/$1.json").metainfo"
+        models+=("$1" "$2")
+        shift 3
+    done
+    python3 -I - "$dir" "$engine/package.json" "$generation" "$MODEL_ID" "${models[@]}" <<'PY'
 import hashlib, json, os, sys
-base, package, model_id = sys.argv[1:]
-package, model = json.load(open(package)), json.load(open(f"{base}/model.json"))
+base, package, generation, family, *models = sys.argv[1:]
+package = json.load(open(package))
 def digest(path):
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
-gguf = f"{base}/seed/model.gguf"
+def entry(model_id, quantization):
+    gguf, model = f"{base}/seed/{model_id}.gguf", json.load(open(f"{base}/{model_id}.json"))
+    return {
+        "model_id": model_id, "family": family, "display_name": "Test model", "artifact_format": "gguf",
+        "quantization": quantization, "context_length": 2048 if len(models) == 2 else 8192, "ram_bytes": os.path.getsize(gguf) + (128 << 20),
+        "gguf": {"file_name": os.path.basename(gguf), "size_bytes": os.path.getsize(gguf), "sha256": digest(gguf)},
+        "swarm": {k: model[k] for k in ("metainfo_sha256", "infohash", "piece_length")},
+        "license": {"spdx": "Apache-2.0", "text_sha256": "0" * 64, "text_source": "https://example.com/license",
+                    "model_card": "https://example.com/model"},
+        "prices": {"input_cpt_per_million_tokens": 10, "output_cpt_per_million_tokens": 20},
+    }
 json.dump({
-    "schema": "hivemind-model-catalog/v2", "generation": 1, "issued_at": "2026-01-01T00:00:00Z",
+    "schema": "hivemind-model-catalog/v2", "generation": int(generation), "issued_at": "2026-01-01T00:00:00Z",
     "backends": [{
         "backend_id": "llamacpp-cpu", "display_name": "llama.cpp (CPU)", "platform": "linux-x64",
         "accelerators": ["cpu"], "priority": 10, "requires": {"min_ram_bytes": 0, "min_accelerator_bytes": 0},
@@ -306,15 +324,7 @@ json.dump({
                     "sha256": package["sha256"], "manifest_sha256": package["manifest_sha256"],
                     "swarm": {k: package["swarm"][k] for k in ("metainfo_sha256", "infohash", "piece_length")}},
     }],
-    "models": [{
-        "model_id": model_id, "family": model_id, "display_name": "Test model", "artifact_format": "gguf",
-        "quantization": "Q8_0", "context_length": 2048, "ram_bytes": os.path.getsize(gguf) + (128 << 20),
-        "gguf": {"file_name": "model.gguf", "size_bytes": os.path.getsize(gguf), "sha256": digest(gguf)},
-        "swarm": {k: model[k] for k in ("metainfo_sha256", "infohash", "piece_length")},
-        "license": {"spdx": "Apache-2.0", "text_sha256": "0" * 64, "text_source": "https://example.com/license",
-                    "model_card": "https://example.com/model"},
-        "prices": {"input_cpt_per_million_tokens": 10, "output_cpt_per_million_tokens": 20},
-    }],
+    "models": [entry(*pair) for pair in zip(models[::2], models[1::2])],
 }, open(f"{base}/catalog.json", "w"), indent=1)
 PY
     "$llm" sign-catalog --catalog "$dir/catalog.json" --secret "$dir/catalog.secret" --out "$dir/catalog.sig" >/dev/null
@@ -345,29 +355,29 @@ print(text)
 PY
 }
 
-test_shared_model() {
-    local dir=$DIR/llm n
-    local nodepool_ip
-    nodepool_ip=$(docker exec "$P-ts" tailscale ip -4)
-    [ -e "$dir/catalog.sig" ] || { echo "run '$0 up' with HIVEMIND_E2E_ENGINE and HIVEMIND_E2E_MODEL set" >&2; exit 1; }
+publish_catalog() { # directory
     q "INSERT INTO users (username,password_hash,balance,email,email_verified_at) SELECT 'ov'||n, crypt('$PASS', gen_salt('bf',6)), 1000000, 'ov'||n||'@example.com', NOW() FROM unnest(ARRAY[90,91]) n ON CONFLICT DO NOTHING" >/dev/null
-    docker run --rm --label "$NET" --network "$NET" -v "$BIN_DIR:/hm:ro" -v "$dir:/llm:ro" -e LLM_HOST_PASSWORD="$PASS" \
+    docker run --rm --label "$NET" --network "$NET" -v "$BIN_DIR:/hm:ro" -v "$1:/llm:ro" -e LLM_HOST_PASSWORD="$PASS" \
         "$RUN_IMAGE" /hm/llm-host publish-catalog --nodepool nodepool:50051 --username ov91 \
         --catalog /llm/catalog.json --signature /llm/catalog.sig --public-key /llm/catalog.public
+}
 
-    llm_worker() { # name, account, model list, extra docker arguments...
-        local name=$1 account=$2 models=$3
-        shift 3
-        role "$name" worker --network "$NET" --hostname "$name" -v "$dir:/llm:ro" -e WORKER_ID="ov-$name" \
-            -e WORKER_NODEPOOL_USERNAME="ov$account" -e WORKER_NODEPOOL_TOKEN="$(token "$account")" \
-            -e NODEPOOL_GRPC_ADDR="$nodepool_ip:50051" -e WORKER_GRPC_ADDR=0.0.0.0:50053 \
-            -e WORKER_CONTROL_HTTP_ADDR=127.0.0.1:18080 -e LLM_HOST_ENABLED=true \
-            -e LLM_HOST_CATALOG=/llm/catalog.json -e LLM_HOST_CATALOG_SIGNATURE=/llm/catalog.sig \
-            -e LLM_HOST_CATALOG_PUBLIC_KEY=/llm/catalog.public -e LLM_HOST_METAINFO_DIR=/llm/metainfo \
-            -e LLM_HOST_MODELS_DIR=/state/models -e LLM_HOST_MODELS="$models" -e LLM_HOST_THREADS=2 \
-            -e LLM_HOST_ISOLATION="${HIVEMIND_E2E_ISOLATION:-unsafe-dev-host}" "$@"
-    }
-    local isolation=()
+llm_worker() { # catalog directory, name, account, model list, extra docker arguments...
+    local dir=$1 name=$2 account=$3 models=$4 nodepool_ip
+    shift 4
+    nodepool_ip=$(docker exec "$P-ts" tailscale ip -4)
+    role "$name" worker --network "$NET" --hostname "$name" -v "$dir:/llm:ro" -e WORKER_ID="ov-$name" \
+        -e WORKER_NODEPOOL_USERNAME="ov$account" -e WORKER_NODEPOOL_TOKEN="$(token "$account")" \
+        -e NODEPOOL_GRPC_ADDR="$nodepool_ip:50051" -e WORKER_GRPC_ADDR=0.0.0.0:50053 \
+        -e WORKER_CONTROL_HTTP_ADDR=127.0.0.1:18080 -e LLM_HOST_ENABLED=true \
+        -e LLM_HOST_CATALOG=/llm/catalog.json -e LLM_HOST_CATALOG_SIGNATURE=/llm/catalog.sig \
+        -e LLM_HOST_CATALOG_PUBLIC_KEY=/llm/catalog.public -e LLM_HOST_METAINFO_DIR=/llm/metainfo \
+        -e LLM_HOST_MODELS_DIR=/state/models -e LLM_HOST_MODELS="$models" -e LLM_HOST_THREADS=2 \
+        -e LLM_HOST_ISOLATION="${HIVEMIND_E2E_ISOLATION:-unsafe-dev-host}" "$@"
+}
+
+isolate() { # sets isolation, docker arguments, and PREFIX for Workers that run models
+    isolation=()
     if [ "${HIVEMIND_E2E_ISOLATION:-}" = required ]; then
         isolation=(--privileged --cgroupns private -v "$(readlink -f "$(command -v runc)"):/opt/runc:ro"
             -v "$(ldd "$(command -v runc)" | awk '/libseccomp/{print $3}'):/usr/lib/x86_64-linux-gnu/libseccomp.so.2:ro")
@@ -377,12 +387,19 @@ test_shared_model() {
         PREFIX=(sh -c 'cp /opt/runc /usr/sbin/runc && cd /sys/fs/cgroup && mkdir init && echo $$ >init/cgroup.procs &&
             echo "+cpu +memory +pids" >cgroup.subtree_control && cd /state && exec "$0" "$@"')
     fi
+}
+
+test_shared_model() {
+    local dir=$DIR/llm n
+    [ -e "$dir/catalog.sig" ] || { echo "run '$0 up' with HIVEMIND_E2E_ENGINE and HIVEMIND_E2E_MODEL set" >&2; exit 1; }
+    publish_catalog "$dir"
+    isolate
     echo "== one Worker of another account holds the files, $SHARED small Workers want the model"
     mkdir -p "$DIR/seed/models"
     cp -r "$dir/seed/." "$DIR/seed/models/"
-    llm_worker seed 91 "$MODEL_ID" "${isolation[@]}" -e LLM_HOST_SEED_LISTEN=0.0.0.0:18450
+    llm_worker "$dir" seed 91 "$MODEL_ID" "${isolation[@]}" -e LLM_HOST_SEED_LISTEN=0.0.0.0:18450
     for n in $(seq 1 "$SHARED"); do
-        llm_worker "small$n" 90 "$MODEL_ID" --memory "${HIVEMIND_E2E_SHARED_MEMORY:-900m}" "${isolation[@]}"
+        llm_worker "$dir" "small$n" 90 "$MODEL_ID" --memory "${HIVEMIND_E2E_SHARED_MEMORY:-900m}" "${isolation[@]}"
     done
     ready() {
         [ "$(q "SELECT count(*) FROM llm_layer_workers WHERE ready_end > 0 AND (ready_start, ready_end) = (assigned_start, assigned_end)")" -ge "$SHARED" ]
@@ -426,10 +443,40 @@ test_shared_model() {
     check "it was billed once" 1 "$(q "SELECT count(*) FROM llm_inference_requests WHERE request_id LIKE (SELECT request_id FROM llm_inference_requests ORDER BY created_at DESC LIMIT 1) || '%'")"
 }
 
+test_versions() {
+    local dir=$DIR/versions
+    [ -s "${HIVEMIND_E2E_MODEL_Q4:-}" ] || { echo "set HIVEMIND_E2E_MODEL_Q4 to a Q4_K_M GGUF of the model" >&2; exit 1; }
+    mkdir -p "$dir"
+    cp "$DIR"/llm/catalog.{secret,public} "$dir/" # the key Nodepool was started with
+    make_catalog "$dir" "$HIVEMIND_E2E_ENGINE" 2 e2e-q8 Q8_0 "$HIVEMIND_E2E_MODEL" e2e-q4 Q4_K_M "$HIVEMIND_E2E_MODEL_Q4"
+    publish_catalog "$dir"
+    isolate
+    echo "== a large and a small Worker may host either build of one model"
+    local name
+    for name in large little; do
+        mkdir -p "$DIR/$name/models"
+        cp -r "$dir/seed/." "$DIR/$name/models/"
+    done
+    llm_worker "$dir" large 90 e2e-q8,e2e-q4 --memory 4g "${isolation[@]}"
+    llm_worker "$dir" little 90 e2e-q8,e2e-q4 --memory "${HIVEMIND_E2E_LITTLE_MEMORY:-1200m}" "${isolation[@]}"
+    hosted() { [ "$(q "SELECT count(DISTINCT worker_id) FROM llm_worker_models WHERE worker_id IN ('ov-large','ov-little')")" = 2 ]; }
+    wait_for 600 "both Workers to host a build" hosted
+    q "SELECT * FROM llm_worker_models" | cut -c1-200
+    local n model
+    for n in large:e2e-q8:Q8_0 little:e2e-q4:Q4_K_M; do
+        IFS=: read -r name model n <<<"$n"
+        net -f -H "authorization: Bearer $(token 90)" -H 'content-type: application/json' \
+            -d "{\"model\":\"$model\",\"temperature\":0,\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Say hello.\"}]}]}" \
+            http://master:8082/v1/chat/completions >"$dir/$name.json"
+        check "the $name Worker answers with $n" "ov-$name $n" "$(json hivemind.worker_id <"$dir/$name.json") $(json hivemind.quantization <"$dir/$name.json")"
+    done
+}
+
 case "${1:-}" in
 up) up ;;
 test) test_all ;;
 test-shared-model) test_shared_model ;;
+test-versions) test_versions ;;
 down) down ;;
-*) echo "usage: $0 up|test|test-shared-model|down" >&2; exit 2 ;;
+*) echo "usage: $0 up|test|test-shared-model|test-versions|down" >&2; exit 2 ;;
 esac

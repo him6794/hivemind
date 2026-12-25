@@ -288,7 +288,7 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | Worker gRPC | 50053 | Task callback／execution endpoint；需可被 Nodepool 路由 |
 | Worker 檔案傳輸 | 50054（僅內網） | Master／Worker 之間點對點傳任務檔案 |
 | Worker 分層推理 | 50055（僅內網） | 同一帳號的 Worker 合跑一個模型時互連 |
-| Worker 模型分享 | 18450（僅內網） | 設定 `LLM_HOST_SEED_LISTEN=0.0.0.0:18450` 後提供模型下載；存取規則只開放這個埠 |
+| Worker 模型分享 | 18450（僅內網） | 預設開啟，提供模型下載；存取規則只開放這個埠。設 `LLM_HOST_SEED_LISTEN=off` 會停止分享，Nodepool 也就不再派推理請求給這台 Worker |
 | Master HTTP | 8082 | Master task gateway |
 | Worker control HTTP | `127.0.0.1:18080` | Standalone 綁定 loopback；Compose host mapping 需限制網路存取 |
 | Rust Website API | 8090 | 獨立 account／VPN API role |

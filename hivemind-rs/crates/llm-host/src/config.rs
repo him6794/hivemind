@@ -256,15 +256,28 @@ impl HostConfig {
     }
 }
 
-/// The seed endpoint. An advertised address without a listener would announce a dead peer. A listener alone is
+/// Where a Worker shares its models unless told otherwise. The overlay's access rules open this port.
+const DEFAULT_SEED_LISTEN: &str = "0.0.0.0:18450";
+
+/// The seed endpoint. On by default, because Nodepool sends requests only to Workers that share the model they
+/// serve; `off` turns both off. An advertised address without a listener would announce a dead peer. A listener alone is
 /// announced at the address this Worker has on the overlay.
 fn seed_config(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<SeedConfig>, ConfigError> {
     let listen = non_empty(lookup(ENV_SEED_LISTEN));
     let advertise = non_empty(lookup(ENV_SEED_ADVERTISE));
+    if listen
+        .as_deref()
+        .is_some_and(|listen| listen.eq_ignore_ascii_case("off"))
+    {
+        return Ok(None);
+    }
     match (listen, advertise) {
-        (None, None) => Ok(None),
+        (None, None) => Ok(Some(SeedConfig {
+            listen: DEFAULT_SEED_LISTEN.parse().expect("a valid address"),
+            advertise: None,
+        })),
         (Some(listen), advertise) => {
             let listen = listen
                 .parse::<SocketAddr>()
@@ -422,7 +435,7 @@ mod tests {
         assert_eq!(config.trust_tier, "tier0_private");
         assert_eq!(config.backend, BackendChoice::Auto);
         assert_eq!(config.gpu_mode, GpuMode::Cpu);
-        assert!(config.seed.is_none());
+        assert_eq!(config.seed.map(|seed| seed.listen.port()), Some(18450));
         assert_eq!(config.context_size, None);
         assert_eq!(config.metainfo_dir, PathBuf::from("D:/cat"));
         assert!(matches!(
@@ -601,6 +614,15 @@ mod tests {
         .expect("valid")
         .expect("enabled");
         assert_eq!(listen_only.seed.expect("seed configured").advertise, None);
+
+        let default = HostConfig::from_lookup(lookup_owned(complete(&[])))
+            .expect("valid")
+            .expect("enabled");
+        assert_eq!(default.seed.expect("on by default").listen.port(), 18450);
+        let off = HostConfig::from_lookup(lookup_owned(complete(&[(ENV_SEED_LISTEN, "off")])))
+            .expect("valid")
+            .expect("enabled");
+        assert!(off.seed.is_none());
 
         let advertise_only = HostConfig::from_lookup(lookup_owned(complete(&[(
             ENV_SEED_ADVERTISE,
