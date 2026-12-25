@@ -121,6 +121,9 @@ impl GrpcClient {
         let endpoint = hivemind_client_runtime::normalize_nodepool_endpoint(&endpoint);
         let endpoint = Endpoint::from_shared(format!("http://{endpoint}"))?
             .connect_timeout(Duration::from_secs(5))
+            // A request in progress notices when the way to Nodepool is gone.
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10))
             .http2_adaptive_window(true);
         let channel = endpoint.connect().await?;
         // Task package uploads can be large; raise client decode/encode limits.
@@ -152,6 +155,13 @@ impl GrpcClient {
     pub async fn reset(&self) {
         let mut guard = self.inner.lock().await;
         *guard = None;
+    }
+
+    /// Use this endpoint from now on, and keep the connection when it already goes there.
+    pub async fn use_endpoint(&self, endpoint: String) {
+        if *self.endpoint.lock().await != endpoint {
+            self.set_endpoint(endpoint).await;
+        }
     }
 
     /// Update the nodepool endpoint discovered after VPN join and drop any stale channel.
@@ -198,6 +208,7 @@ impl GrpcClient {
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
         if let Err(err) = self.ensure_connected().await {
+            hivemind_client_runtime::distrust_endpoint(hivemind_client_runtime::ClientRole::Master);
             let endpoint = self.endpoint.lock().await.clone();
             return Err(Status::new(
                 Code::Unavailable,
@@ -210,7 +221,12 @@ impl GrpcClient {
                 .clone()
                 .expect("ensure_connected populates the client")
         };
-        f(clients).await
+        let result = f(clients).await;
+        if matches!(&result, Err(status) if status.code() == Code::Unavailable) {
+            hivemind_client_runtime::distrust_endpoint(hivemind_client_runtime::ClientRole::Master);
+            self.reset().await;
+        }
+        result
     }
 
     // ---- UserService ----

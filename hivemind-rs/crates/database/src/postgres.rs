@@ -1780,6 +1780,13 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // The condition is the one `strip_programs` asks for.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_unstripped_programs ON tasks (completed_at)
+         WHERE runtime = 'wasm-wasi-v1' AND task_source NOT LIKE 'sha256:%';",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS managed_dsl_semantics_manifest_sha256 VARCHAR(71);",
     )
@@ -2296,6 +2303,21 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // Each of these is read every few seconds, or for every replica, and must not grow with the history.
+    for index in [
+        "idx_tasks_consensus_attempt ON tasks (managed_consensus_attempt_id)
+         WHERE managed_consensus_attempt_id IS NOT NULL",
+        "idx_managed_consensus_replicas_task ON managed_consensus_replicas (task_id)",
+        "idx_managed_consensus_certificates_created ON managed_consensus_certificates (created_at)",
+        "idx_managed_spot_checks_due ON managed_spot_checks (created_at, task_id)
+         WHERE sampled AND verdict IS NULL",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX IF NOT EXISTS {index}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+    }
     // Consent to serve other accounts. A row from a Worker that never sent it stays private.
     sqlx::query(
         "ALTER TABLE llm_worker_models

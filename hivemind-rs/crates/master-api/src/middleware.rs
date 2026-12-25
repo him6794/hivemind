@@ -84,14 +84,14 @@ pub async fn auth_middleware(
                                 &state.config,
                                 hivemind_client_runtime::ClientRole::Master,
                             );
-                        match hivemind_client_runtime::ensure_user_vpn_for_token(
+                        match hivemind_client_runtime::ensure_request_endpoint(
                             &state.config,
                             hivemind_client_runtime::ClientRole::Master,
                             &gate_token,
                         )
                         .await
                         {
-                            Ok(Some(endpoint)) => state.grpc_client.set_endpoint(endpoint).await,
+                            Ok(Some(endpoint)) => state.grpc_client.use_endpoint(endpoint).await,
                             Ok(None) if require_external_overlay => {
                                 let vpn_status = hivemind_client_runtime::current_vpn_status(
                                     hivemind_client_runtime::ClientRole::Master,

@@ -24,14 +24,12 @@ use anyhow::{bail, Context, Result};
 use hivemind_config::{ExternalOverlayMode, HivemindConfig};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as _;
 #[cfg(overlay_embedded)]
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-#[cfg(overlay_embedded)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 #[cfg(overlay_embedded)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1325,6 +1323,77 @@ pub async fn ensure_user_vpn_for_token(
     let lock = bootstrap_lock(role);
     let _guard = lock.lock().await;
     ensure_user_vpn_for_token_inner(config, role, token).await
+}
+
+/// How long one successful check of the way to Nodepool answers for the requests after it.
+const ENDPOINT_CHECK_LIFETIME: Duration = Duration::from_secs(30);
+
+/// A checked endpoint, and what it was checked for.
+struct CheckedEndpoint {
+    endpoint: String,
+    configured: (String, Option<String>),
+    generation: u64,
+    at: Instant,
+}
+
+static CHECKED_ENDPOINTS: StdMutex<BTreeMap<&'static str, CheckedEndpoint>> =
+    StdMutex::new(BTreeMap::new());
+
+fn checked_endpoints() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, CheckedEndpoint>> {
+    CHECKED_ENDPOINTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Like [`ensure_user_vpn_for_token`], for a gate that every request passes.
+///
+/// The full check opens a connection to Nodepool and runs one at a time, so requests share the result of a recent
+/// one. A new or closed session, another configuration and [`distrust_endpoint`] all end that.
+pub async fn ensure_request_endpoint(
+    config: &HivemindConfig,
+    role: ClientRole,
+    token: &str,
+) -> Result<Option<String>> {
+    let configured = (
+        resolve_nodepool_grpc_endpoint(config),
+        website_api_base(config, role),
+    );
+    let recent = || {
+        let checked = checked_endpoints();
+        let checked = checked.get(role.as_str())?;
+        (checked.at.elapsed() < ENDPOINT_CHECK_LIFETIME
+            && checked.configured == configured
+            && checked.generation == vpn_runtime_snapshot(role).1
+            && current_vpn_status(role).state == VpnBootstrapState::Ready)
+            .then(|| checked.endpoint.clone())
+    };
+    if let Some(endpoint) = recent() {
+        return Ok(Some(endpoint));
+    }
+    let lock = bootstrap_lock(role);
+    let _guard = lock.lock().await;
+    // Another request may have checked it while this one waited.
+    if let Some(endpoint) = recent() {
+        return Ok(Some(endpoint));
+    }
+    let endpoint = ensure_user_vpn_for_token_inner(config, role, token).await?;
+    if let Some(endpoint) = &endpoint {
+        checked_endpoints().insert(
+            role.as_str(),
+            CheckedEndpoint {
+                endpoint: endpoint.clone(),
+                configured,
+                generation: vpn_runtime_snapshot(role).1,
+                at: Instant::now(),
+            },
+        );
+    }
+    Ok(endpoint)
+}
+
+/// Nodepool did not answer, so the next request checks the way to it again.
+pub fn distrust_endpoint(role: ClientRole) {
+    checked_endpoints().remove(role.as_str());
 }
 
 /// Return the stable, non-secret client instance identifier used for enrollment
@@ -3234,8 +3303,14 @@ async fn start_socks_bridge(
                     }
                     accepted = listener.accept() => accepted,
                 };
-                let Ok((client, _)) = accepted else {
-                    break;
+                let client = match accepted {
+                    Ok((client, _)) => client,
+                    // Out of file handles, for example. The bridge has to outlive that.
+                    Err(error) => {
+                        tracing::warn!(%error, "Tailscale SOCKS bridge could not accept a connection");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
                 };
                 let socks_addr = socks_addr.clone();
                 let proxy_cred = proxy_cred.clone();
@@ -3287,7 +3362,10 @@ async fn proxy_socks5(
     proxy_cred: &str,
     target: &str,
 ) -> Result<()> {
+    // Small gRPC messages must not wait for the acknowledgement of the one before (about 40 ms each way).
+    client.set_nodelay(true)?;
     let mut proxy = TcpStream::connect(socks_addr).await?;
+    proxy.set_nodelay(true)?;
     proxy.write_all(&[5, 1, 2]).await?;
     let mut greeting = [0u8; 2];
     proxy.read_exact(&mut greeting).await?;
@@ -5221,6 +5299,54 @@ mod tests {
                 .unwrap();
             std::future::ready(Ok(response))
         }
+    }
+
+    #[cfg(overlay_embedded)]
+    #[tokio::test]
+    async fn requests_share_one_check_of_the_way_to_nodepool() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio_stream::StreamExt as _;
+        let _runtime = runtime_lock().await;
+        let role = ClientRole::Master;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = HivemindConfig::for_test();
+        config.server.nodepool_grpc_endpoint = Some(listener.local_addr().unwrap().to_string());
+        config.server.website_http_addr = "http://127.0.0.1:1".into();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counted = checks.clone();
+        let incoming =
+            tokio_stream::wrappers::TcpListenerStream::new(listener).map(move |socket| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                socket
+            });
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ProbeGrpcService)
+                .serve_with_incoming(incoming),
+        );
+
+        let (a, b, c) = tokio::join!(
+            ensure_request_endpoint(&config, role, "token"),
+            ensure_request_endpoint(&config, role, "token"),
+            ensure_request_endpoint(&config, role, "other"),
+        );
+        assert!(a.unwrap().is_some() && b.unwrap().is_some() && c.unwrap().is_some());
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+        distrust_endpoint(role);
+        ensure_request_endpoint(&config, role, "token")
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 2, "a failure is checked");
+
+        clear_vpn_session(role).await;
+        ensure_request_endpoint(&config, role, "token")
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "so is another session");
+
+        server.abort();
+        clear_runtime_for_test(role);
     }
 
     #[cfg(overlay_embedded)]

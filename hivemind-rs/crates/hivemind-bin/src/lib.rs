@@ -629,6 +629,18 @@ const LLM_RERANK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(feature = "worker")]
 const LAYER_SERVICE_PORT: u16 = 50055;
 
+/// Connections that send each message at once. Generated tokens are small, and must not wait to be batched.
+#[cfg(feature = "worker")]
+fn without_delay(
+    listener: tokio::net::TcpListener,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    TcpListenerStream::new(listener).map(|stream| {
+        stream.inspect(|stream| {
+            let _ = stream.set_nodelay(true);
+        })
+    })
+}
+
 /// Serves the layers this Worker holds to the account's other Workers, on a port of its own so nothing else is
 /// reachable there. The returned source gives the address to register. When the service cannot start it stays
 /// empty: the Worker then shares no models but does everything else.
@@ -679,12 +691,7 @@ async fn start_layer_service(
         .max_decoding_message_size(hivemind_llm_host::MAX_LAYER_MESSAGE_BYTES)
         .max_encoding_message_size(hivemind_llm_host::MAX_LAYER_MESSAGE_BYTES);
     tokio::spawn(async move {
-        // Every generated token crosses this connection as a small message, so nothing may wait to be batched.
-        let incoming = TcpListenerStream::new(listener).map(|stream| {
-            stream.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        });
+        let incoming = without_delay(listener);
         // A Worker that vanished must not keep its place in the layers until TCP gives up on it.
         let keep_alive = Some(std::time::Duration::from_secs(10));
         if let Err(error) = tonic::transport::Server::builder()
@@ -1547,7 +1554,7 @@ async fn run_service_inner(
             },
             None => None,
         };
-        let wk_incoming = TcpListenerStream::new(wk_listener);
+        let wk_incoming = without_delay(wk_listener);
         worker_server = Some(tokio::spawn(async move {
             let mut router = tonic::transport::Server::builder()
                 .add_service(wk_svc)

@@ -92,6 +92,13 @@ jobs:
       - name: Run strict Clippy
         working-directory: hivemind-rs
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The images build one role each, which the whole workspace does not notice when it breaks.
+      - name: Lint each role built alone
+        working-directory: hivemind-rs
+        run: |
+          for role in nodepool website master worker cli; do
+            cargo clippy -p hivemind-bin --lib --bins --locked --no-default-features --features "$role" -- -D warnings
+          done
       - name: Run full workspace tests with required database
         working-directory: hivemind-rs
         run: cargo test --workspace --all-targets --locked -- --nocapture --test-threads=1

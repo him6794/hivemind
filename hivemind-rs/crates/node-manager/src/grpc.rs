@@ -3330,9 +3330,8 @@ impl GrpcMasterNodeService {
                         }
                     }
                 } else {
-                    let mut requested = 0usize;
-                    let mut failures = 0usize;
-                    for target in &consensus_targets {
+                    // All at once, so that one Worker that is gone does not hold up the others.
+                    let stops = consensus_targets.iter().map(|target| async {
                         let credentials = match worker_stop_credentials_for_consensus(
                             &self.state.worker_execution_private_key_pem,
                             &task,
@@ -3340,14 +3339,13 @@ impl GrpcMasterNodeService {
                         ) {
                             Ok(credentials) => credentials,
                             Err(error) => {
-                                failures += 1;
                                 tracing::warn!(
                                     task_id = %task.task_id,
                                     worker_id = %target.worker_id,
                                     error = %error,
                                     "managed consensus cancellation identity could not be created"
                                 );
-                                continue;
+                                return false;
                             }
                         };
                         let mut replica_task = task.clone();
@@ -3361,20 +3359,21 @@ impl GrpcMasterNodeService {
                         )
                         .await
                         {
-                            WorkerStopDispatch::Requested | WorkerStopDispatch::NotAssigned => {
-                                requested += 1;
-                            }
+                            WorkerStopDispatch::Requested | WorkerStopDispatch::NotAssigned => true,
                             WorkerStopDispatch::NotConfirmed(message) => {
-                                failures += 1;
                                 tracing::warn!(
                                     task_id = %task.task_id,
                                     worker_id = %target.worker_id,
                                     "managed consensus Worker stop was not confirmed: {}",
                                     message
                                 );
+                                false
                             }
                         }
-                    }
+                    });
+                    let stopped = futures_util::future::join_all(stops).await;
+                    let requested = stopped.iter().filter(|stopped| **stopped).count();
+                    let failures = stopped.len() - requested;
                     if failures == 0 {
                         format!(
                             "Task cancellation recorded; worker stop requested for {requested}/{} consensus replicas",
@@ -5947,7 +5946,22 @@ fn worker_stop_credentials(
     })
 }
 
+/// How long a user who cancels a task waits for a Worker to answer. The cancellation is already recorded.
+const WORKER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn request_worker_stop(
+    task: &Task,
+    token: &str,
+    attempt_id: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> WorkerStopDispatch {
+    let stop = send_worker_stop(task, token, attempt_id, idempotency_key);
+    tokio::time::timeout(WORKER_STOP_TIMEOUT, stop)
+        .await
+        .unwrap_or_else(|_| WorkerStopDispatch::NotConfirmed("the Worker did not answer".into()))
+}
+
+async fn send_worker_stop(
     task: &Task,
     token: &str,
     attempt_id: Option<&str>,
@@ -6043,6 +6057,18 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_worker_that_never_answers_does_not_hold_up_a_cancellation() {
+        // It accepts the connection and stays silent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut task = make_task("silent-worker", "owner");
+        task.worker_ip = Some(listener.local_addr().unwrap().to_string());
+        let started = tokio::time::Instant::now();
+        let stop = super::request_worker_stop(&task, "token", None, None).await;
+        assert!(matches!(stop, super::WorkerStopDispatch::NotConfirmed(_)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
 
     pub(crate) fn grpc_db_lock() -> Arc<tokio::sync::Mutex<()>> {
         static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();

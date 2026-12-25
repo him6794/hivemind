@@ -2356,6 +2356,7 @@ dependencies = [
  "anyhow",
  "bcrypt",
  "chrono",
+ "futures-util",
  "general-compute-runtime",
  "hex",
  "hivemind-artifact-peer",

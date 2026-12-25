@@ -35,6 +35,7 @@ hivemind-model-swarm = { path = "../model-swarm" }
 hivemind-llm-verifier = { path = "../llm-verifier" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
 hivemind-wasm-runtime = { path = "../wasm-runtime" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-stream.workspace = true
 
 [dev-dependencies]
