@@ -145,6 +145,9 @@ foreach ($expected in @(
     "frontend/worker-ui/node_modules",
     "frontend/node_modules",
     "frontend/.next",
+    "frontend/.env.local",
+    "frontend/.env.*.local",
+    "frontend/**/.env.*.local",
     "executor-rs/*",
     "executor-rs/crates/*"
 )) {
@@ -172,6 +175,16 @@ foreach ($expected in @(
 )) {
     if ($dockerIgnoreLines -notcontains $expected) {
         throw ".dockerignore must contain the exact release-context include '$expected'."
+    }
+}
+
+foreach ($ui in @("master-ui", "worker-ui")) {
+    # Their images use the UI directory as the build context, which the root file does not cover.
+    $uiIgnoreLines = @(Get-Content -LiteralPath (Join-Path $repoRoot "frontend/$ui/.dockerignore") | ForEach-Object { $_.Trim() })
+    foreach ($expected in @("node_modules", "dist", ".env.*.local")) {
+        if ($uiIgnoreLines -notcontains $expected) {
+            throw "frontend/$ui/.dockerignore must exclude '$expected' from the image build context."
+        }
     }
 }
 
@@ -214,6 +227,14 @@ if ($dockerfileText -notmatch '(?m)apt-get install -y --no-install-recommends[^\
 }
 if (!$dockerfileText.Contains("RUN mkdir -p /app/api/torrents /app/bt_torrents /app/sandbox /app/general-compute")) {
     throw "hivemind-rs/Dockerfile must create the operator-owned general-compute state root before dropping privileges."
+}
+foreach ($mounted in [regex]::Matches($composeText, '(?m)^      - [a-z-]+:(/\S+)\s*$|^        target: (/var/\S+)\s*$')) {
+    # Volumes of the PostgreSQL and Redis images belong to those images.
+    $target = ($mounted.Groups[1].Value + $mounted.Groups[2].Value)
+    if ($target -in @('/data', '/var/lib/postgresql/data')) { continue }
+    if ($dockerfileText -notmatch ('(?m)^(RUN mkdir -p|    (?=/var/)).*' + [regex]::Escape($target) + '(\s|$)')) {
+        throw "hivemind-rs/Dockerfile must create '$target': a volume mounted on a missing directory belongs to root and the service cannot write it."
+    }
 }
 if (!$dockerfileText.Contains("hivemind:100000:65536")) {
     throw "hivemind-rs/Dockerfile must provision an explicit subordinate UID/GID range for the non-root OCI runner."

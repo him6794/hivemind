@@ -25,7 +25,7 @@ use managed_function_runtime::{
     render_output_bounded, ExecutionLimits, ExecutionReceipt, ManagedExecutor,
 };
 use serde_json::{json, Map, Value as JsonValue};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -1954,13 +1954,29 @@ pub fn managed_gpu_production_backends_from_environment(
 
 pub fn production_backends_from_environment(
 ) -> anyhow::Result<Option<Arc<ProductionBackendRegistry>>> {
-    let path = match std::env::var("HIVEMIND_GENERAL_COMPUTE_PRODUCTION_BACKENDS") {
-        Ok(path) if !path.trim().is_empty() => path,
-        _ => return Ok(None),
+    match std::env::var("HIVEMIND_GENERAL_COMPUTE_PRODUCTION_BACKENDS") {
+        Ok(path) if !path.trim().is_empty() => read_production_backends(Path::new(&path)),
+        _ => Ok(None),
+    }
+}
+
+/// The container deployment always names the fixed path, whether or not the operator put a registry
+/// there. Without one the Worker runs, without production backends. One that is there but cannot be
+/// used is an error the operator has to see.
+fn read_production_backends(path: &Path) -> anyhow::Result<Option<Arc<ProductionBackendRegistry>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                ?path,
+                "no operator production backend registry; production backends stay off"
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            anyhow::bail!("failed to read operator production backend registry {path:?}: {error}")
+        }
     };
-    let bytes = std::fs::read(&path).map_err(|error| {
-        anyhow::anyhow!("failed to read operator production backend registry {path:?}: {error}")
-    })?;
     let registrations =
         serde_json::from_slice::<Vec<ProductionBackendConfig>>(&bytes).map_err(|error| {
             anyhow::anyhow!("operator production backend registry is invalid: {error}")
@@ -3404,5 +3420,20 @@ mod tests {
             last_update: now,
             completed_at: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod production_registry_tests {
+    use super::read_production_backends;
+
+    #[test]
+    fn a_missing_registry_turns_production_off_and_a_broken_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backends.json");
+        assert!(read_production_backends(&path).unwrap().is_none());
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(read_production_backends(&path).is_err());
     }
 }

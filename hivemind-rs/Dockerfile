@@ -65,12 +65,14 @@ COPY --from=builder /tmp/hivemind-bin /app/hivemind-bin
 COPY --from=master-ui /ui/dist /app/frontend/master-ui/dist
 COPY --from=worker-ui /ui/dist /app/frontend/worker-ui/dist
 
-RUN mkdir -p /app/api/torrents /app/bt_torrents /app/sandbox /app/general-compute /home/hivemind
+# A named volume takes the owner of the directory it is first mounted on, so each must exist here.
+RUN mkdir -p /app/api/torrents /app/bt_torrents /app/sandbox /app/general-compute /app/data /home/hivemind \
+    /var/lib/hivemind/worker-state /var/lib/hivemind/general-compute
 RUN groupadd --system --gid 10001 hivemind \
     && useradd --system --uid 10001 --gid 10001 --home-dir /home/hivemind --no-create-home --shell /usr/sbin/nologin hivemind \
     && printf '%s\n' 'hivemind:100000:65536' >> /etc/subuid \
     && printf '%s\n' 'hivemind:100000:65536' >> /etc/subgid \
-    && chown -R 10001:10001 /app /home/hivemind
+    && chown -R 10001:10001 /app /home/hivemind /var/lib/hivemind
 
 USER 10001:10001
 

@@ -170,8 +170,8 @@ services:
       # Production general-compute configuration is deliberately addressed by
       # fixed paths inside the worker. The registry file and pinned runner are
       # operator-owned volume contents; the registry must name absolute
-      # operator-provisioned bundle/rootfs/artifact roots. A missing or
-      # malformed registry leaves production routing disabled (fail closed).
+      # operator-provisioned bundle/rootfs/artifact roots. Without a
+      # registry production routing is off; a malformed one stops the Worker.
       HIVEMIND_GENERAL_COMPUTE_PRODUCTION_BACKENDS: /etc/hivemind/general-compute/backends.json
       HIVEMIND_GENERAL_COMPUTE_CAS_ROOT: /var/lib/hivemind/general-compute/cas
       EXECUTOR_SANDBOX_DIR: /app/sandbox
