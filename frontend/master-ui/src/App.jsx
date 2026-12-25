@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -13,10 +13,16 @@ import {
   Send,
   Sun,
   MessageSquare,
+  KeyRound,
+  Layers,
   Workflow,
 } from 'lucide-react';
 import { LlmChatPanel } from './LlmChatPanel.jsx';
 import { PipelinesPanel } from './PipelinesPanel.jsx';
+import { JobsPanel } from './JobsPanel.jsx';
+import { TokensPanel } from './TokensPanel.jsx';
+import { SavedOutputs } from './SavedOutputs.jsx';
+import { PipelineRunCard } from './PipelineRunCard.jsx';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -258,6 +264,11 @@ export default function MasterApp() {
       return {};
     }
   }
+
+  // The panels refresh from effects, so they need a function whose identity never changes.
+  const apiRef = useRef(null);
+  const panelApi = useCallback((...args) => apiRef.current(...args), []);
+  apiRef.current = api;
 
   async function api(method, path, body, authToken = token, parentSignal, timeoutMs = API_REQUEST_TIMEOUT_MS) {
     const headers = {};
@@ -1157,8 +1168,10 @@ export default function MasterApp() {
             <TabsList className="workspace-tabs-list" aria-label={t("Master workspace")}>
               <TabsTrigger value="tasks"><FileText aria-hidden="true" />{t("Tasks")}</TabsTrigger>
               <TabsTrigger value="submit"><Send aria-hidden="true" />{t("Submit")}</TabsTrigger>
+              <TabsTrigger value="jobs"><Layers aria-hidden="true" />{t("Jobs")}</TabsTrigger>
               <TabsTrigger value="llm"><MessageSquare aria-hidden="true" />{t("LLM Chat")}</TabsTrigger>
               <TabsTrigger value="pipelines"><Workflow aria-hidden="true" />{t("Pipelines")}</TabsTrigger>
+              <TabsTrigger value="tokens"><KeyRound aria-hidden="true" />{t("API tokens")}</TabsTrigger>
             </TabsList>
 
             <TabsContent value="tasks" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
@@ -1329,6 +1342,7 @@ export default function MasterApp() {
                   </div>
                 </CardHeader>
                 <CardContent className="detail-grid">
+                  <SavedOutputs taskId={selectedTask} api={panelApi} token={token} />
                   <section className="detail-pane" aria-label={t("Task log")}>
                     <h3><FileText aria-hidden="true" />{t("Log")}</h3>
                     <pre>{logLoading ? t("Loading log…") : t(taskLog || '(No output yet)')}</pre>
@@ -1473,12 +1487,21 @@ export default function MasterApp() {
               </Card>
             </TabsContent>
 
+            <TabsContent value="jobs" className="workspace-panel">
+              <JobsPanel token={token} api={panelApi} active={activeTab === 'jobs'} />
+            </TabsContent>
+
+            <TabsContent value="tokens" className="workspace-panel">
+              <TokensPanel token={token} api={panelApi} active={activeTab === 'tokens'} />
+            </TabsContent>
+
             {/* Stays mounted while another tab is open, so a conversation survives switching tabs. */}
             <TabsContent value="llm" forceMount hidden={activeTab !== 'llm'} className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
               <LlmChatPanel token={token} apiBase={apiBase} />
             </TabsContent>
 
             <TabsContent value="pipelines" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
+              <PipelineRunCard token={token} api={panelApi} />
               <PipelinesPanel />
             </TabsContent>
           </Tabs>

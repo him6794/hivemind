@@ -54,8 +54,8 @@ export function LlmChatPanel({ token, apiBase = '' }) {
 
   const baseUrl = useMemo(() => normalizeApiBaseUrl(apiBase || window.location.origin), [apiBase]);
   const snippets = useMemo(
-    () => formatOpenAiSnippets({ baseUrl, apiKey: token, model: selectedModel }),
-    [baseUrl, token, selectedModel],
+    () => formatOpenAiSnippets({ baseUrl, model: selectedModel }),
+    [baseUrl, selectedModel],
   );
   const selectedRow = useMemo(() => models.find((m) => m.id === selectedModel) ?? null, [models, selectedModel]);
   const showPublicWarning = useMemo(
@@ -207,6 +207,12 @@ export function LlmChatPanel({ token, apiBase = '' }) {
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
+          {trustTier === 'tier2_tee' ? (
+            <p className="dry-run-note" role="status">
+              {t('Tier 2 is reserved and not implemented: no Worker is verified as confidential hardware, so do not rely on it to protect data.')}
+            </p>
+          ) : null}
+
           {showPublicWarning ? (
             <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm" role="status">
               <ShieldAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-amber-600" />
@@ -277,7 +283,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
               >
                 <option value="tier1_public">{t('Tier 1 — Public Mutual-Aid Pool')}</option>
                 <option value="tier0_private">{t('Tier 0 — Private Own-Device Mesh')}</option>
-                <option value="tier2_tee">{t('Tier 2 — Confidential TEE (Beta)')}</option>
+                <option value="tier2_tee">{t('Tier 2 — Confidential TEE (not available yet)')}</option>
               </select>
             </div>
             <div>

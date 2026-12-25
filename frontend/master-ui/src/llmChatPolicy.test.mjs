@@ -169,3 +169,9 @@ test('a model is named with its quantization version when it has one', () => {
   assert.equal(modelTitle({ id: 'qwen-7b', quantization: 'Q4_K_M' }), 'qwen-7b · Q4_K_M');
   assert.equal(modelTitle({ id: 'qwen-7b', quantization: '' }), 'qwen-7b');
 });
+
+test('example code never carries the signed-in session token', async () => {
+  const fs = await import('node:fs');
+  const panel = fs.readFileSync(new URL('./LlmChatPanel.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(panel, /formatOpenAiSnippets\(\{[^}]*apiKey:\s*token/);
+});
