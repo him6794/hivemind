@@ -169,6 +169,10 @@ test('pause reasons from the Worker map to readable keys', () => {
 
 test('the status line shows accepting work, or the pause', () => {
   assert.deepEqual(resourceStatusView(sampleView()), { paused: false, statusKey: 'Accepting new work' });
+  assert.deepEqual(resourceStatusView(sampleView({ throttle_reason: 'gpu_thermal_throttle' })), {
+    paused: false,
+    statusKey: 'Accepting less work: the computer is warm',
+  });
   const paused = resourceStatusView(sampleView({ accepts_tasks: false, paused_reason: 'on_battery_power' }));
   assert.equal(paused.paused, true);
   assert.equal(paused.statusKey, 'Paused: the computer is on battery power');
@@ -230,6 +234,8 @@ test('each model state has a words key, and an unknown state shows nothing', () 
   assert.equal(modelStateKey('hosted'), 'Hosted now');
   assert.equal(modelStateKey('failed'), 'Could not start');
   assert.equal(modelStateKey('skipped'), 'Another size of this model is hosted');
+  assert.equal(modelStateKey('waiting'), 'Too large for this computer alone. Waiting for more of your Workers');
+  assert.equal(modelStateKey('shared'), 'Running together with your other Workers');
   assert.equal(modelStateKey('toString'), '', 'inherited object keys are not states');
   assert.equal(modelStateKey('something-new'), '');
 });

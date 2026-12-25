@@ -322,6 +322,7 @@ export function ResourcePanel({ view, draft, error, saving, onChange, onSave }) 
                   {row.maxOutputTokens !== null ? <span className="text-muted-foreground">{t('Up to {count} output tokens', { count: row.maxOutputTokens })}</span> : null}
                   {row.contextSize !== null ? <span className="text-muted-foreground">{t('Context: {count} tokens', { count: row.contextSize })}</span> : null}
                   {stateKey ? <span className={failed ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'}>{t(stateKey)}</span> : null}
+                  {row.state === 'shared' && row.stateDetail ? <span className="text-xs text-muted-foreground">{t('Layers {range} here', { range: row.stateDetail })}</span> : null}
                   {failed && row.stateDetail ? <span className="text-xs text-amber-700 dark:text-amber-400">{row.stateDetail}</span> : null}
                 </li>
               );

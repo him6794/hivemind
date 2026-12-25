@@ -120,7 +120,10 @@ export function pausedReasonKey(reason) {
 
 export function resourceStatusView(view) {
   if (!view) return { paused: false, statusKey: 'Limits are unavailable.' };
-  if (view.accepts_tasks === true) return { paused: false, statusKey: 'Accepting new work' };
+  if (view.accepts_tasks === true) {
+    const statusKey = view.throttle_reason ? 'Accepting less work: the computer is warm' : 'Accepting new work';
+    return { paused: false, statusKey };
+  }
   return { paused: true, statusKey: pausedReasonKey(view.paused_reason) };
 }
 
@@ -159,6 +162,8 @@ export const MODEL_STATE_KEYS = {
   hosted: 'Hosted now',
   failed: 'Could not start',
   skipped: 'Another size of this model is hosted',
+  waiting: 'Too large for this computer alone. Waiting for more of your Workers',
+  shared: 'Running together with your other Workers',
 };
 
 export function modelStateKey(state) {

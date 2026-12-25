@@ -107,6 +107,13 @@ export function SharingPanel({ sharing, settings, error, saving, onSave, onChang
           <Label htmlFor="sharing-cpu">{t('CPU usage threshold (%)')}</Label>
           <Input id="sharing-cpu" type="number" min="0" max="100" step="0.1" required value={settings.cpu_percent_threshold} disabled={saving || settings.mode === 'always'} onChange={(event) => onChange({ ...settings, cpu_percent_threshold: event.target.value })} />
         </div>}
+        <div className="grid gap-1">
+          <label className="flex items-center gap-2 text-sm" htmlFor="sharing-public-llm">
+            <input id="sharing-public-llm" type="checkbox" checked={settings.share_public_llm === true} disabled={saving} onChange={(event) => onChange({ ...settings, share_public_llm: event.target.checked })} />
+            {t('Serve LLM requests from other accounts')}
+          </label>
+          <p className="text-sm text-muted-foreground">{t('Off by default. Your own devices are served either way. When on, this computer reads the prompts other users send to it.')}</p>
+        </div>
         <Button type="submit" disabled={saving || !sharing}>{t(saving ? 'Saving sharing settings…' : 'Save sharing settings')}</Button>
       </form>}
     </CardContent>
