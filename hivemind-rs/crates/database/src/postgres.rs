@@ -2196,6 +2196,12 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     sqlx::query("CREATE INDEX IF NOT EXISTS job_items_state_idx ON job_items (job_id, state);")
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS job_items_unstripped_programs_idx ON job_items (task_id)
+         WHERE node_runtime = 'wasm-wasi-v1' AND node_source NOT LIKE 'sha256:%';",
+    )
+    .execute(&mut *tx)
+    .await?;
 
     // The system account holds the CPT pool. '!no-login' is not a valid bcrypt hash, so it can
     // never authenticate. ON CONFLICT keeps an existing balance across restarts.
@@ -2388,6 +2394,12 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await?;
     // Every model status report counts the last week's successful requests.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_inference_requests_admitted_idx
+         ON llm_inference_requests (created_at) WHERE status = 'admitted';",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS llm_inference_requests_settled_idx
          ON llm_inference_requests (created_at) WHERE status = 'settled';",

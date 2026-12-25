@@ -669,7 +669,15 @@ mod hcode_artifacts {
             .unwrap();
         assert_eq!(read(&verifier).await, None);
 
-        // Unexpired hcode inputs stay for a later re-run; expired ones are deleted.
+        // Unexpired hcode inputs stay while the re-run is due; expired ones are deleted.
+        sqlx::query("UPDATE tasks SET completed_at = NOW() - INTERVAL '11 minutes'")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE managed_consensus_attempts SET completed_at = NOW()")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
         assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
         sqlx::query(
             "UPDATE general_compute_artifacts SET expires_at = NOW() - INTERVAL '1 second'",
@@ -683,6 +691,47 @@ mod hcode_artifacts {
             .await
             .unwrap();
         assert_eq!(left, 0);
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_task_gives_its_inputs_and_their_quota_back() {
+        let Some((repo, fixture, task, _attempt, _replica)) =
+            tensor_authorization_fixture("tensor_ended", b"tensor bytes").await
+        else {
+            return;
+        };
+        let run = |sql: &'static str| {
+            let pool = repo.pool.clone();
+            async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+        };
+        sqlx::query("UPDATE general_compute_artifacts SET size_bytes = $1")
+            .bind(general_compute_runtime::hcode_artifacts::OWNER_STORAGE_QUOTA_BYTES)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let mut next = task.clone();
+        next.task_id = "after-the-ended-task".into();
+        next.status = TaskStatus::Pending;
+
+        // Replicas may still be stopping: first by the clock, then by the attempt.
+        run("UPDATE managed_consensus_attempts SET completed_at = NOW()").await;
+        run("UPDATE tasks SET status = 'COMPLETED', completed_at = NOW()").await;
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        run("UPDATE tasks SET completed_at = NOW() - INTERVAL '11 minutes'").await;
+        run("UPDATE managed_consensus_attempts SET completed_at = NULL").await;
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        let refused = repo.create(&next).await.unwrap_err().to_string();
+        assert!(refused.contains("quota"), "{refused}");
+
+        run("UPDATE managed_consensus_attempts SET completed_at = NOW()").await;
+        assert!(repo.purge_staged_inputs().await.unwrap() >= 1);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM general_compute_artifact_chunks")
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        repo.create(&next).await.unwrap();
         fixture.cleanup().await.unwrap();
     }
 

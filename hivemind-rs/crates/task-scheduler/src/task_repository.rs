@@ -5126,7 +5126,10 @@ impl TaskRepository {
             let reserved: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT
                  FROM general_compute_artifacts a JOIN tasks t ON t.task_id = a.task_id
-                 WHERE t.owner = $1 AND (a.expires_at IS NULL OR a.expires_at > NOW())",
+                 WHERE t.owner = $1 AND (a.expires_at IS NULL OR a.expires_at > NOW())
+                   AND (t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                        OR EXISTS (SELECT 1 FROM general_compute_artifact_chunks c
+                                   WHERE c.task_id = a.task_id AND c.artifact_id = a.artifact_id))",
             )
             .bind(&task.owner)
             .fetch_one(&mut *tx)
@@ -6187,8 +6190,9 @@ impl TaskRepository {
             .collect()
     }
 
-    /// Deletes staged input bytes that are no longer needed: expired hcode inputs, and other inputs once their
-    /// task has ended. Nodepool holds these only until delivery.
+    /// Deletes staged input bytes that are no longer needed: when they expire, or once their task has ended.
+    /// Nodepool holds these only until delivery. Inputs of an `hcode` task stay ten minutes more, for replicas
+    /// that are still stopping, and while a spot check of the task is due.
     ///
     /// A general-compute manifest can carry files inline, so those leave it at the same time. That waits ten
     /// minutes after the task ended, because a Worker repeating its last result is matched by the manifest.
@@ -6204,8 +6208,14 @@ impl TaskRepository {
                    AND (EXISTS (SELECT 1 FROM general_compute_artifacts a
                                 WHERE a.task_id = c.task_id AND a.artifact_id = c.artifact_id
                                   AND a.expires_at <= NOW())
-                        OR (t.runtime IS DISTINCT FROM 'hcode'
-                            AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')))"
+                        OR (t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                            AND (t.runtime IS DISTINCT FROM 'hcode'
+                                 OR (COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+                                     AND NOT EXISTS (SELECT 1 FROM managed_consensus_attempts m
+                                                     WHERE m.task_id = t.task_id AND m.completed_at IS NULL)
+                                     AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s
+                                                     WHERE s.task_id = t.task_id AND s.sampled
+                                                       AND s.verdict IS NULL)))))"
             )))
             .execute(&self.pool)
             .await?
