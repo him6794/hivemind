@@ -33,7 +33,7 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["std", "park
 hivemind-proto = { path = "../proto" }
 hivemind-models = { path = "../models" }
 hivemind-config = { path = "../config" }
-hivemind-client-runtime = { path = "../client-runtime" }
+hivemind-client-runtime = { path = "../client-runtime", features = ["embedded-overlay"] }
 hivemind-managed-consensus = { path = "../managed-consensus" }
 hivemind-auth = { path = "../auth" }
 hivemind-output-storage = { path = "../output-storage" }

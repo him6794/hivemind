@@ -28,6 +28,7 @@ pub fn spawn_status_reporter(
     host: Arc<LlmHost>,
     nodepool_addr: Arc<Mutex<String>>,
     identity: impl Fn() -> Option<(String, String)> + Send + 'static,
+    accepts_public: impl Fn() -> bool + Send + 'static,
 ) -> watch::Sender<bool> {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -40,7 +41,7 @@ pub fn spawn_status_reporter(
                             .lock()
                             .map(|addr| addr.clone())
                             .unwrap_or_default();
-                        if let Err(error) = report_once(&host, &addr, &token, &worker_id).await {
+                        if let Err(error) = report_once(&host, &addr, &token, &worker_id, accepts_public()).await {
                             tracing::warn!(%error, "could not report hosted models to Nodepool");
                         }
                     }
@@ -61,6 +62,7 @@ async fn report_once(
     nodepool_addr: &str,
     token: &str,
     worker_id: &str,
+    accepts_public_requests: bool,
 ) -> anyhow::Result<()> {
     let channel = tonic::transport::Endpoint::from_shared(nodepool_url(nodepool_addr))?
         .connect_timeout(CONNECT_TIMEOUT)
@@ -89,6 +91,7 @@ async fn report_once(
                 quantization: report.quantization,
                 max_output_tokens: report.max_output_tokens,
                 context_size: report.context_size,
+                accepts_public_requests,
             })
             .await?
             .into_inner();
@@ -98,6 +101,7 @@ async fn report_once(
                 response.status_message
             );
         }
+        host.set_demand(response.recent_demand);
     }
     Ok(())
 }
@@ -114,7 +118,7 @@ pub fn hardware_label(class: DeviceClass) -> &'static str {
     }
 }
 
-fn nodepool_url(addr: &str) -> String {
+pub(crate) fn nodepool_url(addr: &str) -> String {
     let addr = addr.trim();
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_owned()

@@ -2,7 +2,9 @@
 
 #![allow(clippy::result_large_err)]
 
-use crate::host::{HostError, InferInput, LlmHost, SamplingParams, StreamEvent};
+use crate::host::{seed_for, HostError, InferInput, LlmHost, SamplingParams, StreamEvent};
+use crate::layer_run::{LayerEvent, LayerRequest, LayerRunner};
+use crate::layers::{LayerDialer, LayerSlot};
 use hivemind_auth::worker_execution::{
     llm_infer_task_id, WorkerExecutionVerifier, WORKER_EXECUTION_ROLE,
 };
@@ -46,6 +48,8 @@ pub struct WorkerLlmGrpcService {
     worker_id: String,
     admission: Option<AdmissionCheck>,
     identity: Option<WorkerIdentitySource>,
+    /// The layers this Worker holds of a shared model, and how it reaches the Workers with the others.
+    layers: Option<(LayerSlot, LayerDialer)>,
 }
 
 impl WorkerLlmGrpcService {
@@ -57,7 +61,48 @@ impl WorkerLlmGrpcService {
             worker_id,
             admission: None,
             identity: None,
+            layers: None,
         }
+    }
+
+    /// Serves models shared with the account's other Workers too, from the layers in `slot`.
+    #[must_use]
+    pub fn with_layers(mut self, slot: LayerSlot, dialer: LayerDialer) -> Self {
+        self.layers = Some((slot, dialer));
+        self
+    }
+
+    /// Starts an answer whose later layers are on other Workers.
+    async fn run_shared(
+        &self,
+        req: WorkerLlmInferRequest,
+        input: InferInput,
+        sampling: SamplingParams,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<LayerEvent, HostError>>, Status> {
+        let (slot, dialer) = self
+            .layers
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this worker does not share models"))?;
+        let held = slot
+            .get()
+            .filter(|held| held.model_id == req.model_id && held.start == 0)
+            .ok_or_else(|| {
+                Status::unavailable("this worker no longer holds the first layers of this model")
+            })?;
+        let runner = LayerRunner {
+            held,
+            dialer: Arc::clone(dialer),
+            verifier: self.verifier.clone(),
+        };
+        let request = LayerRequest {
+            request_id: req.request_id,
+            worker_id: self.current_worker_id(),
+            hops: req.layer_hops,
+            seed: seed_for(sampling.temperature),
+            sampling,
+            resume: req.resume_tokens,
+        };
+        runner.start(input, request).await.map_err(host_status)
     }
 
     /// Asks `check` before each new request. Without it every authorized request is admitted.
@@ -195,6 +240,39 @@ impl WorkerLlmService for WorkerLlmGrpcService {
         let req = request.into_inner();
         let (input, sampling) = self.authorized_input(&req)?;
         self.admit()?;
+        if !req.layer_hops.is_empty() {
+            let (request_id, model_id) = (req.request_id.clone(), req.model_id.clone());
+            let mut events = self.run_shared(req, input, sampling).await?;
+            let mut content = String::new();
+            while let Some(event) = events.recv().await {
+                match event.map_err(host_status)? {
+                    LayerEvent::Delta { text, .. } => content.push_str(&text),
+                    LayerEvent::Done {
+                        text,
+                        prompt_tokens,
+                        completion_tokens,
+                        stop_type,
+                        workers,
+                    } => {
+                        content.push_str(&text);
+                        return Ok(Response::new(WorkerLlmInferResponse {
+                            success: true,
+                            status_message: "ok".to_owned(),
+                            request_id,
+                            model_id,
+                            content,
+                            finish_reason: finish_reason(stop_type).to_owned(),
+                            prompt_tokens: count(prompt_tokens),
+                            completion_tokens: count(completion_tokens),
+                            worker_id: self.current_worker_id(),
+                            worker_chain: workers,
+                            ..Default::default()
+                        }));
+                    }
+                }
+            }
+            return Err(Status::unavailable("the answer ended early"));
+        }
         let host = self.host()?;
         check_output_limit(host, &req.model_id, sampling.max_new_tokens)?;
         let (quantization, backend_id) = host.model_identity(&req.model_id).unwrap_or_default();
@@ -214,6 +292,7 @@ impl WorkerLlmService for WorkerLlmGrpcService {
             worker_id: self.current_worker_id(),
             quantization,
             backend_id,
+            worker_chain: Vec::new(),
         }))
     }
 
@@ -227,6 +306,36 @@ impl WorkerLlmService for WorkerLlmGrpcService {
         let req = request.into_inner();
         let (input, sampling) = self.authorized_input(&req)?;
         self.admit()?;
+        if !req.layer_hops.is_empty() {
+            let worker_id = self.current_worker_id();
+            let events = self.run_shared(req, input, sampling).await?;
+            let chunks = ReceiverStream::new(events).map(move |event| match event {
+                Ok(LayerEvent::Delta { text, token }) => Ok(WorkerLlmInferChunk {
+                    delta_content: text,
+                    tokens: vec![token],
+                    worker_id: worker_id.clone(),
+                    ..Default::default()
+                }),
+                Ok(LayerEvent::Done {
+                    text,
+                    prompt_tokens,
+                    completion_tokens,
+                    stop_type,
+                    workers,
+                }) => Ok(WorkerLlmInferChunk {
+                    delta_content: text,
+                    done: true,
+                    finish_reason: finish_reason(stop_type).to_owned(),
+                    prompt_tokens: count(prompt_tokens),
+                    completion_tokens: count(completion_tokens),
+                    worker_id: worker_id.clone(),
+                    worker_chain: workers,
+                    ..Default::default()
+                }),
+                Err(error) => Err(host_status(error)),
+            });
+            return Ok(Response::new(Box::pin(chunks)));
+        }
         let host = self.host()?;
         check_output_limit(host, &req.model_id, sampling.max_new_tokens)?;
         let events = Arc::clone(host)
@@ -242,6 +351,8 @@ impl WorkerLlmService for WorkerLlmGrpcService {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 worker_id: worker_id.clone(),
+                worker_chain: Vec::new(),
+                tokens: Vec::new(),
             }),
             Ok(StreamEvent::Done {
                 prompt_tokens,
@@ -254,6 +365,8 @@ impl WorkerLlmService for WorkerLlmGrpcService {
                 prompt_tokens: count(prompt_tokens),
                 completion_tokens: count(completion_tokens),
                 worker_id: worker_id.clone(),
+                worker_chain: Vec::new(),
+                tokens: Vec::new(),
             }),
             Err(error) => Err(host_status(error)),
         });
@@ -458,6 +571,8 @@ mod tests {
             temperature: 0.0,
             top_p: 0.0,
             stop: Vec::new(),
+            layer_hops: Vec::new(),
+            resume_tokens: Vec::new(),
         }
     }
 

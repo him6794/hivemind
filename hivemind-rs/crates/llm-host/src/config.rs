@@ -4,8 +4,9 @@
 //! public key, the model store, and the model list are all required. The backend module and the model
 //! files are not configured here: the Worker downloads what its hardware needs from the catalog.
 //!
-//! Isolation: `LLM_HOST_ISOLATION=required` runs models in the platform sandbox, a Windows AppContainer. On other
-//! platforms it is refused, because no Linux sandbox is wired to this setting yet. `unsafe-dev-host` runs models
+//! Isolation: `LLM_HOST_ISOLATION=required` (the default) runs models in the platform sandbox: an AppContainer on
+//! Windows, a rootless container on Linux (which needs the `runc` or `crun` package). Other platforms have none, and
+//! it is refused there. `unsafe-dev-host` runs models
 //! directly on the host, for development and tests on a machine you control. A Worker that turns hosting on
 //! without it stops with the reason in its log, and it keeps running without serving LLM requests.
 
@@ -101,8 +102,8 @@ pub enum BackendChoice {
 pub struct SeedConfig {
     /// Where the Worker listens. Binding can use a wildcard address.
     pub listen: SocketAddr,
-    /// The `host:port` other Workers dial. Must be an address peers can reach (the overlay address).
-    pub advertise: SocketAddr,
+    /// The `host:port` other Workers dial, when it is not simply this Worker's own address and `listen`'s port.
+    pub advertise: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -168,15 +169,14 @@ impl HostConfig {
             .unwrap_or_else(|| "required".to_owned())
             .as_str()
         {
-            // `required` is the platform sandbox. Windows has one (an AppContainer). Elsewhere no sandbox is
-            // wired to this setting, so it is refused here, with the reason, instead of failing for every model.
-            "required" if cfg!(windows) => IsolationPolicy::Required,
+            // `required` is the platform sandbox. Where there is none it is refused here, with the reason, instead
+            // of failing for every model.
+            "required" if cfg!(any(windows, target_os = "linux")) => IsolationPolicy::Required,
             "required" => {
                 return Err(ConfigError::Invalid {
                     name: ENV_ISOLATION,
-                    reason: "no sandbox is wired to `required` on this platform, so hosted models cannot run with \
-                             it here; set LLM_HOST_ISOLATION=unsafe-dev-host on a machine you control, or run the \
-                             Worker on Windows, where `required` uses the AppContainer sandbox"
+                    reason: "this platform has no sandbox for hosted models; run the Worker on Windows or Linux, or \
+                             set LLM_HOST_ISOLATION=unsafe-dev-host on a machine you control"
                         .to_owned(),
                 })
             }
@@ -256,9 +256,8 @@ impl HostConfig {
     }
 }
 
-/// The seed endpoint. Both or neither of the listen and advertise addresses may be set: a Worker that
-/// announces an address it does not listen on would be a dead peer, and one that listens without
-/// announcing would never be found.
+/// The seed endpoint. An advertised address without a listener would announce a dead peer. A listener alone is
+/// announced at the address this Worker has on the overlay.
 fn seed_config(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<SeedConfig>, ConfigError> {
@@ -266,20 +265,27 @@ fn seed_config(
     let advertise = non_empty(lookup(ENV_SEED_ADVERTISE));
     match (listen, advertise) {
         (None, None) => Ok(None),
-        (Some(listen), Some(advertise)) => {
+        (Some(listen), advertise) => {
             let listen = listen
                 .parse::<SocketAddr>()
                 .map_err(|_| ConfigError::Invalid {
                     name: ENV_SEED_LISTEN,
                     reason: "expected host:port".to_owned(),
                 })?;
+            if listen.port() == 0 {
+                return Err(ConfigError::Invalid {
+                    name: ENV_SEED_LISTEN,
+                    reason: "a fixed port is needed".to_owned(),
+                });
+            }
             let advertise = advertise
-                .parse::<SocketAddr>()
+                .map(|advertise| advertise.parse::<SocketAddr>())
+                .transpose()
                 .map_err(|_| ConfigError::Invalid {
                     name: ENV_SEED_ADVERTISE,
                     reason: "expected host:port of an address peers can reach".to_owned(),
                 })?;
-            if advertise.ip().is_unspecified() {
+            if advertise.is_some_and(|advertise| advertise.ip().is_unspecified()) {
                 return Err(ConfigError::Invalid {
                     name: ENV_SEED_ADVERTISE,
                     reason: "a wildcard address cannot be announced".to_owned(),
@@ -287,7 +293,6 @@ fn seed_config(
             }
             Ok(Some(SeedConfig { listen, advertise }))
         }
-        (Some(_), None) => Err(ConfigError::Missing(ENV_SEED_ADVERTISE)),
         (None, Some(_)) => Err(ConfigError::Missing(ENV_SEED_LISTEN)),
     }
 }
@@ -463,7 +468,7 @@ mod tests {
     fn required_isolation_is_the_platform_sandbox_where_one_exists() {
         let parsed =
             HostConfig::from_lookup(lookup_owned(complete(&[(ENV_ISOLATION, "required")])));
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             assert!(matches!(
                 parsed,
                 Ok(Some(ref config)) if config.isolation == IsolationPolicy::Required
@@ -579,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_needs_both_a_listen_and_an_advertised_address() {
+    fn a_seed_needs_a_listener_and_never_announces_a_wildcard() {
         let both = HostConfig::from_lookup(lookup_owned(complete(&[
             (ENV_SEED_LISTEN, "0.0.0.0:18450"),
             (ENV_SEED_ADVERTISE, "100.64.0.7:18450"),
@@ -587,14 +592,22 @@ mod tests {
         .expect("valid")
         .expect("enabled");
         let seed = both.seed.expect("seed configured");
-        assert_eq!(seed.advertise.to_string(), "100.64.0.7:18450");
+        assert_eq!(seed.advertise, "100.64.0.7:18450".parse().ok());
 
         let listen_only = HostConfig::from_lookup(lookup_owned(complete(&[(
             ENV_SEED_LISTEN,
             "0.0.0.0:18450",
         )])))
-        .expect_err("announce address required");
-        assert_eq!(listen_only, ConfigError::Missing(ENV_SEED_ADVERTISE));
+        .expect("valid")
+        .expect("enabled");
+        assert_eq!(listen_only.seed.expect("seed configured").advertise, None);
+
+        let advertise_only = HostConfig::from_lookup(lookup_owned(complete(&[(
+            ENV_SEED_ADVERTISE,
+            "100.64.0.7:18450",
+        )])))
+        .expect_err("a listener is required");
+        assert_eq!(advertise_only, ConfigError::Missing(ENV_SEED_LISTEN));
 
         let wildcard = HostConfig::from_lookup(lookup_owned(complete(&[
             (ENV_SEED_LISTEN, "0.0.0.0:18450"),

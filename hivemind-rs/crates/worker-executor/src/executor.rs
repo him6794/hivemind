@@ -286,6 +286,7 @@ pub(crate) async fn run_hcode_artifact_task(
                     p2p.control.as_ref(),
                     p2p.peers.as_ref(),
                     p2p.cache.as_ref(),
+                    crate::hcode_p2p::DownloadPolicy::WORKER,
                     &access.token,
                     &task.task_id,
                     artifact,
@@ -1990,6 +1991,22 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_tensor_larger_than_one_chunk_is_kept() {
+        let bytes = vec![7u8; 2 * general_compute_runtime::hcode_artifacts::CHUNK_BYTES];
+        let sha256 = general_compute_runtime::sha256_digest(&bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hcode_cache::ChunkCache::open(
+            dir.path(),
+            16 << 20,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap()
+        .with_max_entry_bytes(managed_function_runtime::MAX_SAVED_TENSOR_BYTES as u64);
+        assert!(store.put(&sha256, &bytes));
+        assert_eq!(store.get(&sha256, bytes.len() as u64), Some(bytes));
+    }
+
+    #[test]
     fn a_worker_without_an_output_store_refuses_to_claim_saved_tensors() {
         let saved = run_saving(r#"save_tensor("a", tensor([1])); return 0;"#);
         assert!(store_saved_outputs(&saved, None).is_err());
@@ -1998,7 +2015,8 @@ mod tests {
 
     #[test]
     fn replicas_running_the_same_program_make_identical_claims() {
-        let source = r#"save_tensor("w", matmul(tensor([[1.0, 2.0]]), tensor([[3.0], [4.0]]))); return 0;"#;
+        let source =
+            r#"save_tensor("w", matmul(tensor([[1.0, 2.0]]), tensor([[3.0], [4.0]]))); return 0;"#;
         let dir = tempfile::tempdir().unwrap();
         let store = crate::hcode_cache::ChunkCache::open(
             dir.path(),

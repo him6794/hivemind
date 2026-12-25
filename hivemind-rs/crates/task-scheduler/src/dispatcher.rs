@@ -3346,6 +3346,52 @@ fn is_plain_failure_code(code: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
 }
 
+/// Runs a certified task once more on a verifier Worker. It takes the same request path as a replica, but its
+/// answer is returned to the caller and never enters consensus or settlement.
+pub(crate) async fn execute_spot_check(
+    repo: &TaskRepository,
+    task: &Task,
+    assignment: &ManagedConsensusAssignment,
+    private_key_pem: &str,
+    agreed_usage_units: u64,
+) -> Result<hivemind_proto::ManagedConsensusResult> {
+    let token = worker_execution_consensus_token(private_key_pem, task, assignment)?;
+    let channel = worker_transport_endpoint(&assignment.worker_ip)?
+        .connect()
+        .await?;
+    let mut client = WorkerNodeServiceClient::new(channel)
+        .max_encoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES)
+        .max_decoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES);
+    let mut request = build_execute_task_request_with_credentials(task, token);
+    // Metering is deterministic, so twice what was agreed leaves room and still bounds the run.
+    request.managed_budget_units =
+        i64::try_from(agreed_usage_units.saturating_mul(2).max(1)).unwrap_or(i64::MAX);
+    request.execution_id = assignment.execution_id.clone();
+    request.attempt_id = assignment.worker_attempt_id.clone();
+    request.idempotency_key = managed_consensus_idempotency_key(task);
+    request.request_digest = assignment.request_digest.clone();
+    request.consensus_round_id = assignment.round_id.clone();
+    request.replica_id = assignment.replica_id.clone();
+    request.consensus_protocol_version = CONSENSUS_PROTOCOL_VERSION as u32;
+    request.p2p_artifacts = repo.hcode_task_uses_p2p(&task.task_id).await?;
+    let mut rpc = tonic::Request::new(request);
+    rpc.set_timeout(std::time::Duration::from_secs(
+        crate::spot_checks::CLAIM_TIMEOUT_MINUTES as u64 * 60 - 60,
+    ));
+    let response = client.execute_task(rpc).await?.into_inner();
+    hivemind_proto::validate_managed_consensus_response(&response)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    if response.execution_id != assignment.execution_id
+        || response.attempt_id != assignment.worker_attempt_id
+        || response.replica_id != assignment.replica_id
+    {
+        anyhow::bail!("verifier answered for a different execution");
+    }
+    response
+        .managed_consensus_result
+        .ok_or_else(|| anyhow::anyhow!("verifier returned no managed result"))
+}
+
 async fn execute_managed_consensus_replica(
     repo: Arc<TaskRepository>,
     task: Task,

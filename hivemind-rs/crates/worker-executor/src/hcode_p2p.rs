@@ -8,7 +8,10 @@
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -33,6 +36,34 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nodepool returns at most eight sources for one artifact. Never try more.
 const MAX_SOURCES_PER_CHUNK: usize = 8;
+/// Most chunks one artifact fetches at once.
+const MAX_LANES: usize = 4;
+
+/// How a download treats slow links and sources that are between two registrations.
+///
+/// An owner renews its registration while a task runs. A lease issued just before a renewal is
+/// refused by the owner, and until the new registration is probed Nodepool lists no source. Both
+/// end by themselves, so a chunk asks Nodepool again. Every round needs a new listing and lease.
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadPolicy {
+    pub rounds: u32,
+    pub pause: Duration,
+    pub lanes: usize,
+}
+
+impl DownloadPolicy {
+    /// One attempt, one chunk at a time.
+    pub const SINGLE: Self = Self {
+        rounds: 1,
+        pause: Duration::ZERO,
+        lanes: 1,
+    };
+    pub const WORKER: Self = Self {
+        rounds: 10,
+        pause: Duration::from_secs(2),
+        lanes: MAX_LANES,
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum P2pDownloadError {
@@ -115,6 +146,28 @@ pub trait P2pPeerReader: Send + Sync {
 pub struct NodepoolP2pControl {
     endpoint: Arc<Mutex<String>>,
     require_external_overlay: bool,
+    connection: ChannelSlot,
+}
+
+/// The last channel and the address it was opened for. A chunk takes several calls, so
+/// opening a connection for each would dominate small reads. A channel reconnects by itself.
+#[derive(Default)]
+struct ChannelSlot(Mutex<Option<(String, Channel)>>);
+
+impl ChannelSlot {
+    fn get(&self, address: &str) -> Option<Channel> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|(kept, _)| kept == address)
+            .map(|(_, channel)| channel.clone())
+    }
+
+    fn set(&self, address: String, channel: &Channel) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some((address, channel.clone()));
+    }
 }
 
 impl NodepoolP2pControl {
@@ -123,6 +176,7 @@ impl NodepoolP2pControl {
         Self {
             endpoint,
             require_external_overlay,
+            connection: ChannelSlot::default(),
         }
     }
 
@@ -151,12 +205,17 @@ impl NodepoolP2pControl {
         if endpoint.trim().is_empty() {
             return Err("Nodepool endpoint is not ready".into());
         }
-        let channel = Endpoint::from_shared(nodepool_endpoint(&endpoint))
+        let address = nodepool_endpoint(&endpoint);
+        if let Some(channel) = self.connection.get(&address) {
+            return Ok(channel);
+        }
+        let channel = Endpoint::from_shared(address.clone())
             .map_err(|error| error.to_string())?
             .connect_timeout(CONNECT_TIMEOUT)
             .connect()
             .await
             .map_err(|error| error.to_string())?;
+        self.connection.set(address, &channel);
         Ok(channel)
     }
 }
@@ -242,12 +301,16 @@ impl OverlayDial for UserspaceOverlayDial {
 /// target reaches the dialer.
 pub struct OverlayPeerReader {
     dial: Arc<dyn OverlayDial>,
+    connection: ChannelSlot,
 }
 
 impl OverlayPeerReader {
     #[must_use]
     pub fn new(dial: Arc<dyn OverlayDial>) -> Self {
-        Self { dial }
+        Self {
+            dial,
+            connection: ChannelSlot::default(),
+        }
     }
 
     /// Reader for a Worker process, using the process's VPN session to dial.
@@ -268,13 +331,20 @@ impl P2pPeerReader for OverlayPeerReader {
     ) -> Result<Vec<u8>, String> {
         let target = overlay_target(overlay_ipv4, port)?;
         let address = self.dial.dial_address(&target).await?;
-        let channel = Endpoint::from_shared(format!("http://{address}"))
-            .map_err(|error| error.to_string())?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(READ_TIMEOUT)
-            .connect()
-            .await
-            .map_err(|error| error.to_string())?;
+        let channel = match self.connection.get(&address) {
+            Some(channel) => channel,
+            None => {
+                let channel = Endpoint::from_shared(format!("http://{address}"))
+                    .map_err(|error| error.to_string())?
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .timeout(READ_TIMEOUT)
+                    .connect()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.connection.set(address, &channel);
+                channel
+            }
+        };
         let mut client = HcodeArtifactPeerServiceClient::new(channel)
             .max_encoding_message_size(8192)
             .max_decoding_message_size(CHUNK_BYTES + 1024);
@@ -311,7 +381,16 @@ pub async fn download_artifact(
     task_id: &str,
     artifact: &ArtifactManifest,
 ) -> Result<Vec<u8>, P2pDownloadError> {
-    download_artifact_cached(control, peers, None, token, task_id, artifact).await
+    download_artifact_cached(
+        control,
+        peers,
+        None,
+        DownloadPolicy::SINGLE,
+        token,
+        task_id,
+        artifact,
+    )
+    .await
 }
 
 /// Like `download_artifact`, with an optional chunk cache. A cached chunk is used
@@ -322,28 +401,39 @@ pub async fn download_artifact_cached(
     control: &dyn P2pControlPlane,
     peers: &dyn P2pPeerReader,
     cache: Option<&Arc<ChunkCache>>,
+    policy: DownloadPolicy,
     token: &str,
     task_id: &str,
     artifact: &ArtifactManifest,
 ) -> Result<Vec<u8>, P2pDownloadError> {
     validate_layout(artifact)?;
-    let mut bytes = Vec::with_capacity(artifact.size_bytes as usize);
-    for chunk in &artifact.chunks {
-        let payload = match cached_chunk(control, cache, token, task_id, artifact, chunk).await {
-            Some(payload) => payload,
-            None => {
-                let payload =
-                    download_chunk(control, peers, token, task_id, artifact, chunk).await?;
-                if let Some(cache) = cache {
-                    let cache = Arc::clone(cache);
-                    let (digest, stored) = (chunk.sha256.clone(), payload.clone());
-                    // Hashing and disk writes must not block the async executor.
-                    let _ = tokio::task::spawn_blocking(move || cache.put(&digest, &stored)).await;
-                }
-                payload
+    let next = AtomicUsize::new(0);
+    let parts = Mutex::new(vec![None; artifact.chunks.len()]);
+    // Each lane takes the next chunk until none is left. The first failure stops them all.
+    let lane = |number: usize| {
+        let (next, parts) = (&next, &parts);
+        async move {
+            while number < policy.lanes.max(1) {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(chunk) = artifact.chunks.get(index) else {
+                    break;
+                };
+                let payload = fetch_chunk(
+                    control, peers, cache, policy, token, task_id, artifact, chunk,
+                )
+                .await?;
+                parts.lock().unwrap_or_else(|error| error.into_inner())[index] = Some(payload);
             }
-        };
-        bytes.extend_from_slice(&payload);
+            Ok::<(), P2pDownloadError>(())
+        }
+    };
+    tokio::try_join!(lane(0), lane(1), lane(2), lane(3))?;
+    let mut bytes = Vec::with_capacity(artifact.size_bytes as usize);
+    for part in parts
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        bytes.extend_from_slice(&part.ok_or(P2pDownloadError::ArtifactDigestMismatch)?);
     }
     let (bytes, digest) = tokio::task::spawn_blocking(move || {
         let digest = sha256_digest(&bytes);
@@ -357,6 +447,42 @@ pub async fn download_artifact_cached(
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn fetch_chunk(
+    control: &dyn P2pControlPlane,
+    peers: &dyn P2pPeerReader,
+    cache: Option<&Arc<ChunkCache>>,
+    policy: DownloadPolicy,
+    token: &str,
+    task_id: &str,
+    artifact: &ArtifactManifest,
+    chunk: &ArtifactChunk,
+) -> Result<Vec<u8>, P2pDownloadError> {
+    if let Some(payload) = cached_chunk(control, cache, token, task_id, artifact, chunk).await {
+        return Ok(payload);
+    }
+    let mut round = 1;
+    let payload = loop {
+        match download_chunk(control, peers, token, task_id, artifact, chunk).await {
+            Ok(payload) => break payload,
+            Err(P2pDownloadError::InvalidManifest(reason)) => {
+                return Err(P2pDownloadError::InvalidManifest(reason))
+            }
+            Err(error) if round >= policy.rounds => return Err(error),
+            Err(_) => {
+                round += 1;
+                tokio::time::sleep(policy.pause).await;
+            }
+        }
+    };
+    if let Some(cache) = cache {
+        let cache = Arc::clone(cache);
+        let (digest, stored) = (chunk.sha256.clone(), payload.clone());
+        // Hashing and disk writes must not block the async executor.
+        let _ = tokio::task::spawn_blocking(move || cache.put(&digest, &stored)).await;
+    }
+    Ok(payload)
+}
 async fn download_chunk(
     control: &dyn P2pControlPlane,
     peers: &dyn P2pPeerReader,
@@ -373,11 +499,12 @@ async fn download_chunk(
         offset: i64::try_from(offset)
             .map_err(|_| P2pDownloadError::InvalidManifest("chunk offset"))?,
     };
-    let now = Utc::now().timestamp_millis();
     let sources = control
         .list_sources(coordinate.clone())
         .await
         .map_err(P2pDownloadError::ControlPlane)?;
+    // Read after the answer: a source that expired while Nodepool replied is not live.
+    let now = Utc::now().timestamp_millis();
     let candidates: Vec<HcodeSourceAvailability> = sources
         .into_iter()
         .filter(|source| is_live(source, task_id, artifact, now))

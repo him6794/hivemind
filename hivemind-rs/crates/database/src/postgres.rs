@@ -1768,6 +1768,18 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     sqlx::query("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS managed_gpu_manifest_json BYTEA;")
         .execute(&mut *tx)
         .await?;
+    // Inline files leave the manifest once the task has ended.
+    sqlx::query(
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS manifest_stripped BOOLEAN NOT NULL DEFAULT FALSE;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_unstripped_manifests ON tasks (completed_at)
+         WHERE general_compute_manifest_json IS NOT NULL AND NOT manifest_stripped;",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS managed_dsl_semantics_manifest_sha256 VARCHAR(71);",
     )
@@ -2129,6 +2141,45 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     sqlx::query("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reduce_source TEXT;")
         .execute(&mut *tx)
         .await?;
+    // Pipeline nodes are job items with their own program, cap and dependencies.
+    sqlx::query(
+        "ALTER TABLE job_items
+         ADD COLUMN IF NOT EXISTS node_id VARCHAR(64) NOT NULL DEFAULT '',
+         ADD COLUMN IF NOT EXISTS node_source TEXT,
+         ADD COLUMN IF NOT EXISTS node_input TEXT,
+         ADD COLUMN IF NOT EXISTS node_max_cpt BIGINT,
+         ADD COLUMN IF NOT EXISTS depends_on INTEGER[] NOT NULL DEFAULT '{}',
+         ADD COLUMN IF NOT EXISTS node_runtime TEXT,
+         ADD COLUMN IF NOT EXISTS node_dsl_backend TEXT,
+         ADD COLUMN IF NOT EXISTS node_dsl_semantics TEXT,
+         ADD COLUMN IF NOT EXISTS node_template BYTEA,
+         ADD COLUMN IF NOT EXISTS node_manifest BYTEA,
+         ADD COLUMN IF NOT EXISTS node_manifest_sha256 TEXT;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Tensors on their way from one pipeline node to the next. A row lives until every dependent has its copy.
+    sqlx::query(
+        "ALTER TABLE job_items ADD COLUMN IF NOT EXISTS takes_files BOOLEAN NOT NULL DEFAULT false;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS pipeline_files (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            job_id UUID NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            item_index INTEGER NOT NULL,
+            name VARCHAR(64) NOT NULL,
+            sha256 VARCHAR(71) NOT NULL,
+            size_bytes BIGINT NOT NULL CHECK (size_bytes > 0),
+            holders TEXT[] NOT NULL,
+            bytes BYTEA,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (job_id, item_index, name)
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS job_items_state_idx ON job_items (job_id, state);")
         .execute(&mut *tx)
         .await?;
@@ -2191,6 +2242,67 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // The Workers of an account that share a model none of them can hold alone. `assigned_*` is what Nodepool told a
+    // Worker to hold, `ready_*` what it has loaded.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS llm_layer_workers (
+            worker_id VARCHAR(255) PRIMARY KEY,
+            owner VARCHAR(255) NOT NULL,
+            model_id VARCHAR(128) NOT NULL,
+            total_layers INTEGER NOT NULL,
+            free_bytes BIGINT NOT NULL,
+            endpoint VARCHAR(128) NOT NULL,
+            max_concurrent INTEGER NOT NULL,
+            assigned_start INTEGER NOT NULL DEFAULT 0,
+            assigned_end INTEGER NOT NULL DEFAULT 0,
+            assigned_context INTEGER NOT NULL DEFAULT 0,
+            assigned_sequences INTEGER NOT NULL DEFAULT 0,
+            ready_start INTEGER NOT NULL DEFAULT 0,
+            ready_end INTEGER NOT NULL DEFAULT 0,
+            ready_context INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_layer_workers_owner_model_idx
+         ON llm_layer_workers (owner, model_id);",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Which certified tasks are re-run, and what the re-run showed.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS managed_spot_checks (
+            task_id VARCHAR(255) PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+            sampled BOOLEAN NOT NULL,
+            verifier VARCHAR(255),
+            claimed_at TIMESTAMPTZ,
+            verdict VARCHAR(16) CHECK (verdict IN ('verified', 'mismatch', 'unverified')),
+            checked_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // The execution identity of the reservation in progress, which authorizes the verifier's input reads.
+    sqlx::query(
+        "ALTER TABLE managed_spot_checks
+         ADD COLUMN IF NOT EXISTS execution_id VARCHAR(255),
+         ADD COLUMN IF NOT EXISTS worker_attempt_id VARCHAR(255),
+         ADD COLUMN IF NOT EXISTS round_id VARCHAR(255),
+         ADD COLUMN IF NOT EXISTS replica_id VARCHAR(255),
+         ADD COLUMN IF NOT EXISTS request_digest VARCHAR(71);",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Consent to serve other accounts. A row from a Worker that never sent it stays private.
+    sqlx::query(
+        "ALTER TABLE llm_worker_models
+         ADD COLUMN IF NOT EXISTS accepts_public BOOLEAN NOT NULL DEFAULT FALSE;",
+    )
+    .execute(&mut *tx)
+    .await?;
     // What a Worker runs a model with: the backend module, the GGUF quantization, the output limit its memory
     // allows, and the window each slot holds. Reported by the Worker; the output limit caps each request.
     sqlx::query(
@@ -2244,6 +2356,31 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS llm_inference_requests_owner_idx
          ON llm_inference_requests (owner, created_at DESC);",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Every model status report counts the last week's successful requests.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_inference_requests_settled_idx
+         ON llm_inference_requests (created_at) WHERE status = 'settled';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Prices are pinned at admission: a later catalog does not change what a request pays.
+    sqlx::query(
+        "ALTER TABLE llm_inference_requests
+         ADD COLUMN IF NOT EXISTS input_cpt_per_million BIGINT NOT NULL DEFAULT 0,
+         ADD COLUMN IF NOT EXISTS output_cpt_per_million BIGINT NOT NULL DEFAULT 0,
+         ADD COLUMN IF NOT EXISTS provider_micro_cpt BIGINT NOT NULL DEFAULT 0;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // What each provider is owed below one CPT, in millionths.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS llm_provider_accruals (
+            provider_user VARCHAR(255) PRIMARY KEY,
+            micro_cpt BIGINT NOT NULL DEFAULT 0 CHECK (micro_cpt >= 0)
+        );",
     )
     .execute(&mut *tx)
     .await?;
@@ -2353,11 +2490,9 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_output_shards_worker ON output_shards(worker_id);",
-    )
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_output_shards_worker ON output_shards(worker_id);")
+        .execute(&mut *tx)
+        .await?;
 
     sqlx::query(
         "ALTER TABLE output_objects ADD COLUMN IF NOT EXISTS holders TEXT NOT NULL DEFAULT '[]';",

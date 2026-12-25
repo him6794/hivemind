@@ -2,7 +2,6 @@
 
 use crate::account;
 use hivemind_config::{HivemindConfig, ManagedConsensusRolloutMode};
-use hivemind_task_scheduler::output_storage::{Job, OutputStorage};
 use hivemind_proto::{
     batch_runtime_service_server::BatchRuntimeService,
     general_compute_artifact_service_server::GeneralComputeArtifactService,
@@ -137,6 +136,7 @@ use hivemind_proto::{
     WorkerNodeServiceClient,
     WorkerTrustProfile,
 };
+use hivemind_task_scheduler::output_storage::{Job, OutputStorage};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -3446,6 +3446,19 @@ impl hivemind_proto::output_storage_service_server::OutputStorageService
     ) -> Result<Response<hivemind_proto::StoragePollResponse>, Status> {
         let req = request.into_inner();
         self.worker(&req.token, &req.worker_id).await?;
+        let pool = &self.state.scheduler.database().pool;
+        let handovers = crate::pipeline_files::wanted_from(pool, &req.worker_id)
+            .await
+            .map_err(storage_failure)?
+            .into_iter()
+            .map(|file| hivemind_proto::StorageJob {
+                kind: "handover".into(),
+                object_id: file.id.to_string(),
+                shard_index: 0,
+                sha256: file.sha256,
+                bytes: Vec::new(),
+                size_bytes: file.size_bytes,
+            });
         let jobs = output_storage(&self.state)
             .jobs_for(&req.worker_id)
             .await
@@ -3478,8 +3491,10 @@ impl hivemind_proto::output_storage_service_server::OutputStorageService
                     shard_index: shard_index as u32,
                     sha256,
                     bytes,
+                    size_bytes: 0,
                 }
             })
+            .chain(handovers)
             .collect();
         Ok(Response::new(hivemind_proto::StoragePollResponse { jobs }))
     }
@@ -3491,6 +3506,14 @@ impl hivemind_proto::output_storage_service_server::OutputStorageService
         let req = request.into_inner();
         self.worker(&req.token, &req.worker_id).await?;
         let (object_id, index) = shard_ref(&req.object_id, req.shard_index)?;
+        let pool = &self.state.scheduler.database().pool;
+        if let Some(accepted) =
+            crate::pipeline_files::receive(pool, &req.worker_id, object_id, &req.bytes)
+                .await
+                .map_err(storage_failure)?
+        {
+            return Ok(Response::new(hivemind_proto::StorageAck { accepted }));
+        }
         let accepted = output_storage(&self.state)
             .put_shard(&req.worker_id, object_id, index, &req.bytes)
             .await
@@ -4827,7 +4850,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             "SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT
              FROM ledger_entries
              WHERE status = 'settled'
-               AND (kind IN ('provider_credit', 'output_storage_provider_credit')
+               AND (kind IN ('provider_credit', 'output_storage_provider_credit', 'llm_provider_credit')
                     OR kind ~ '^consensus_provider_credit_[0-9]+$')
                AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
                     SELECT worker_id FROM worker_nodes WHERE username = $1
@@ -4851,7 +4874,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             "SELECT task_id, payer_user, provider_worker_id, amount_cpt, status, created_at
              FROM ledger_entries
              WHERE status = 'settled'
-               AND (kind IN ('provider_credit', 'output_storage_provider_credit')
+               AND (kind IN ('provider_credit', 'output_storage_provider_credit', 'llm_provider_credit')
                     OR kind ~ '^consensus_provider_credit_[0-9]+$')
                AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
                     SELECT worker_id FROM worker_nodes WHERE username = $1
@@ -5335,7 +5358,7 @@ async fn task_info_from_task(pool: &sqlx::PgPool, task: Task) -> Result<TaskInfo
             (SELECT provider_user
              FROM ledger_entries
              WHERE task_id = $1
-               AND (kind = 'provider_credit' OR kind LIKE 'consensus_provider_credit_%')
+               AND (kind IN ('provider_credit', 'llm_provider_credit') OR kind LIKE 'consensus_provider_credit_%')
                AND status = 'settled'
                AND provider_user IS NOT NULL
              ORDER BY created_at DESC
@@ -6583,7 +6606,8 @@ pub(crate) mod tests {
         );
     }
 
-    fn valid_general_compute_request() -> general_compute_runtime::GeneralComputeRequest {
+    pub(crate) fn valid_general_compute_request() -> general_compute_runtime::GeneralComputeRequest
+    {
         let mut request = general_compute_runtime::GeneralComputeRequest {
             execution_id: "execution-1".into(),
             attempt_id: "attempt-1".into(),
@@ -6609,7 +6633,7 @@ pub(crate) mod tests {
         request
     }
 
-    fn valid_managed_gpu_request(
+    pub(crate) fn valid_managed_gpu_request(
         task_id: &str,
     ) -> general_compute_runtime::managed_gpu::ManagedGpuRequest {
         let image_digest =
@@ -7171,10 +7195,10 @@ pub(crate) mod tests {
             "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', 1000)
              ON CONFLICT (username) DO UPDATE SET balance = 1000",
         )
-            .bind(&owner)
-            .execute(&pool)
-            .await
-            .unwrap();
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
         // Other tests may leave Workers behind; only these six may be chosen.
         sqlx::query("UPDATE worker_nodes SET provider_enabled = false")
             .execute(&pool)
@@ -7199,7 +7223,10 @@ pub(crate) mod tests {
 
         let owner_secret = [21u8; 32];
         let plain: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let dirs: Vec<_> = workers.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+        let dirs: Vec<_> = workers
+            .iter()
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
         let stores: Vec<_> = dirs
             .iter()
             .map(|d| ShardStore::open(d.path(), 16 * 1024 * 1024).unwrap())
@@ -7243,9 +7270,9 @@ pub(crate) mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(OutputStorageServiceServer::new(GrpcOutputStorageService::new(
-                    state.clone(),
-                )))
+                .add_service(OutputStorageServiceServer::new(
+                    GrpcOutputStorageService::new(state.clone()),
+                ))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
         let mut client = OutputStorageServiceClient::connect(format!("http://{address}"))
@@ -7334,11 +7361,16 @@ pub(crate) mod tests {
         // Another account, a missing task and a bad token never learn more than "not found".
         let foreign = list(other_token, task_id.clone()).await.unwrap_err();
         assert_eq!(foreign.code(), tonic::Code::NotFound);
-        let missing = list(token_for(&service.state.auth, &owner), "no-such-task".into())
+        let missing = list(
+            token_for(&service.state.auth, &owner),
+            "no-such-task".into(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        let bad = list("not-a-token".into(), task_id.clone())
             .await
             .unwrap_err();
-        assert_eq!(missing.code(), tonic::Code::NotFound);
-        let bad = list("not-a-token".into(), task_id.clone()).await.unwrap_err();
         assert_eq!(bad.code(), tonic::Code::Unauthenticated);
 
         cleanup(&service.state.scheduler, &task_id, &owner).await;

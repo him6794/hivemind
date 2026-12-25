@@ -871,6 +871,7 @@ mod tests {
     #[tokio::test]
     async fn openai_chat_rejects_empty_model_with_openai_error_schema() {
         let state = AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::for_test(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),
@@ -905,6 +906,7 @@ mod tests {
     async fn openai_routes_require_bearer_auth() {
         let config = hivemind_config::HivemindConfig::for_test();
         let app = crate::routes::create_router(AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

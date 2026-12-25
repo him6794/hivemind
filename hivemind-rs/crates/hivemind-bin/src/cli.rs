@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 #[path = "cli_artifacts.rs"]
 mod artifacts;
+#[path = "cli_spot_check.rs"]
+mod spot_check;
+pub use spot_check::{run_spot_check, SpotCheckCommand};
 #[path = "cli_check.rs"]
 mod check;
 #[path = "cli_model.rs"]
@@ -26,6 +29,7 @@ pub enum CliCommand {
     Batch(BatchCommand),
     Check(CheckCommand),
     Pipeline(PipelineCommand),
+    SpotCheck(SpotCheckCommand),
     Model(model::ModelCommand),
     Output(output::OutputCommand),
 }
@@ -69,6 +73,8 @@ pub struct SubmitCommand {
     pub source_path: String,
     pub input: String,
     pub artifacts: Vec<(String, String)>,
+    /// Whether Workers fetch the files from the Master's machine: always, never, or when it can.
+    pub p2p: Option<bool>,
     pub task_id: String,
     pub cpu_score: Option<i32>,
     pub memory_gb: Option<i32>,
@@ -121,6 +127,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
     if command == "pipeline" {
         return Ok(CliCommand::Pipeline(pipeline::parse_pipeline_args(args)?));
     }
+    if command == "spot-check" {
+        return Ok(CliCommand::SpotCheck(spot_check::parse_spot_check_args(
+            args,
+        )?));
+    }
     if command == "model" {
         return Ok(CliCommand::Model(model::parse_model_args(args)?));
     }
@@ -136,7 +147,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         .get(2)
         .ok_or_else(|| {
             anyhow!(
-                "Usage: hivemind submit <function-source> --username <user> --password <pass> [--input <json>] [--artifact <name=path.safetensors>] [--task-id <id>] [--max-cpt <cpt|auto>] [--replicas <2-7>]"
+                "Usage: hivemind submit <function-source> --username <user> --password <pass> [--input <json>] [--artifact <name=path.safetensors>] [--p2p <auto|required|off>] [--task-id <id>] [--max-cpt <cpt|auto>] [--replicas <2-7>]"
             )
         })?
         .clone();
@@ -149,6 +160,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         source_path,
         input: String::new(),
         artifacts: Vec::new(),
+        p2p: None,
         cpu_score: None,
         memory_gb: None,
         gpu_score: None,
@@ -176,6 +188,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
             "--task-id" => submit.task_id = parse_task_id_flag(value)?,
             "--input" => submit.input = value.clone(),
             "--artifact" => submit.artifacts.push(artifacts::parse_spec(value)?),
+            "--p2p" => {
+                submit.p2p = match value.as_str() {
+                    "auto" => None,
+                    "required" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err(anyhow!("--p2p must be auto, required or off")),
+                }
+            }
             "--cpu-score" => submit.cpu_score = Some(parse_i32_flag(flag, value)?),
             "--memory-gb" => submit.memory_gb = Some(parse_i32_flag(flag, value)?),
             "--gpu-score" => submit.gpu_score = Some(parse_i32_flag(flag, value)?),
@@ -199,9 +219,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
                 }
                 submit.output_days = Some(days);
             }
-            "--from-output" => submit
-                .from_outputs
-                .push(output::parse_from_output(value)?),
+            "--from-output" => submit.from_outputs.push(output::parse_from_output(value)?),
             _ => return Err(anyhow!("unknown submit flag {}", flag)),
         }
         i += 2;
@@ -519,6 +537,9 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
     });
     if let Some(input) = input {
         body["torrent"] = serde_json::Value::String(input);
+    }
+    if let Some(p2p) = submit.p2p {
+        body["p2p_artifacts"] = serde_json::Value::from(p2p);
     }
     if let Some(v) = submit.cpu_score {
         body["cpu_score"] = serde_json::Value::from(v);

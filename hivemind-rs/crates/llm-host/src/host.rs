@@ -18,7 +18,7 @@ use crate::backends::{candidate_backends, device_for};
 use crate::config::HostConfig;
 use crate::distribution::{
     fetch, file_matches, load_metainfo, spawn_announcer, Artifact, DistributionError,
-    IdentitySource, Offer, SwarmClient,
+    IdentitySource, Offer, SeedAddress, SwarmClient,
 };
 use crate::hardware::HardwareInventory;
 use crate::package::{install_package, package_path, verified_install, verify_package_file};
@@ -289,6 +289,10 @@ struct Progress {
 pub struct NodepoolLink {
     pub endpoint: Arc<Mutex<String>>,
     pub identity: IdentitySource,
+    /// Reaches addresses on the overlay. Without it they are used as they are.
+    pub dialer: Option<crate::layers::LayerDialer>,
+    /// Where peers fetch this Worker's files, unless the settings name an address.
+    pub seed_address: Option<SeedAddress>,
 }
 
 /// What the Worker page may change while the host runs.
@@ -327,6 +331,8 @@ pub struct CatalogModelSummary {
     pub context_length: u32,
     pub size_mb: u64,
     pub ram_mb: u64,
+    /// Successful requests for this model across the network in the last week.
+    pub recent_demand: u32,
     /// The most output a request may ask for on this host, once the model is planned.
     pub max_output_tokens: Option<u32>,
     /// The context window this host gives the model, once it is hosted.
@@ -415,6 +421,8 @@ pub struct LlmHost {
     models: RwLock<BTreeMap<String, Arc<HostedModel>>>,
     progress: RwLock<BTreeMap<String, Progress>>,
     desired: RwLock<Vec<String>>,
+    /// Successful requests per model across the network in the last week, as Nodepool last reported.
+    demand: RwLock<HashMap<String, u32>>,
     limits: RwLock<HostLimits>,
     threads: RwLock<u32>,
     context_size: Option<u32>,
@@ -425,6 +433,10 @@ pub struct LlmHost {
     catalog_generation: u64,
     reconcile_lock: AsyncMutex<()>,
     last_used: RwLock<HashMap<String, SystemTime>>,
+    /// Models that did not fit this computer when they were last tried.
+    too_large: RwLock<BTreeSet<String>>,
+    /// Memory planned for layers of a model shared with other Workers.
+    layer_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for LlmHost {
@@ -458,6 +470,7 @@ impl LlmHost {
             Arc::new(SwarmClient::new(
                 Arc::clone(&link.endpoint),
                 Arc::clone(&link.identity),
+                link.dialer.clone(),
             ))
         });
         let mut prepared = None;
@@ -494,7 +507,14 @@ impl LlmHost {
                             source,
                         })?;
                 tokio::spawn(hub.clone().serve(listener));
-                Some(Arc::new(Offer::new(hub, seed.advertise, None)))
+                let address = match seed.advertise {
+                    Some(address) => Arc::new(move || Some(address)) as SeedAddress,
+                    None => link
+                        .as_ref()
+                        .and_then(|link| link.seed_address.clone())
+                        .unwrap_or_else(|| Arc::new(|| None)),
+                };
+                Some(Arc::new(Offer::new(hub, address, None)))
             }
             None => None,
         };
@@ -518,6 +538,7 @@ impl LlmHost {
             models: RwLock::new(BTreeMap::new()),
             progress: RwLock::new(BTreeMap::new()),
             desired: RwLock::new(config.model_ids.clone()),
+            demand: RwLock::default(),
             limits: RwLock::new(HostLimits::default()),
             threads: RwLock::new(config.threads),
             context_size: config.context_size,
@@ -528,6 +549,8 @@ impl LlmHost {
             catalog_generation: catalog.generation,
             reconcile_lock: AsyncMutex::new(()),
             last_used: RwLock::new(HashMap::new()),
+            too_large: RwLock::default(),
+            layer_bytes: Default::default(),
         };
         host.offer_prepared_backend(&backend, config);
         if let (Some(offer), Some(swarm)) = (offer, swarm) {
@@ -589,6 +612,7 @@ impl LlmHost {
             models: RwLock::new(BTreeMap::new()),
             progress: RwLock::new(BTreeMap::new()),
             desired: RwLock::new(Vec::new()),
+            demand: RwLock::default(),
             limits: RwLock::new(HostLimits::default()),
             threads: RwLock::new(1),
             context_size: None,
@@ -599,7 +623,125 @@ impl LlmHost {
             catalog_generation: 0,
             reconcile_lock: AsyncMutex::new(()),
             last_used: RwLock::new(HashMap::new()),
+            too_large: RwLock::default(),
+            layer_bytes: Default::default(),
         }
+    }
+
+    /// Where model files are kept.
+    pub(crate) fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    /// The first wanted model that does not fit here and has no other size running instead.
+    pub(crate) fn too_large_model(&self) -> Option<ModelEntry> {
+        let catalog = self.catalog.as_ref()?;
+        let too_large = self
+            .too_large
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        self.desired()
+            .into_iter()
+            .filter(|id| too_large.contains(id))
+            .filter_map(|id| catalog.model(&id).ok())
+            .find(|entry| !self.hosts_family(&entry.family))
+            .cloned()
+    }
+
+    /// Whether the wanted model `model_id` is left to the layer host.
+    pub fn is_shared(&self, model_id: &str) -> bool {
+        self.too_large_model()
+            .is_some_and(|entry| entry.model_id == model_id)
+            && self.layer_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    fn is_waiting(&self, model_id: &str) -> bool {
+        self.progress
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(model_id)
+            .is_some_and(|progress| progress.state == "waiting")
+    }
+
+    /// Sets memory aside for layers, so that models planned later leave it alone.
+    pub(crate) fn reserve_layers(&self, bytes: u64) {
+        self.layer_bytes
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Memory free for layers of a shared model.
+    pub(crate) fn layer_budget(&self) -> Result<u64, HostError> {
+        let backend = self.backend.as_ref().ok_or(HostError::NotConfigured)?;
+        self.model_budget(backend.device_class, self.limits().vram_cap_percent)
+    }
+
+    /// The layer engine of the backend in use. It comes in the same verified package as the model server.
+    pub(crate) fn layer_engine(&self) -> Result<crate::layer_host::EngineSetup, HostError> {
+        let backend = self.backend.as_ref().ok_or(HostError::NotConfigured)?;
+        let binary = backend
+            .engine_binary
+            .with_file_name(crate::package::layer_engine_file());
+        if !binary.is_file() {
+            return Err(HostError::BackendUnavailable {
+                backend: backend.entry.backend_id.clone(),
+                reason: "its package has no layer engine, so it cannot share a model".to_owned(),
+            });
+        }
+        Ok(crate::layer_host::EngineSetup {
+            binary,
+            threads: self.threads(),
+            gpu_layers: if backend.device_class == DeviceClass::Cpu {
+                0
+            } else {
+                // More than any model has.
+                999
+            },
+            isolation: self.isolation.clone(),
+        })
+    }
+
+    /// Downloads parts of a file from the swarm into the sparse file `path`. Each piece is checked on arrival.
+    pub(crate) async fn fetch_ranges(
+        &self,
+        artifact: &Artifact,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<(), HostError> {
+        let metainfo = load_metainfo(&self.metainfo_dir, artifact).map_err(distribution_error)?;
+        let peers = self.peers(artifact).await?;
+        if peers.is_empty() {
+            return Err(distribution_error(DistributionError::NoPeers(
+                artifact.label.clone(),
+            )));
+        }
+        let options = hivemind_model_swarm::DownloadOptions {
+            max_bytes_per_sec: self.limits().download_bytes_per_sec,
+            ..Default::default()
+        };
+        hivemind_model_swarm::download_ranges(&metainfo, &peers, path, ranges, options)
+            .await
+            .map(drop)
+            .map_err(|error| {
+                distribution_error(DistributionError::Download(
+                    artifact.label.clone(),
+                    error.to_string(),
+                ))
+            })
+    }
+
+    /// The peers that offer a file, at addresses this process can connect to.
+    async fn peers(&self, artifact: &Artifact) -> Result<Vec<std::net::SocketAddr>, HostError> {
+        let swarm = self.swarm.as_ref().ok_or_else(|| {
+            HostError::Distribution(format!(
+                "{} is not on this computer and this Worker has no Nodepool link to fetch it",
+                artifact.label
+            ))
+        })?;
+        swarm
+            .peers(&artifact.infohash)
+            .await
+            .map_err(distribution_error)
     }
 
     /// The quantization and backend a hosted model runs with, for the answer's record.
@@ -673,6 +815,22 @@ impl LlmHost {
     }
 
     /// Every model in the signed catalog, with its file, its state, and whether it is hosted.
+    pub fn set_demand(&self, demand: HashMap<String, u32>) {
+        *self
+            .demand
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = demand;
+    }
+
+    #[must_use]
+    pub fn has_demand(&self) -> bool {
+        !self
+            .demand
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
     pub fn catalog_summary(&self) -> Vec<CatalogModelSummary> {
         let Some(catalog) = self.catalog.as_ref() else {
             return Vec::new();
@@ -683,6 +841,10 @@ impl LlmHost {
             .unwrap_or_else(|error| error.into_inner());
         let progress = self
             .progress
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let demand = self
+            .demand
             .read()
             .unwrap_or_else(|error| error.into_inner());
         catalog
@@ -704,6 +866,7 @@ impl LlmHost {
                     context_length: entry.context_length,
                     size_mb: entry.gguf.size_bytes / (1024 * 1024),
                     ram_mb: entry.ram_bytes / (1024 * 1024),
+                    recent_demand: demand.get(&entry.model_id).copied().unwrap_or(0),
                     max_output_tokens: is_hosted.map(|hosted| hosted.max_output_tokens),
                     context_size: is_hosted.map(|hosted| hosted.context_size),
                     available: self.store_dir.join(&entry.gguf.file_name).is_file(),
@@ -806,6 +969,8 @@ impl LlmHost {
         }
 
         let mut first_error = None;
+        // Layers of a shared model stay as they are while the model is still wanted.
+        let start: Vec<String> = start.into_iter().filter(|id| !self.is_shared(id)).collect();
         let groups = variant_groups(&start, |id| {
             catalog
                 .model(id)
@@ -827,7 +992,7 @@ impl LlmHost {
         }
     }
 
-    fn set_progress(&self, model_id: &str, state: &'static str, detail: &str) {
+    pub(crate) fn set_progress(&self, model_id: &str, state: &'static str, detail: &str) {
         let mut progress = self
             .progress
             .write()
@@ -925,7 +1090,10 @@ impl LlmHost {
                     }
                 }
                 Err(error) => {
-                    self.set_progress(id, "failed", &error.to_string());
+                    // A model that waits for other Workers keeps saying so.
+                    if !self.is_waiting(id) {
+                        self.set_progress(id, "failed", &error.to_string());
+                    }
                     first_error.get_or_insert(error);
                 }
             }
@@ -1006,6 +1174,7 @@ impl LlmHost {
                 .size_bytes
                 .saturating_add(working_bytes(entry.gguf.size_bytes));
             if weights_need >= free {
+                self.mark_too_large(model_id, true);
                 return Err(model_error(
                     model_id,
                     format!(
@@ -1041,7 +1210,14 @@ impl LlmHost {
             usable,
             self.max_output_tokens,
         )
-        .map_err(|error| runtime_error(model_id, error))?;
+        .map_err(|error| {
+            self.mark_too_large(
+                model_id,
+                matches!(error, RuntimeError::InsufficientMemory(_)),
+            );
+            runtime_error(model_id, error)
+        })?;
+        self.mark_too_large(model_id, false);
         let budget = self.module_budget(backend.device_class, usable);
         Ok(PreparedModel {
             entry,
@@ -1049,6 +1225,18 @@ impl LlmHost {
             plan,
             budget,
         })
+    }
+
+    fn mark_too_large(&self, model_id: &str, too_large: bool) {
+        let mut marked = self
+            .too_large
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if too_large {
+            marked.insert(model_id.to_owned());
+        } else {
+            marked.remove(model_id);
+        }
     }
 
     /// Loads a prepared model into its backend.
@@ -1154,6 +1342,7 @@ impl LlmHost {
             .fold(0u64, |sum, hosted| {
                 sum.saturating_add(hosted.required_bytes)
             })
+            .saturating_add(self.layer_bytes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn isolation_label(&self) -> &'static str {
@@ -1170,17 +1359,8 @@ impl LlmHost {
         destination: &Path,
         download_limit: Option<u64>,
     ) -> Result<(), HostError> {
-        let swarm = self.swarm.as_ref().ok_or_else(|| {
-            HostError::Distribution(format!(
-                "{} is not on this computer and this Worker has no Nodepool link to fetch it",
-                artifact.label
-            ))
-        })?;
         let metainfo = load_metainfo(&self.metainfo_dir, artifact).map_err(distribution_error)?;
-        let peers = swarm
-            .peers(&artifact.infohash)
-            .await
-            .map_err(distribution_error)?;
+        let peers = self.peers(artifact).await?;
         fetch(artifact, &metainfo, destination, &peers, download_limit)
             .await
             .map_err(distribution_error)
@@ -1511,7 +1691,7 @@ fn stream_answer(
 }
 
 /// Greedy decoding is reproducible, so the seed only matters when sampling.
-fn seed_for(temperature: f32) -> u32 {
+pub(crate) fn seed_for(temperature: f32) -> u32 {
     if temperature > 0.0 {
         rand::random::<u32>()
     } else {
@@ -1750,6 +1930,7 @@ mod tests {
             models: RwLock::new(BTreeMap::new()),
             progress: RwLock::new(BTreeMap::new()),
             desired: RwLock::new(Vec::new()),
+            demand: RwLock::default(),
             limits: RwLock::new(HostLimits::default()),
             threads: RwLock::new(1),
             context_size: None,
@@ -1760,6 +1941,8 @@ mod tests {
             catalog_generation: 0,
             reconcile_lock: AsyncMutex::new(()),
             last_used: RwLock::new(HashMap::new()),
+            too_large: RwLock::default(),
+            layer_bytes: Default::default(),
         };
         assert!(host.catalog_summary().is_empty());
         assert!(host.model_ids().is_empty());

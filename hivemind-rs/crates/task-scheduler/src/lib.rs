@@ -3,6 +3,7 @@ pub mod hcode_probes;
 pub mod hcode_read_leases;
 pub mod output_storage;
 pub mod scheduler;
+pub mod spot_checks;
 pub mod task_repository;
 
 use anyhow::Result;

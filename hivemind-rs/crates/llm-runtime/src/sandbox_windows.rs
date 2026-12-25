@@ -696,6 +696,75 @@ pub fn start(plan: &Plan) -> io::Result<Sandbox> {
     })
 }
 
+/// What a process that only uses its stdin and stdout needs to start in the sandbox.
+pub struct PipePlan<'a> {
+    pub program: &'a Path,
+    pub args: &'a [String],
+    /// The folder with the engine and its DLLs. Read and execute only.
+    pub runtime_dir: &'a Path,
+    /// Files the process reads. Read only.
+    pub read_files: &'a [PathBuf],
+    /// The folder the process may write into, and its working folder.
+    pub scratch_dir: &'a Path,
+    pub memory_limit_bytes: u64,
+}
+
+/// A running sandbox of one process, with the Worker's ends of its pipes.
+pub struct PipeSandbox {
+    pub job: Job,
+    pub grants: Grants,
+    pub stdin: File,
+    pub stdout: File,
+    pub log: File,
+}
+
+/// Starts one process in the sandbox that is reached over its stdin and stdout only.
+pub fn start_piped(plan: &PipePlan) -> io::Result<PipeSandbox> {
+    let sid = ContainerSid::ensure(PROFILE_NAME)?;
+    let mut grants = Grants::new(sid.clone());
+    grants.grant(
+        plan.runtime_dir,
+        READ_EXECUTE,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    )?;
+    for file in plan.read_files {
+        grants.grant(file, READ, NO_INHERITANCE)?;
+    }
+    grants.grant(plan.scratch_dir, MODIFY, SUB_CONTAINERS_AND_OBJECTS_INHERIT)?;
+
+    let job = Job::new(plan.memory_limit_bytes, 1)?;
+    let (stdin_read, stdin) = anonymous_pipe()?;
+    let (stdout, stdout_write) = anonymous_pipe()?;
+    let (log, log_write) = anonymous_pipe()?;
+    keep_private(&stdin)?;
+    keep_private(&stdout)?;
+    keep_private(&log)?;
+    // The process handle is not kept: the job ends the process, and its stdout reports the end.
+    start_in_container(
+        &job,
+        &sid,
+        &Spawn {
+            program: plan.program,
+            args: plan.args,
+            env: &sandbox_environment(plan.runtime_dir, plan.scratch_dir),
+            cwd: plan.scratch_dir,
+            stdin: stdin_read.as_raw_handle(),
+            stdout: stdout_write.as_raw_handle(),
+            stderr: log_write.as_raw_handle(),
+        },
+    )?;
+    // The child holds its own copies, so the Worker reads end of file once it exits.
+    drop((stdin_read, stdout_write, log_write));
+
+    Ok(PipeSandbox {
+        job,
+        grants,
+        stdin: File::from(stdin),
+        stdout: File::from(stdout),
+        log: File::from(log),
+    })
+}
+
 /// The few variables the sandboxed processes see. The Worker's own environment is not passed on.
 fn sandbox_environment(runtime_dir: &Path, scratch_dir: &Path) -> Vec<(String, String)> {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());

@@ -14,7 +14,7 @@ mod throttle;
 pub mod tracker;
 pub mod wire;
 
-pub use leech::{download, DownloadError, DownloadOptions, DownloadReport};
+pub use leech::{download, download_ranges, DownloadError, DownloadOptions, DownloadReport};
 pub use metainfo::{Metainfo, MetainfoError};
 pub use seed::{SeedHub, SeedServer, DEFAULT_MAX_CONNECTIONS};
 pub use tracker::{PeerEntry, Registry, RegistryError, DEFAULT_TTL};

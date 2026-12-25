@@ -32,6 +32,19 @@ const PROBE_COOLDOWN: Duration = Duration::from_secs(3);
 pub const MIN_RENEWAL_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_RENEWAL_INTERVAL: Duration = Duration::from_secs(20);
 
+/// Nodepool answered with an error. The code is kept so a host can tell a finished task or an
+/// expired login from a failure worth retrying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodepoolRefused(pub tonic::Code);
+
+impl std::fmt::Display for NodepoolRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Nodepool rejected the request: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for NodepoolRefused {}
+
 /// The owner's VPN identity as Nodepool's registration request carries it.
 /// Nodepool still checks the node against the persisted enrollment, so these
 /// values are hints rather than proof.
@@ -241,10 +254,56 @@ impl HostedArtifact {
         bytes: Vec<u8>,
     ) -> Result<(Self, PinnedSource)> {
         verify_local_content(&manifest, &bytes)?;
+        Self::register_and_pin(
+            client,
+            token,
+            identity,
+            task_id,
+            manifest,
+            move |r, m| async move { PinnedSource::new(r, m, bytes) },
+        )
+        .await
+    }
+
+    /// Like `publish`, for a file that stays on disk while it is hosted.
+    pub async fn publish_file(
+        client: OwnerSourceClient,
+        token: &str,
+        identity: OwnerPeerIdentity,
+        task_id: &str,
+        manifest: ArtifactManifest,
+        path: std::path::PathBuf,
+    ) -> Result<(Self, PinnedSource)> {
+        Self::register_and_pin(
+            client,
+            token,
+            identity,
+            task_id,
+            manifest,
+            |r, m| async move {
+                // Hashes the whole file.
+                tokio::task::spawn_blocking(move || PinnedSource::from_file(r, m, path)).await?
+            },
+        )
+        .await
+    }
+
+    async fn register_and_pin<F, Fut>(
+        client: OwnerSourceClient,
+        token: &str,
+        identity: OwnerPeerIdentity,
+        task_id: &str,
+        manifest: ArtifactManifest,
+        pin: F,
+    ) -> Result<(Self, PinnedSource)>
+    where
+        F: FnOnce(HcodeSourceRegistration, ArtifactManifest) -> Fut,
+        Fut: Future<Output = Result<PinnedSource>>,
+    {
         let registration = client
             .register(token, task_id, &manifest.artifact_id, &identity)
             .await?;
-        let pinned = match PinnedSource::new(registration.clone(), manifest.clone(), bytes) {
+        let pinned = match pin(registration.clone(), manifest.clone()).await {
             Ok(pinned) => pinned,
             Err(error) => {
                 // The registration also expires within a minute, so a failed revoke is harmless.
@@ -342,7 +401,7 @@ async fn call<T>(future: impl Future<Output = Result<Response<T>, Status>>) -> R
     let response = tokio::time::timeout(CONTROL_TIMEOUT, future)
         .await
         .context("Nodepool control call timed out")?
-        .map_err(|status| anyhow::anyhow!("Nodepool rejected the request: {:?}", status.code()))?;
+        .map_err(|status| NodepoolRefused(status.code()))?;
     Ok(response.into_inner())
 }
 
@@ -388,4 +447,4 @@ fn check_availability(availability: &HcodeSourceAvailability, source_id: &str) -
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1620,6 +1620,9 @@ impl WorkerNodeService for GrpcWorkerNodeService {
             .await
         {
             Ok(mut result) => {
+                if !result.saved_outputs.is_empty() {
+                    crate::output_agent::note_saved_output();
+                }
                 if !consensus_request.output_recipient_key.is_empty()
                     && !result.saved_outputs.is_empty()
                 {
@@ -2650,10 +2653,22 @@ mod tests {
         let same = attach(vec![claim("a")]);
         let other = attach(vec![claim("b")]);
         let none = attach(vec![]);
-        assert_eq!(a.managed_consensus_result_digest, same.managed_consensus_result_digest);
-        assert_ne!(a.managed_consensus_result_digest, other.managed_consensus_result_digest);
-        assert_ne!(a.managed_consensus_result_digest, none.managed_consensus_result_digest);
-        assert_eq!(a.managed_consensus_result.unwrap().output_artifacts, vec![claim("a")]);
+        assert_eq!(
+            a.managed_consensus_result_digest,
+            same.managed_consensus_result_digest
+        );
+        assert_ne!(
+            a.managed_consensus_result_digest,
+            other.managed_consensus_result_digest
+        );
+        assert_ne!(
+            a.managed_consensus_result_digest,
+            none.managed_consensus_result_digest
+        );
+        assert_eq!(
+            a.managed_consensus_result.unwrap().output_artifacts,
+            vec![claim("a")]
+        );
     }
 
     #[test]

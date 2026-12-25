@@ -44,6 +44,7 @@ struct State {
 pub struct ChunkCache {
     dir: PathBuf,
     capacity_bytes: u64,
+    max_entry_bytes: u64,
     ttl: Duration,
     state: Mutex<State>,
 }
@@ -96,11 +97,20 @@ impl ChunkCache {
         let cache = Self {
             dir,
             capacity_bytes,
+            max_entry_bytes: CHUNK_BYTES as u64,
             ttl,
             state: Mutex::new(state),
         };
         cache.evict_to_fit(0, SystemTime::now());
         Ok(cache)
+    }
+
+    /// Raises the largest entry this store accepts above one transfer chunk.
+    /// The output store keeps whole saved tensors, which can exceed a chunk.
+    #[must_use]
+    pub fn with_max_entry_bytes(mut self, max_entry_bytes: u64) -> Self {
+        self.max_entry_bytes = max_entry_bytes;
+        self
     }
 
     #[must_use]
@@ -153,7 +163,8 @@ impl ChunkCache {
     }
 
     /// Stores a chunk whose bytes match `sha256`. Returns `false` when the bytes
-    /// do not match, are larger than one chunk, or cannot be written.
+    /// do not match, are larger than the entry limit or the capacity, or cannot
+    /// be written.
     pub fn put(&self, sha256: &str, bytes: &[u8]) -> bool {
         self.put_at(sha256, bytes, SystemTime::now())
     }
@@ -163,10 +174,15 @@ impl ChunkCache {
             return false;
         };
         let size = bytes.len() as u64;
-        if size == 0 || size > CHUNK_BYTES as u64 || sha256_digest(bytes) != sha256 {
+        if size == 0
+            || size > self.max_entry_bytes.min(self.capacity_bytes)
+            || sha256_digest(bytes) != sha256
+        {
             return false;
         }
-        self.evict_to_fit(size, now);
+        // A chunk that is already stored is rewritten in place, so it needs no extra room.
+        let replaced = self.lock().entries.get(&key).map_or(0, |entry| entry.size);
+        self.evict_to_fit(size.saturating_sub(replaced), now);
         // Write to a temporary file, then rename, so a reader never sees a partial chunk
         // and a crash leaves only a temporary file that `open` deletes.
         let temp = self.dir.join(format!("{key}.{TEMP_EXTENSION}"));
@@ -311,7 +327,9 @@ pub fn shared_output_store_from_env() -> Option<std::sync::Arc<ChunkCache>> {
             let capacity = number(OUTPUT_MB_ENV, DEFAULT_OUTPUT_MB).saturating_mul(1024 * 1024);
             let ttl = Duration::from_secs(number(OUTPUT_TTL_ENV, DEFAULT_OUTPUT_TTL_SECS));
             match ChunkCache::open(&dir, capacity, ttl) {
-                Ok(store) => Some(std::sync::Arc::new(store)),
+                Ok(store) => Some(std::sync::Arc::new(store.with_max_entry_bytes(
+                    managed_function_runtime::MAX_SAVED_TENSOR_BYTES as u64,
+                ))),
                 Err(error) => {
                     tracing::warn!(%error, "hcode output store is disabled");
                     None

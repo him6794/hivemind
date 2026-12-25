@@ -284,8 +284,10 @@ struct Converted {
 
 fn convert_onnx(bytes: &[u8]) -> Result<Converted> {
     use general_compute_runtime::{onnx_hcode, onnx_import};
-    let model = onnx_import::import_onnx(bytes).context("the ONNX model is outside the supported subset")?;
-    let program = onnx_hcode::lower_to_hcode(&model).context("the ONNX model cannot be lowered to hcode")?;
+    let model = onnx_import::import_onnx(bytes)
+        .context("the ONNX model is outside the supported subset")?;
+    let program =
+        onnx_hcode::lower_to_hcode(&model).context("the ONNX model cannot be lowered to hcode")?;
     let report = serde_json::json!({
         "model_sha256": model.model_sha256,
         "opset": model.opset,
@@ -295,7 +297,11 @@ fn convert_onnx(bytes: &[u8]) -> Result<Converted> {
         "estimated_macs": model.estimated_macs,
         "weights_artifact": onnx_hcode::WEIGHTS_ARTIFACT_ID,
     });
-    Ok(Converted { source: program.source, weights: program.weights, report })
+    Ok(Converted {
+        source: program.source,
+        weights: program.weights,
+        report,
+    })
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1502,8 +1508,13 @@ mod tests {
         let ModelCommand::Onnx(options) = parse_model_args(&args).unwrap() else {
             panic!("expected onnx");
         };
-        assert_eq!((options.model.as_str(), options.out_dir.as_str()), ("m.onnx", "out"));
-        let missing: Vec<String> = ["hivemind", "model", "onnx", "m.onnx"].map(String::from).to_vec();
+        assert_eq!(
+            (options.model.as_str(), options.out_dir.as_str()),
+            ("m.onnx", "out")
+        );
+        let missing: Vec<String> = ["hivemind", "model", "onnx", "m.onnx"]
+            .map(String::from)
+            .to_vec();
         assert!(parse_model_args(&missing).is_err());
     }
 

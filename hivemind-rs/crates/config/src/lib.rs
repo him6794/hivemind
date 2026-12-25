@@ -36,6 +36,9 @@ pub struct WorkerSharingConfig {
     pub idle_seconds: u64,
     /// Linux has no session input sensor; require sustained low host CPU use.
     pub cpu_percent_threshold: f64,
+    /// Whether this computer serves LLM requests from other accounts. Off until the Worker user turns it on; the
+    /// owner's own devices are served either way.
+    pub share_public_llm: bool,
 }
 
 impl Default for WorkerSharingConfig {
@@ -44,6 +47,7 @@ impl Default for WorkerSharingConfig {
             mode: WorkerSharingMode::Always,
             idle_seconds: 300,
             cpu_percent_threshold: 20.0,
+            share_public_llm: false,
         }
     }
 }
@@ -1378,7 +1382,8 @@ mod tests {
             WorkerSharingConfig {
                 mode: WorkerSharingMode::Idle,
                 idle_seconds: 120,
-                cpu_percent_threshold: 15.5
+                cpu_percent_threshold: 15.5,
+                share_public_llm: false,
             }
         );
         assert!(invalid.is_err());

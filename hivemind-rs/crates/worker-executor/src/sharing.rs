@@ -17,6 +17,8 @@ pub struct SharingStatus {
     pub idle_for_seconds: Option<u64>,
     /// Why the resource settings hold new work back, when they do.
     pub paused_reason: Option<String>,
+    /// Why the Worker takes fewer tasks at once, while it still accepts them.
+    pub throttle_reason: Option<String>,
 }
 
 struct SharingState {
@@ -126,6 +128,7 @@ impl SharingController {
             source,
             idle_for_seconds: idle_for.map(|value| value.as_secs()),
             paused_reason: None,
+            throttle_reason: None,
         }
     }
 }
@@ -189,6 +192,7 @@ mod tests {
             mode: WorkerSharingMode::Idle,
             idle_seconds: 20,
             cpu_percent_threshold: 15.0,
+            ..WorkerSharingConfig::default()
         };
         controller.configure(idle.clone()).unwrap();
         for seconds in [0, 10, 20] {

@@ -142,6 +142,19 @@ pub fn registration_switches_identity(
     })
 }
 
+/// The Worker ID an enrollment registers. A Worker its account already connected, for example with a configured
+/// WORKER_ID, keeps that ID: signing in to its console must not turn it into a second Worker.
+fn enrolled_worker_id(
+    current: Option<&RegisteredIdentity>,
+    owner: &str,
+    enrolled: Option<String>,
+) -> Option<String> {
+    match current {
+        Some(identity) if identity.owner == owner => Some(identity.worker_id.clone()),
+        _ => enrolled,
+    }
+}
+
 /// Returns `(token, worker_id)` of the latest registration, or `None` before the first one.
 pub fn registered_identity_snapshot(slot: &SharedRegisteredIdentity) -> Option<(String, String)> {
     slot.lock()
@@ -1642,8 +1655,17 @@ async fn register_worker(
         );
     }
 
+    let current_identity = state
+        .registered_identity
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
     let worker_id = if let Some(enrollment) = server_enrollment.as_ref() {
-        match enrollment.worker_id.clone() {
+        match enrolled_worker_id(
+            current_identity.as_ref(),
+            &owner,
+            enrollment.worker_id.clone(),
+        ) {
             Some(worker_id) => worker_id,
             None => {
                 return (
@@ -1673,11 +1695,6 @@ async fn register_worker(
     }
 
     // Refused before Nodepool is called, so a refused account never gets a Worker row.
-    let current_identity = state
-        .registered_identity
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone();
     if registration_switches_identity(current_identity.as_ref(), &owner, &worker_id) {
         return (
             StatusCode::CONFLICT,
@@ -1977,7 +1994,7 @@ mod tests {
         super::ControlApiState {
             profile: sample_profile(),
             worker_addr: std::sync::Arc::new(std::sync::Mutex::new("127.0.0.1:50053".into())),
-            nodepool_addr: std::sync::Arc::new(std::sync::Mutex::new("127.0.0.1:50051".into())),
+            nodepool_addr: std::sync::Arc::new(std::sync::Mutex::new("127.0.0.1:1".into())),
             config: HivemindConfig::default(),
             executor: std::sync::Arc::new(super::WorkerExecutor::new(HivemindConfig::default())),
             worker_service: None,
@@ -2888,6 +2905,33 @@ mod tests {
             current.as_ref(),
             "smoke-owner",
             "worker-2"
+        ));
+    }
+
+    #[test]
+    fn signing_in_keeps_the_worker_id_the_same_account_already_uses() {
+        let slot: super::SharedRegisteredIdentity = Default::default();
+        let enrolled = || Some("enrolled-id".to_string());
+        assert_eq!(
+            super::enrolled_worker_id(None, "alice", enrolled()),
+            enrolled()
+        );
+
+        super::remember_registered_identity(&slot, "alice", "configured-id", "token");
+        let current = slot.lock().unwrap().clone();
+        let own = super::enrolled_worker_id(current.as_ref(), "alice", enrolled()).unwrap();
+        assert_eq!(own, "configured-id");
+        assert!(!super::registration_switches_identity(
+            current.as_ref(),
+            "alice",
+            &own
+        ));
+
+        let other = super::enrolled_worker_id(current.as_ref(), "bob", enrolled()).unwrap();
+        assert!(super::registration_switches_identity(
+            current.as_ref(),
+            "bob",
+            &other
         ));
     }
 

@@ -8,12 +8,13 @@ pub mod executor;
 pub mod grpc_server;
 pub mod hardware_probe;
 pub mod hcode_cache;
-pub mod output_agent;
 pub mod hcode_p2p;
 pub mod idle;
 pub mod maintenance;
+mod memory_limit;
 pub mod nodepool_client;
 pub mod os_keyring;
+pub mod output_agent;
 pub mod resource_monitor;
 pub mod resource_policy;
 pub mod resource_settings;
@@ -485,12 +486,20 @@ impl WorkerExecutor {
                 // Recheck at the admission boundary: an RPC may have awaited
                 // authorization since its first sharing check. Existing attempts
                 // still join above, and a later mode change never cancels them.
-                if !self.sharing_status().accepts_tasks {
+                let sharing = self.sharing_status();
+                if !sharing.accepts_tasks {
                     return Err(SharingUnavailable.into());
                 }
-                if active_tasks.running.len() >= self.max_concurrent_tasks {
+                // A warm computer takes half as many tasks at once, so it can cool down
+                // before it reaches the pause temperature.
+                let limit = if sharing.throttle_reason.is_some() {
+                    (self.max_concurrent_tasks / 2).max(1)
+                } else {
+                    self.max_concurrent_tasks
+                };
+                if active_tasks.running.len() >= limit {
                     return Err(ConcurrencyLimitReached {
-                        limit: self.max_concurrent_tasks,
+                        limit,
                         active: active_tasks.running.len(),
                     }
                     .into());
@@ -700,11 +709,16 @@ impl WorkerExecutor {
     /// (schedule and power rules) can only pause the Worker further, and say why.
     pub fn sharing_status(&self) -> sharing::SharingStatus {
         let mut status = self.sharing.status(self.latest_resource_sample().as_ref());
-        let paused = self.resource_pause_reason(status.idle_for_seconds.unwrap_or(0));
-        if paused.is_some() {
-            status.accepts_tasks = false;
+        match self.resource_decision(status.idle_for_seconds.unwrap_or(0)) {
+            resource_policy::SharingDecision::Pause { reason } => {
+                status.accepts_tasks = false;
+                status.paused_reason = Some(reason);
+            }
+            resource_policy::SharingDecision::Throttle { reason, .. } => {
+                status.throttle_reason = Some(reason);
+            }
+            resource_policy::SharingDecision::Allow { .. } => {}
         }
-        status.paused_reason = paused;
         status
     }
 
@@ -760,15 +774,11 @@ impl WorkerExecutor {
         }
     }
 
-    /// Why the schedule and power rules hold the Worker back right now, if they do.
-    fn resource_pause_reason(&self, idle_secs: u64) -> Option<String> {
+    /// What the schedule, power and temperature rules allow right now.
+    fn resource_decision(&self, idle_secs: u64) -> resource_policy::SharingDecision {
         let protection = self.effective_protection();
         let sample = self.host_telemetry(idle_secs);
-        match resource_policy::evaluate_sharing_decision(&protection, &sample) {
-            resource_policy::SharingDecision::Pause { reason } => Some(reason),
-            resource_policy::SharingDecision::Allow { .. }
-            | resource_policy::SharingDecision::Throttle { .. } => None,
-        }
+        resource_policy::evaluate_sharing_decision(&protection, &sample)
     }
 
     /// The host's readings for the protection rules. Readings set with
@@ -852,6 +862,7 @@ impl WorkerExecutor {
             settings,
             accepts_tasks: sharing.accepts_tasks,
             paused_reason: sharing.paused_reason,
+            throttle_reason: sharing.throttle_reason,
             temperature_detected: readings.cpu_temp_c.is_some()
                 || readings.gpu_temp_c.is_some()
                 || readings.battery_temp_c.is_some(),

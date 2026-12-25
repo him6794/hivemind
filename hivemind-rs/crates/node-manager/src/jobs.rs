@@ -25,6 +25,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::grpc::{GrpcMasterNodeService, NodepoolState};
+use crate::{pipeline_files, pipeline_nodes};
 
 /// Most inputs one job may hold. Each input is one task.
 pub const MAX_JOB_ITEMS: usize = 1000;
@@ -52,6 +53,124 @@ pub struct ValidatedJob {
     pub job_max_cpt: i64,
     pub replica_count: u16,
     pub host_count: i32,
+}
+
+/// Most nodes one pipeline may hold, and most dependencies one node may have.
+pub const PIPELINE_MAX_NODES: usize = 64;
+pub const PIPELINE_MAX_DEPENDENCIES: usize = 16;
+const PIPELINE_NODE_ID_MAX_BYTES: usize = 64;
+
+/// Checks a pipeline request. Returns the job settings and the nodes' positions in an order in
+/// which every node follows the nodes it depends on.
+pub fn validate_new_pipeline(
+    req: &CreateJobRequest,
+    default_replicas: u16,
+    max_replicas: u16,
+) -> Result<(ValidatedJob, Vec<usize>), String> {
+    if !req.source.is_empty()
+        || !req.inputs.is_empty()
+        || !req.reduce_source.is_empty()
+        || req.per_item_max_cpt != 0
+    {
+        return Err(
+            "a pipeline takes its programs, inputs and caps from its nodes only".to_string(),
+        );
+    }
+    if req.nodes.is_empty() || req.nodes.len() > PIPELINE_MAX_NODES {
+        return Err(format!("a pipeline holds 1 to {PIPELINE_MAX_NODES} nodes"));
+    }
+    let mut position = std::collections::HashMap::new();
+    let mut total_input = 0_usize;
+    let mut total_cap = 0_i64;
+    let mut largest_cap = 0_i64;
+    for (index, node) in req.nodes.iter().enumerate() {
+        let id = node.node_id.as_str();
+        if id.is_empty()
+            || id.len() > PIPELINE_NODE_ID_MAX_BYTES
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(format!(
+                "node_id must be 1 to {PIPELINE_NODE_ID_MAX_BYTES} letters, digits, '-' or '_'"
+            ));
+        }
+        if position.insert(id, index).is_some() {
+            return Err(format!("node_id {id} is used twice"));
+        }
+        pipeline_nodes::validate_node(node).map_err(|message| format!("node {id} {message}"))?;
+        total_input += node.input.len()
+            + node.general_compute_manifest_json.len()
+            + node.managed_gpu_manifest_json.len();
+        total_cap = total_cap
+            .checked_add(node.max_cpt)
+            .ok_or_else(|| "the pipeline's total cap is out of range".to_string())?;
+        largest_cap = largest_cap.max(node.max_cpt);
+    }
+    if total_input > JOB_INPUT_TOTAL_MAX_BYTES {
+        return Err(format!(
+            "a pipeline's inputs total at most {JOB_INPUT_TOTAL_MAX_BYTES} bytes"
+        ));
+    }
+    for node in &req.nodes {
+        if node.depends_on.len() > PIPELINE_MAX_DEPENDENCIES {
+            return Err(format!(
+                "node {} has more than {PIPELINE_MAX_DEPENDENCIES} dependencies",
+                node.node_id
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for dependency in &node.depends_on {
+            if !position.contains_key(dependency.as_str()) {
+                return Err(format!(
+                    "node {} depends on unknown node {dependency}",
+                    node.node_id
+                ));
+            }
+            if !seen.insert(dependency) {
+                return Err(format!("node {} lists {dependency} twice", node.node_id));
+            }
+        }
+    }
+    // Take nodes whose dependencies are all placed until none can be taken.
+    let mut order = Vec::with_capacity(req.nodes.len());
+    let mut placed = vec![false; req.nodes.len()];
+    while order.len() < req.nodes.len() {
+        let before = order.len();
+        for (index, node) in req.nodes.iter().enumerate() {
+            if !placed[index]
+                && node
+                    .depends_on
+                    .iter()
+                    .all(|dependency| placed[position[dependency.as_str()]])
+            {
+                placed[index] = true;
+                order.push(index);
+            }
+        }
+        if order.len() == before {
+            return Err("the pipeline's dependencies form a cycle".to_string());
+        }
+    }
+    let job_max_cpt = if req.job_max_cpt == 0 {
+        total_cap
+    } else {
+        req.job_max_cpt
+    };
+    if job_max_cpt < largest_cap {
+        return Err("job_max_cpt must cover the largest node".into());
+    }
+    // The settings every job shares are checked by the job rules, on a stand-in one-item job.
+    let stand_in = CreateJobRequest {
+        source: "0;".into(),
+        inputs: vec!["0".into()],
+        per_item_max_cpt: largest_cap,
+        job_max_cpt,
+        nodes: Vec::new(),
+        ..req.clone()
+    };
+    let settings = validate_new_job(&stand_in, default_replicas, max_replicas)?;
+    Ok((settings, order))
 }
 
 /// Checks a create request. The error is the message the caller sees.
@@ -184,6 +303,13 @@ pub fn majority(replicas: u16) -> u32 {
 }
 
 /// Whether a request error is worth retrying on the next tick rather than recording against the item.
+/// SHA-256 as lowercase hex, the form PostgreSQL's `encode(sha256(..), 'hex')` gives.
+fn manifest_digest(bytes: &[u8]) -> String {
+    general_compute_runtime::sha256_digest(bytes)
+        .trim_start_matches("sha256:")
+        .to_owned()
+}
+
 fn is_transient(code: tonic::Code) -> bool {
     matches!(
         code,
@@ -258,15 +384,24 @@ struct StateCounts {
     refused: i64,
     cancelled: i64,
     spent: i64,
+    reserved: i64,
 }
 
-fn count_states(rows: &[(String, i64, i64)]) -> StateCounts {
+/// The grouped read behind `count_states`: state, items, billed CPT, and the sum of their caps.
+const STATE_COUNTS_SELECT: &str = "SELECT state, COUNT(*)::bigint,
+        COALESCE(SUM(billed_cpt), 0)::bigint, COALESCE(SUM(per_item_max_cpt), 0)::bigint
+     FROM safe_items GROUP BY state";
+
+fn count_states(rows: &[(String, i64, i64, i64)]) -> StateCounts {
     let mut counts = StateCounts::default();
-    for (state, n, billed) in rows {
+    for (state, n, billed, caps) in rows {
         match state.as_str() {
             // A reduce step waiting for its inputs has not been submitted, so it counts as pending.
             "pending" | "waiting" => counts.pending += n,
-            "submitted" => counts.submitted += n,
+            "submitted" => {
+                counts.submitted += n;
+                counts.reserved += caps;
+            }
             "completed" => {
                 counts.completed += n;
                 counts.spent += billed;
@@ -296,7 +431,7 @@ fn job_view(job: &JobRow, counts: &StateCounts) -> JobView {
         refused: counts.refused,
         cancelled: counts.cancelled,
         spent_cpt: counts.spent,
-        reserved_cpt: counts.submitted * job.per_item_max_cpt,
+        reserved_cpt: counts.reserved,
         per_item_max_cpt: job.per_item_max_cpt,
         job_max_cpt: job.job_max_cpt,
         created_at: job.created_at.to_rfc3339(),
@@ -310,12 +445,62 @@ fn job_view(job: &JobRow, counts: &StateCounts) -> JobView {
     }
 }
 
-fn build_upload(job: &JobRow, task_id: &str, input: &str, index: i32) -> UploadTaskRequest {
-    let source = match (&job.reduce_source, job.reduce_index()) {
-        (Some(reduce), Some(last)) if index == last => reduce.clone(),
-        _ => job.source.clone(),
+/// What a pipeline node runs. All empty for an item of a plain job.
+#[derive(Default, sqlx::FromRow)]
+struct NodeProgram {
+    #[sqlx(rename = "node_runtime")]
+    runtime: Option<String>,
+    #[sqlx(rename = "node_source")]
+    source: Option<String>,
+    #[sqlx(rename = "node_dsl_backend")]
+    dsl_backend: Option<String>,
+    #[sqlx(rename = "node_dsl_semantics")]
+    dsl_semantics: Option<String>,
+    #[sqlx(rename = "node_manifest")]
+    manifest: Option<Vec<u8>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingItem {
+    item_index: i32,
+    task_id: String,
+    input_json: String,
+    cap: i64,
+    #[sqlx(flatten)]
+    node: NodeProgram,
+}
+
+fn build_upload(
+    job: &JobRow,
+    task_id: &str,
+    input: &str,
+    index: i32,
+    node: NodeProgram,
+    cap: i64,
+) -> UploadTaskRequest {
+    let runtime = node.runtime.unwrap_or_else(|| pipeline_nodes::HCODE.into());
+    let json_input = pipeline_nodes::takes_json_input(&runtime);
+    let source = if json_input {
+        node.source
+            .unwrap_or_else(|| match (&job.reduce_source, job.reduce_index()) {
+                (Some(reduce), Some(last)) if index == last => reduce.clone(),
+                _ => job.source.clone(),
+            })
+    } else {
+        String::new()
     };
-    let replicas = u32::try_from(job.replica_count).unwrap_or(0);
+    // Consensus applies to the DSL runtimes only.
+    let replicas = if json_input {
+        u32::try_from(job.replica_count).unwrap_or(0)
+    } else {
+        0
+    };
+    let manifest = node.manifest.unwrap_or_default();
+    let (general_manifest, gpu_manifest) = match runtime.as_str() {
+        pipeline_nodes::GENERAL_COMPUTE => (manifest, Vec::new()),
+        _ if !json_input => (Vec::new(), manifest),
+        _ => (Vec::new(), Vec::new()),
+    };
     UploadTaskRequest {
         output_recipient_key: Vec::new(),
         output_retention_secs: 0,
@@ -337,18 +522,22 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str, index: i32) -> UploadT
         location: "local".into(),
         host_count: job.host_count,
         token: String::new(),
-        max_cpt: job.per_item_max_cpt,
-        runtime: "hcode".into(),
+        max_cpt: cap,
+        runtime,
         task_source: source,
         package_data: Vec::new(),
         package_filename: String::new(),
-        general_compute_manifest_json: Vec::new(),
-        managed_dsl_backend_id: String::new(),
-        managed_dsl_semantics_manifest_sha256: String::new(),
-        managed_gpu_manifest_json: Vec::new(),
+        general_compute_manifest_json: general_manifest,
+        managed_dsl_backend_id: node.dsl_backend.unwrap_or_default(),
+        managed_dsl_semantics_manifest_sha256: node.dsl_semantics.unwrap_or_default(),
+        managed_gpu_manifest_json: gpu_manifest,
         managed_consensus_version: 0,
         managed_replica_count: replicas,
-        managed_quorum: majority(u16::try_from(replicas).unwrap_or(0)),
+        managed_quorum: if replicas == 0 {
+            0
+        } else {
+            majority(u16::try_from(replicas).unwrap_or(0))
+        },
         p2p_artifacts: false,
     }
 }
@@ -361,23 +550,34 @@ fn build_upload(job: &JobRow, task_id: &str, input: &str, index: i32) -> UploadT
 /// submits for that item. Each of those columns is written once, when the task is created.
 ///
 /// A tensor input raises the stored memory to at least 1 GB, so a job that asks for none matches either value.
-const ITEM_TASK_IS_WORK: &str = "t.owner = j.owner AND t.runtime = 'hcode'
-     AND t.task_source = CASE WHEN j.reduce_source IS NOT NULL AND i.item_index = j.item_count - 1
-                              THEN j.reduce_source ELSE j.source END
-     AND t.torrent_source = i.input_json
-     AND t.max_cpt = j.per_item_max_cpt
+const ITEM_TASK_IS_WORK: &str = "t.owner = j.owner
+     AND t.runtime = COALESCE(i.node_runtime, 'hcode')
+     AND t.max_cpt = COALESCE(i.node_max_cpt, j.per_item_max_cpt)
      AND t.req_cpu_score = j.cpu_score AND t.req_gpu_score = j.gpu_score
      AND (t.req_memory_gb = j.memory_gb OR (j.memory_gb = 0 AND t.req_memory_gb = 1))
      AND t.req_gpu_memory_gb = j.gpu_memory_gb
      AND t.req_storage_gb = j.storage_gb AND t.host_count = j.host_count
-     AND t.deterministic AND NOT t.side_effects
-     AND t.general_compute_manifest_json IS NULL
-     AND t.managed_gpu_manifest_json IS NULL
-     AND t.managed_dsl_backend_id IS NULL
-     AND t.managed_dsl_semantics_manifest_sha256 IS NULL
-     AND p.protocol_version = 1 AND p.replica_count = j.replica_count
-     AND p.quorum = j.replica_count / 2 + 1 AND p.deterministic_required
-     AND p.mode IN ('enforce', 'observe')";
+     AND NOT t.side_effects
+     AND t.managed_dsl_backend_id IS NOT DISTINCT FROM i.node_dsl_backend
+     AND t.managed_dsl_semantics_manifest_sha256 IS NOT DISTINCT FROM i.node_dsl_semantics
+     AND CASE WHEN COALESCE(i.node_runtime, 'hcode') IN ('hcode', 'production_sandboxed_dsl') THEN
+             t.task_source = COALESCE(i.node_source,
+                 CASE WHEN j.reduce_source IS NOT NULL AND i.item_index = j.item_count - 1
+                      THEN j.reduce_source ELSE j.source END)
+             AND t.torrent_source = i.input_json
+             AND t.general_compute_manifest_json IS NULL
+             AND t.managed_gpu_manifest_json IS NULL
+             AND t.deterministic
+             AND p.protocol_version = 1 AND p.replica_count = j.replica_count
+             AND p.quorum = j.replica_count / 2 + 1 AND p.deterministic_required
+             AND p.mode IN ('enforce', 'observe')
+         ELSE
+             t.task_source IS NULL AND t.torrent_source IS NULL AND NOT t.deterministic
+             AND num_nonnulls(t.general_compute_manifest_json, t.managed_gpu_manifest_json) = 1
+             AND encode(sha256(COALESCE(t.general_compute_manifest_json, t.managed_gpu_manifest_json)), 'hex')
+                 = i.node_manifest_sha256
+             AND COALESCE(p.protocol_version, 0) = 0
+         END";
 
 /// The query behind every read of a job's items.
 ///
@@ -390,7 +590,8 @@ fn job_items_query(filter: &str, select: &str) -> String {
     format!(
         "WITH bound_items AS (
              SELECT i.job_id, i.item_index, i.task_id, i.input_json, i.state, i.updated_at,
-                    j.per_item_max_cpt,
+                    COALESCE(i.node_max_cpt, j.per_item_max_cpt) AS per_item_max_cpt,
+                    i.node_id,
                     i.output AS raw_output,
                     i.billed_cpt AS raw_billed_cpt,
                     i.status_message AS raw_status_message,
@@ -408,7 +609,7 @@ fn job_items_query(filter: &str, select: &str) -> String {
              WHERE {filter}
          ),
          safe_items AS (
-             SELECT job_id, item_index, task_id, input_json, state, updated_at, per_item_max_cpt,
+             SELECT job_id, item_index, task_id, input_json, state, updated_at, per_item_max_cpt, node_id,
                     task_exists, task_matches, task_status, task_output, task_billed_amount,
                     task_status_message,
                     CASE WHEN task_exists AND NOT task_matches THEN '' ELSE raw_output END AS output,
@@ -550,22 +751,48 @@ async fn submit_pending(
 ) -> Result<()> {
     let counts = count_item_states(tx, job.id).await?;
     let spent = counts.spent;
-    let mut reserved = counts.submitted * job.per_item_max_cpt;
-    let pending: Vec<(i32, String, String)> = sqlx::query_as(
-        "SELECT item_index, task_id, input_json FROM job_items
+    let mut reserved = counts.reserved;
+    let pending: Vec<PendingItem> = sqlx::query_as(
+        "SELECT item_index, task_id, input_json, node_runtime, node_source, node_dsl_backend,
+                node_dsl_semantics, node_manifest, COALESCE(node_max_cpt, $3) AS cap
+         FROM job_items
          WHERE job_id = $1 AND state = 'pending' ORDER BY item_index LIMIT $2",
     )
     .bind(job.id)
     .bind(JOB_SUBMIT_PER_TICK)
+    .bind(job.per_item_max_cpt)
     .fetch_all(&mut **tx)
     .await?;
     let master = GrpcMasterNodeService::new(state.clone());
+    let pool = state.scheduler.database().pool.clone();
     let mut note = String::new();
-    for (index, task_id, input) in pending {
-        match budget_step(spent, reserved, job.per_item_max_cpt, job.job_max_cpt) {
+    for item in pending {
+        let PendingItem {
+            item_index: index,
+            task_id,
+            input_json: input,
+            cap,
+            node,
+        } = item;
+        let is_node = node.runtime.is_some();
+        match budget_step(spent, reserved, cap, job.job_max_cpt) {
             BudgetStep::Wait => {
                 note = "waiting for running items to settle".into();
                 break;
+            }
+            BudgetStep::Exhausted if is_node => {
+                // Node caps differ, so a later node may still fit.
+                set_item(
+                    tx,
+                    job.id,
+                    index,
+                    "refused",
+                    0,
+                    "",
+                    "the job's total budget is used up",
+                )
+                .await?;
+                continue;
             }
             BudgetStep::Exhausted => {
                 sqlx::query(
@@ -580,7 +807,7 @@ async fn submit_pending(
             }
             BudgetStep::Submit => {}
         }
-        let request = build_upload(job, &task_id, &input, index);
+        let request = build_upload(job, &task_id, &input, index, node, cap);
         match master.create_task_for_owner(&job.owner, request).await {
             Ok(response) => {
                 let reply = response.into_inner();
@@ -595,8 +822,19 @@ async fn submit_pending(
                     .fetch_one(&mut **tx)
                     .await?;
                     if matches {
+                        // Before the item counts as submitted, so an interrupted step is repeated.
+                        pipeline_files::stage(tx, &pool, job.id, index, &task_id).await?;
                         set_item(tx, job.id, index, "submitted", 0, "", "").await?;
-                        reserved += job.per_item_max_cpt;
+                        // The task holds the manifest now; its digest is enough to bind it.
+                        sqlx::query(
+                            "UPDATE job_items SET node_manifest = NULL
+                             WHERE job_id = $1 AND item_index = $2",
+                        )
+                        .bind(job.id)
+                        .bind(index)
+                        .execute(&mut **tx)
+                        .await?;
+                        reserved += cap;
                     } else {
                         set_item(tx, job.id, index, "refused", 0, "", "task binding mismatch")
                             .await?;
@@ -625,10 +863,9 @@ async fn count_item_states(
     tx: &mut Transaction<'_, Postgres>,
     job_id: Uuid,
 ) -> Result<StateCounts> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
         "i.job_id = $1",
-        "SELECT state, COUNT(*)::bigint, COALESCE(SUM(billed_cpt), 0)::bigint
-             FROM safe_items GROUP BY state",
+        STATE_COUNTS_SELECT,
     )))
     .bind(job_id)
     .fetch_all(&mut **tx)
@@ -750,6 +987,149 @@ async fn release_reduce(tx: &mut Transaction<'_, Postgres>, job: &JobRow) -> Res
     Ok(())
 }
 
+/// Releases the pipeline nodes whose dependencies have all ended. All completed: the node gets their
+/// outputs and can be submitted. Any other end: it is cancelled and never runs. Nodes are stored
+/// after their dependencies, so one pass in index order carries a cancellation all the way down.
+async fn release_nodes(
+    tx: &mut Transaction<'_, Postgres>,
+    pool: &PgPool,
+    job: &JobRow,
+) -> Result<()> {
+    type Waiting = (
+        i32,
+        Vec<i32>,
+        Option<String>,
+        Option<String>,
+        Option<Vec<u8>>,
+        String,
+    );
+    let waiting: Vec<Waiting> = sqlx::query_as(
+        "SELECT item_index, depends_on, node_input, node_runtime, node_template, task_id
+         FROM job_items
+         WHERE job_id = $1 AND state = 'waiting' AND cardinality(depends_on) > 0
+         ORDER BY item_index",
+    )
+    .bind(job.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (index, depends_on, own_input, runtime, template, task_id) in waiting {
+        // `safe_items`, so a task that merely shares a node's task id can never feed this one.
+        let dependencies: Vec<(i32, String, String, String, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
+                "i.job_id = $1 AND i.item_index = ANY($2)",
+                "SELECT item_index, node_id, task_id, state, output FROM safe_items ORDER BY item_index",
+            )))
+            .bind(job.id)
+            .bind(&depends_on)
+            .fetch_all(&mut **tx)
+            .await?;
+        if dependencies.iter().any(|(_, _, _, state, _)| {
+            matches!(state.as_str(), "pending" | "submitted" | "waiting")
+        }) {
+            continue;
+        }
+        if dependencies
+            .iter()
+            .any(|(_, _, _, state, _)| state != "completed")
+        {
+            set_item(
+                tx,
+                job.id,
+                index,
+                "cancelled",
+                0,
+                "",
+                "skipped: a dependency did not complete",
+            )
+            .await?;
+            continue;
+        }
+        let runtime = runtime.unwrap_or_else(|| pipeline_nodes::HCODE.into());
+        let files = if pipeline_nodes::takes_files(&runtime) {
+            let sources: Vec<_> = dependencies
+                .iter()
+                .map(
+                    |(index, node_id, task_id, _, _)| pipeline_files::Dependency {
+                        index: *index,
+                        node_id: node_id.clone(),
+                        task_id: task_id.clone(),
+                    },
+                )
+                .collect();
+            match pipeline_files::collect(tx, pool, job.id, &sources).await? {
+                pipeline_files::Files::Ready(files) => files,
+                pipeline_files::Files::Waiting => continue,
+                pipeline_files::Files::Lost(message) => {
+                    let message = format!("the node {message}");
+                    set_item(tx, job.id, index, "refused", 0, "", &message).await?;
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let has_files = !files.is_empty();
+        let outputs: serde_json::Map<String, serde_json::Value> = dependencies
+            .into_iter()
+            .map(|(_, node_id, _, _, output)| {
+                let value =
+                    serde_json::from_str(&output).unwrap_or(serde_json::Value::String(output));
+                (node_id, value)
+            })
+            .collect();
+        if !pipeline_nodes::takes_json_input(&runtime) {
+            let template = template.unwrap_or_default();
+            match pipeline_nodes::render(&runtime, &template, &task_id, Some(&outputs), &files) {
+                Ok(manifest) => {
+                    sqlx::query(
+                        "UPDATE job_items SET node_manifest = $3, node_manifest_sha256 = $4,
+                             takes_files = $5, state = 'pending', updated_at = NOW()
+                         WHERE job_id = $1 AND item_index = $2 AND state = 'waiting'",
+                    )
+                    .bind(job.id)
+                    .bind(index)
+                    .bind(&manifest)
+                    .bind(manifest_digest(&manifest))
+                    .bind(has_files)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+                Err(message) => {
+                    let message = format!("the node {message}");
+                    set_item(tx, job.id, index, "refused", 0, "", &message).await?;
+                }
+            }
+            continue;
+        }
+        let own = own_input
+            .and_then(|input| serde_json::from_str::<serde_json::Value>(&input).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let input = serde_json::json!({ "input": own, "deps": outputs });
+        let input = match pipeline_files::json_input(input, files) {
+            Ok(input) if input.len() <= hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES => input,
+            refused => {
+                let message = refused.err().unwrap_or_else(|| {
+                    "the dependency outputs are too large for one input".to_string()
+                });
+                set_item(tx, job.id, index, "refused", 0, "", &message).await?;
+                continue;
+            }
+        };
+        sqlx::query(
+            "UPDATE job_items SET input_json = $3, takes_files = $4, state = 'pending',
+                 updated_at = NOW()
+             WHERE job_id = $1 AND item_index = $2 AND state = 'waiting'",
+        )
+        .bind(job.id)
+        .bind(index)
+        .bind(&input)
+        .bind(has_files)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn finish_if_done(tx: &mut Transaction<'_, Postgres>, job: &JobRow) -> Result<()> {
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM job_items WHERE job_id = $1 AND state IN ('pending', 'submitted', 'waiting')",
@@ -772,6 +1152,13 @@ async fn finish_if_done(tx: &mut Transaction<'_, Postgres>, job: &JobRow) -> Res
     .bind(next)
     .execute(&mut **tx)
     .await?;
+    // Manifests carry files. Nodepool keeps them only while the job can still submit them.
+    sqlx::query(
+        "UPDATE job_items SET node_template = NULL, node_manifest = NULL WHERE job_id = $1",
+    )
+    .bind(job.id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -789,8 +1176,10 @@ pub async fn advance_job(state: &Arc<NodepoolState>, job_id: Uuid) -> Result<()>
         cancel_items(&mut tx, state, &job).await?;
     } else {
         release_reduce(&mut tx, &job).await?;
+        release_nodes(&mut tx, &pool, &job).await?;
         submit_pending(&mut tx, state, &job).await?;
     }
+    pipeline_files::drop_unneeded(&mut tx, job.id).await?;
     finish_if_done(&mut tx, &job).await?;
     tx.commit().await?;
     Ok(())
@@ -867,11 +1256,9 @@ impl GrpcJobService {
         let Some(job) = job else {
             return Ok(None);
         };
-        let rows: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
-            "i.job_id = $1",
-            "SELECT state, COUNT(*)::bigint, COALESCE(SUM(billed_cpt), 0)::bigint
-                 FROM safe_items GROUP BY state",
-        )))
+        let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(
+            job_items_query("i.job_id = $1", STATE_COUNTS_SELECT),
+        ))
         .bind(job_id)
         .fetch_all(pool)
         .await
@@ -898,14 +1285,31 @@ impl JobService for GrpcJobService {
     ) -> Result<Response<CreateJobResponse>, Status> {
         let req = request.into_inner();
         let owner = self.owner_of(&req.token).await?;
-        let validated = match validate_new_job(
-            &req,
-            self.state.managed_consensus_replica_count,
-            self.state.managed_consensus_max_replicas,
-        ) {
-            Ok(validated) => validated,
+        let replicas = self.state.managed_consensus_replica_count;
+        let max_replicas = self.state.managed_consensus_max_replicas;
+        let checked = if req.nodes.is_empty() {
+            validate_new_job(&req, replicas, max_replicas).map(|job| (job, Vec::new()))
+        } else {
+            validate_new_pipeline(&req, replicas, max_replicas)
+        };
+        let (validated, order) = match checked {
+            Ok(checked) => checked,
             Err(message) => return Ok(Response::new(reply_create(false, message))),
         };
+        // The cap an account must be able to cover to start anything, and the cap stored on the job.
+        let first_cap = req
+            .nodes
+            .iter()
+            .filter(|node| node.depends_on.is_empty())
+            .map(|node| node.max_cpt)
+            .min()
+            .unwrap_or(req.per_item_max_cpt);
+        let item_cap = req
+            .nodes
+            .iter()
+            .map(|node| node.max_cpt)
+            .max()
+            .unwrap_or(req.per_item_max_cpt);
         let pool = self.state.scheduler.database().pool.clone();
         let mut tx = pool
             .begin()
@@ -926,12 +1330,12 @@ impl JobService for GrpcJobService {
                 "account not found or inactive",
             )));
         };
-        if balance < req.per_item_max_cpt {
+        if balance < first_cap {
             return Ok(Response::new(reply_create(
                 false,
                 format!(
                     "insufficient balance: need {} CPT to start a job item",
-                    req.per_item_max_cpt
+                    first_cap
                 ),
             )));
         }
@@ -953,7 +1357,11 @@ impl JobService for GrpcJobService {
         let reduce_source =
             (!req.reduce_source.trim().is_empty()).then(|| req.reduce_source.trim_end().to_owned());
         let map_count = req.inputs.len() as i32;
-        let item_count = map_count + i32::from(reduce_source.is_some());
+        let item_count = if order.is_empty() {
+            map_count + i32::from(reduce_source.is_some())
+        } else {
+            order.len() as i32
+        };
         sqlx::query(
             "INSERT INTO jobs (id, owner, name, state, source, per_item_max_cpt, job_max_cpt,
                  replica_count, cpu_score, gpu_score, memory_gb, gpu_memory_gb, storage_gb,
@@ -964,7 +1372,7 @@ impl JobService for GrpcJobService {
         .bind(&owner)
         .bind(&validated.name)
         .bind(req.source.trim_end())
-        .bind(req.per_item_max_cpt)
+        .bind(item_cap)
         .bind(validated.job_max_cpt)
         .bind(i32::from(validated.replica_count))
         .bind(req.cpu_score)
@@ -995,6 +1403,75 @@ impl JobService for GrpcJobService {
         .execute(&mut *tx)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
+        // Stored in dependency order: an item's dependencies always have smaller indexes.
+        let index_of: std::collections::HashMap<&str, i32> = order
+            .iter()
+            .enumerate()
+            .map(|(index, position)| (req.nodes[*position].node_id.as_str(), index as i32))
+            .collect();
+        for (index, position) in order.iter().enumerate() {
+            let node = &req.nodes[*position];
+            let index = index as i32;
+            let depends_on: Vec<i32> = node
+                .depends_on
+                .iter()
+                .map(|dependency| index_of[dependency.as_str()])
+                .collect();
+            let runtime = pipeline_nodes::runtime_of(node);
+            let json_input = pipeline_nodes::takes_json_input(runtime);
+            let task_id = job_task_id(job_id, index);
+            let manifest = if json_input || !depends_on.is_empty() {
+                None
+            } else {
+                let template = pipeline_nodes::template_of(node);
+                Some(
+                    pipeline_nodes::render(runtime, template, &task_id, None, &[])
+                        .map_err(Status::invalid_argument)?,
+                )
+            };
+            let (state, input) = if depends_on.is_empty() {
+                let input = if !json_input {
+                    ""
+                } else if node.input.is_empty() {
+                    "null"
+                } else {
+                    node.input.as_str()
+                };
+                ("pending", input)
+            } else {
+                ("waiting", "")
+            };
+            sqlx::query(
+                "INSERT INTO job_items (job_id, item_index, task_id, input_json, state, node_id,
+                     node_source, node_input, node_max_cpt, depends_on, node_runtime,
+                     node_dsl_backend, node_dsl_semantics, node_template, node_manifest,
+                     node_manifest_sha256)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            )
+            .bind(job_id)
+            .bind(index)
+            .bind(&task_id)
+            .bind(input)
+            .bind(state)
+            .bind(&node.node_id)
+            .bind(json_input.then(|| node.source.trim_end()))
+            .bind(&node.input)
+            .bind(node.max_cpt)
+            .bind(&depends_on)
+            .bind(runtime)
+            .bind(Some(node.managed_dsl_backend_id.as_str()).filter(|v| !v.is_empty()))
+            .bind(
+                Some(node.managed_dsl_semantics_manifest_sha256.as_str()).filter(|v| !v.is_empty()),
+            )
+            .bind(
+                (!json_input && !depends_on.is_empty()).then(|| pipeline_nodes::template_of(node)),
+            )
+            .bind(manifest.as_deref())
+            .bind(manifest.as_deref().map(manifest_digest))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        }
         if reduce_source.is_some() {
             // Its input is written when every input item has completed.
             sqlx::query(
@@ -1062,10 +1539,11 @@ impl JobService for GrpcJobService {
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
         let ids: Vec<Uuid> = jobs.iter().map(|job| job.id).collect();
-        let rows: Vec<(Uuid, String, i64, i64)> =
+        let rows: Vec<(Uuid, String, i64, i64, i64)> =
             sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
                 "i.job_id = ANY($1)",
-                "SELECT job_id, state, COUNT(*)::bigint, COALESCE(SUM(billed_cpt), 0)::bigint
+                "SELECT job_id, state, COUNT(*)::bigint, COALESCE(SUM(billed_cpt), 0)::bigint,
+                        COALESCE(SUM(per_item_max_cpt), 0)::bigint
                  FROM safe_items GROUP BY job_id, state",
             )))
             .bind(&ids)
@@ -1075,10 +1553,10 @@ impl JobService for GrpcJobService {
         let views = jobs
             .iter()
             .map(|job| {
-                let per_job: Vec<(String, i64, i64)> = rows
+                let per_job: Vec<(String, i64, i64, i64)> = rows
                     .iter()
                     .filter(|row| row.0 == job.id)
-                    .map(|row| (row.1.clone(), row.2, row.3))
+                    .map(|row| (row.1.clone(), row.2, row.3, row.4))
                     .collect();
                 job_view(job, &count_states(&per_job))
             })
@@ -1123,11 +1601,12 @@ impl JobService for GrpcJobService {
         let offset = req.offset.max(0);
         let limit = req.limit.clamp(1, 100);
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(i32, String, String, i64, i64, String, i32, String, i64)> =
+        let rows: Vec<(i32, String, String, i64, i64, String, i32, String, i64, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(job_items_query(
                 "i.job_id = $1 AND j.owner = $2",
                 "SELECT item_index, task_id, state, per_item_max_cpt, billed_cpt,
-                        left(output, $4), octet_length(output), status_message, octet_length(input_json)::bigint
+                        left(output, $4), octet_length(output), status_message, octet_length(input_json)::bigint,
+                        node_id
                  FROM safe_items
                  ORDER BY item_index
                  OFFSET $3 LIMIT $5",
@@ -1153,6 +1632,7 @@ impl JobService for GrpcJobService {
                     output_bytes,
                     message,
                     input_bytes,
+                    node_id,
                 )| {
                     let output_bytes = i64::from(output_bytes);
                     JobItemView {
@@ -1166,6 +1646,7 @@ impl JobService for GrpcJobService {
                         output_bytes,
                         status_message: message,
                         input_bytes,
+                        node_id,
                     }
                 },
             )
@@ -1253,6 +1734,7 @@ mod tests {
             storage_gb: 0,
             host_count: 0,
             reduce_source: String::new(),
+            nodes: Vec::new(),
         }
     }
 
@@ -1334,11 +1816,11 @@ mod tests {
     #[test]
     fn counts_separate_spend_from_reservations() {
         let rows = vec![
-            ("completed".to_string(), 2, 16),
-            ("failed".to_string(), 1, 4),
-            ("submitted".to_string(), 3, 0),
-            ("refused".to_string(), 1, 0),
-            ("pending".to_string(), 5, 0),
+            ("completed".to_string(), 2, 16, 0),
+            ("failed".to_string(), 1, 4, 0),
+            ("submitted".to_string(), 3, 0, 0),
+            ("refused".to_string(), 1, 0, 0),
+            ("pending".to_string(), 5, 0, 0),
         ];
         let counts = count_states(&rows);
         assert_eq!(counts.spent, 20);
@@ -1450,6 +1932,7 @@ mod db_tests {
             storage_gb: 0,
             host_count: 0,
             reduce_source: String::new(),
+            nodes: Vec::new(),
         }
     }
 
@@ -1530,7 +2013,14 @@ mod db_tests {
         .fetch_one(&state.scheduler.database().pool)
         .await
         .unwrap();
-        let mut upload = build_upload(&job, &task_id, &input, 0);
+        let mut upload = build_upload(
+            &job,
+            &task_id,
+            &input,
+            0,
+            NodeProgram::default(),
+            job.per_item_max_cpt,
+        );
         upload.token = token.into();
         match mismatch {
             "source" => upload.task_source = "return 987654321;".into(),
@@ -1822,6 +2312,438 @@ mod db_tests {
         assert_eq!(job.spent_cpt, 16);
         assert_eq!(job.refused, 1);
         assert!(!job.finished_at.is_empty());
+        fixture.cleanup().await.ok();
+    }
+
+    fn node(id: &str, depends_on: &[&str], cap: i64) -> hivemind_proto::JobNode {
+        hivemind_proto::JobNode {
+            node_id: id.into(),
+            source: format!("return \"{id}\";"),
+            input: String::new(),
+            depends_on: depends_on
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            max_cpt: cap,
+            ..Default::default()
+        }
+    }
+
+    fn pipeline_request(token: &str, nodes: Vec<hivemind_proto::JobNode>) -> CreateJobRequest {
+        CreateJobRequest {
+            source: String::new(),
+            inputs: Vec::new(),
+            nodes,
+            ..create_request(token, &[], 0, 0)
+        }
+    }
+
+    #[test]
+    fn a_pipeline_is_ordered_by_its_dependencies_and_refuses_bad_graphs() {
+        let request = pipeline_request(
+            "t",
+            vec![
+                node("merge", &["a", "b"], 30),
+                node("a", &[], 10),
+                node("b", &["a"], 20),
+            ],
+        );
+        let (job, order) = validate_new_pipeline(&request, 3, 7).unwrap();
+        assert_eq!(order, vec![1, 2, 0]);
+        assert_eq!(job.job_max_cpt, 60);
+        for bad in [
+            vec![node("a", &["b"], 1), node("b", &["a"], 1)],
+            vec![node("a", &["a"], 1)],
+            vec![node("a", &["x"], 1)],
+            vec![node("a", &[], 1), node("a", &[], 1)],
+            vec![node("a b", &[], 1)],
+            vec![node("a", &[], 0)],
+            vec![],
+        ] {
+            assert!(validate_new_pipeline(&pipeline_request("t", bad), 3, 7).is_err());
+        }
+        let mut mixed = pipeline_request("t", vec![node("a", &[], 1)]);
+        mixed.inputs = vec!["1".into()];
+        assert!(validate_new_pipeline(&mixed, 3, 7).is_err());
+    }
+
+    #[tokio::test]
+    async fn manifest_nodes_get_their_own_identifiers_and_their_dependency_outputs() {
+        let Some((state, fixture)) = fixture("job_pipeline_manifests").await else {
+            return;
+        };
+        let token = account(&state, "job-manifest", 100_000).await;
+        let service = GrpcJobService::new(state.clone());
+        let general = crate::grpc::tests::valid_general_compute_request();
+        let gpu = crate::grpc::tests::valid_managed_gpu_request("template");
+        let mut first = node("first", &[], 50);
+        first.source = String::new();
+        first.runtime = pipeline_nodes::GENERAL_COMPUTE.into();
+        first.general_compute_manifest_json = serde_json::to_vec(&general).unwrap();
+        let mut second = node("second", &["first"], 1_000);
+        second.source = String::new();
+        second.runtime = general_compute_runtime::managed_gpu::MANAGED_GPU_RUNTIME_VERSION.into();
+        second.managed_gpu_manifest_json = serde_json::to_vec(&gpu).unwrap();
+        let mut third = node("third", &["first"], 50);
+        third.source = String::new();
+        third.runtime = pipeline_nodes::GENERAL_COMPUTE.into();
+        third.general_compute_manifest_json = serde_json::to_vec(&general).unwrap();
+
+        let created = service
+            .create_job(Request::new(pipeline_request(
+                &token,
+                vec![first, second, third],
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.success, "{}", created.status_message);
+        tick(&state, &created.job_id).await;
+        let now = items(&service, &token, &created.job_id).await;
+        assert_eq!(
+            states(&now),
+            vec!["submitted", "waiting", "waiting"],
+            "{}",
+            now[0].status_message
+        );
+        finish_task(&state, &now[0].task_id, "COMPLETED", "{\"n\":7}", 5).await;
+        tick(&state, &created.job_id).await;
+        let now = items(&service, &token, &created.job_id).await;
+        assert_eq!(
+            states(&now),
+            vec!["completed", "submitted", "submitted"],
+            "{} / {}",
+            now[1].status_message,
+            now[2].status_message
+        );
+
+        let pool = state.scheduler.database().pool.clone();
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT managed_gpu_manifest_json FROM tasks WHERE task_id = $1")
+                .bind(&now[1].task_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let sent: general_compute_runtime::managed_gpu::ManagedGpuRequest =
+            serde_json::from_slice(&stored).unwrap();
+        assert_eq!(sent.execution_id, now[1].task_id);
+        assert_eq!(sent.request_digest, sent.canonical_request_digest());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent.input_json).unwrap(),
+            serde_json::json!({ "input": {}, "deps": { "first": { "n": 7 } } })
+        );
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT general_compute_manifest_json FROM tasks WHERE task_id = $1",
+        )
+        .bind(&now[2].task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let sent: general_compute_runtime::GeneralComputeRequest =
+            serde_json::from_slice(&stored).unwrap();
+        let deps = sent.input_artifacts.last().unwrap();
+        assert_eq!(deps.artifact_id, pipeline_nodes::DEPS_ARTIFACT_ID);
+        assert_eq!(
+            deps.inline_bytes.as_deref(),
+            Some(br#"{"first":{"n":7}}"#.as_slice())
+        );
+
+        finish_task(&state, &now[1].task_id, "COMPLETED", "1", 5).await;
+        finish_task(&state, &now[2].task_id, "COMPLETED", "2", 5).await;
+        tick(&state, &created.job_id).await;
+        let done = job_view(&service, &token, &created.job_id).await;
+        assert_eq!((done.state.as_str(), done.completed), ("completed", 3));
+        // Finished jobs keep no manifest, and the items stay bound to their tasks.
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM job_items
+             WHERE node_template IS NOT NULL OR node_manifest IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 0);
+        let after = items(&service, &token, &created.job_id).await;
+        assert_eq!(after[2].output_preview, "2");
+        fixture.cleanup().await.ok();
+    }
+
+    /// Certifies the task with two Workers that both saved `saved` under `name`.
+    async fn certify_saved(state: &NodepoolState, task_id: &str, name: &str, saved: &[u8]) {
+        use prost::Message;
+        let pool = &state.scheduler.database().pool;
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let result = hivemind_proto::ManagedConsensusResult {
+            output_artifacts: vec![hivemind_proto::OutputArtifactClaim {
+                name: name.into(),
+                sha256: general_compute_runtime::sha256_digest(saved),
+                size_bytes: saved.len() as u64,
+                shard_sha256: Vec::new(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let attempt: Uuid = sqlx::query_scalar(
+            "INSERT INTO managed_consensus_attempts
+                 (task_id, execution_id, round_id, request_digest, replica_count, quorum, deadline)
+             VALUES ($1, 'e', 'r', $2, 3, 2, NOW()) RETURNING id",
+        )
+        .bind(task_id)
+        .bind(digest("a"))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        for n in 1..=2 {
+            sqlx::query(
+                "INSERT INTO managed_consensus_replicas
+                     (task_id, attempt_id, replica_id, worker_id, execution_id, worker_attempt_id,
+                      request_digest, state, success, result_json)
+                 VALUES ($1, $2, 'replica-' || $3, 'holder-' || $3, 'e', 'w-' || $3, $4,
+                         'reported', true, $5)",
+            )
+            .bind(task_id)
+            .bind(attempt)
+            .bind(n.to_string())
+            .bind(digest("a"))
+            .bind(&result)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO managed_consensus_certificates
+                 (task_id, attempt_id, execution_id, round_id, protocol_version, request_digest,
+                  result_digest, output_bytes, quorum, matching_votes, participant_worker_ids,
+                  participant_replica_ids, certificate_digest)
+             VALUES ($1, $2, 'e', 'r', 1, $3, $3, 1, 2, 2, $4, $5, $6)",
+        )
+        .bind(task_id)
+        .bind(attempt)
+        .bind(digest("a"))
+        .bind(serde_json::json!(["holder-1", "holder-2"]))
+        .bind(serde_json::json!(["replica-1", "replica-2"]))
+        .bind(general_compute_runtime::sha256_digest(task_id.as_bytes()))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_saved_tensor_reaches_the_next_node_and_is_deleted_here() {
+        let Some((state, fixture)) = fixture("job_pipeline_files").await else {
+            return;
+        };
+        let pool = state.scheduler.database().pool.clone();
+        let token = account(&state, "job-files", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let mut root = node("a", &[], 10);
+        root.input = "null".into();
+        let created = service
+            .create_job(Request::new(pipeline_request(
+                &token,
+                vec![root, node("b", &["a"], 10), node("c", &["a"], 10)],
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.success, "{}", created.status_message);
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        // Larger than one chunk, so the pieces are checked too.
+        let saved = vec![7u8; general_compute_runtime::hcode_artifacts::CHUNK_BYTES + 3];
+        certify_saved(&state, &first[0].task_id, "weights", &saved).await;
+        finish_task(&state, &first[0].task_id, "COMPLETED", "1", 5).await;
+
+        // Until a holder sends the file, the dependents wait.
+        tick(&state, &created.job_id).await;
+        let waiting = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&waiting), vec!["completed", "waiting", "waiting"]);
+        assert!(pipeline_files::wanted_from(&pool, "stranger")
+            .await
+            .unwrap()
+            .is_empty());
+        let wanted = pipeline_files::wanted_from(&pool, "holder-2")
+            .await
+            .unwrap();
+        assert_eq!(wanted.len(), 1);
+        let id = wanted[0].id;
+
+        // Only a holder may send it, and only the certified bytes.
+        let receive = |worker: &'static str, bytes: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                pipeline_files::receive(&pool, worker, id, &bytes)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(receive("stranger", saved.clone()).await, Some(false));
+        assert_eq!(receive("holder-1", b"other".to_vec()).await, Some(false));
+        tick(&state, &created.job_id).await;
+        assert_eq!(
+            states(&items(&service, &token, &created.job_id).await),
+            vec!["completed", "waiting", "waiting"]
+        );
+        assert_eq!(receive("holder-1", saved.clone()).await, Some(true));
+        assert!(pipeline_files::wanted_from(&pool, "holder-2")
+            .await
+            .unwrap()
+            .is_empty());
+
+        tick(&state, &created.job_id).await;
+        let now = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&now), vec!["completed", "submitted", "submitted"]);
+        for item in &now[1..] {
+            let input: String =
+                sqlx::query_scalar("SELECT torrent_source FROM tasks WHERE task_id = $1")
+                    .bind(&item.task_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let envelope = general_compute_runtime::hcode_artifacts::parse_input(&input)
+                .unwrap()
+                .expect("a tensor input");
+            assert_eq!(envelope.artifacts[0].artifact_id, "a.weights");
+            assert_eq!(
+                envelope.input,
+                serde_json::json!({ "input": null, "deps": { "a": 1 } })
+            );
+            let staged: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT content FROM general_compute_artifact_chunks
+                 WHERE task_id = $1 AND artifact_id = 'a.weights' ORDER BY offset_bytes",
+            )
+            .bind(&item.task_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(staged.concat(), saved);
+        }
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM pipeline_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 0, "every dependent has the file");
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_node_is_refused_when_no_holder_sends_its_file() {
+        let Some((state, fixture)) = fixture("job_pipeline_file_lost").await else {
+            return;
+        };
+        let pool = state.scheduler.database().pool.clone();
+        let token = account(&state, "job-lost-file", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let created = service
+            .create_job(Request::new(pipeline_request(
+                &token,
+                vec![node("a", &[], 10), node("b", &["a"], 10)],
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        certify_saved(&state, &first[0].task_id, "weights", b"gone").await;
+        finish_task(&state, &first[0].task_id, "COMPLETED", "1", 5).await;
+        tick(&state, &created.job_id).await;
+        sqlx::query("UPDATE pipeline_files SET created_at = NOW() - INTERVAL '1 day'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&state, &created.job_id).await;
+        let now = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&now), vec!["completed", "refused"]);
+        assert!(now[1].status_message.contains("a.weights"));
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_pipeline_runs_each_node_after_its_dependencies_with_their_outputs() {
+        let Some((state, fixture)) = fixture("job_pipeline").await else {
+            return;
+        };
+        let token = account(&state, "job-dag", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let mut root = node("a", &[], 10);
+        root.input = "{\"n\":1}".into();
+        let created = service
+            .create_job(Request::new(pipeline_request(
+                &token,
+                vec![node("c", &["a", "b"], 30), root, node("b", &["a"], 20)],
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.success, "{}", created.status_message);
+        assert_eq!((created.item_count, created.job_max_cpt), (3, 60));
+
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&first), vec!["submitted", "waiting", "waiting"]);
+        assert_eq!(
+            first.iter().map(|i| i.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(
+            job_view(&service, &token, &created.job_id)
+                .await
+                .reserved_cpt,
+            10
+        );
+
+        finish_task(&state, &first[0].task_id, "COMPLETED", "5", 8).await;
+        tick(&state, &created.job_id).await;
+        let second = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&second), vec!["completed", "submitted", "waiting"]);
+        finish_task(&state, &second[1].task_id, "COMPLETED", "7", 8).await;
+        tick(&state, &created.job_id).await;
+        let third = items(&service, &token, &created.job_id).await;
+        assert_eq!(states(&third), vec!["completed", "completed", "submitted"]);
+        let (input, max_cpt): (String, i64) =
+            sqlx::query_as("SELECT torrent_source, max_cpt FROM tasks WHERE task_id = $1")
+                .bind(&third[2].task_id)
+                .fetch_one(&state.scheduler.database().pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            serde_json::json!({"input": null, "deps": {"a": 5, "b": 7}})
+        );
+        assert_eq!(max_cpt, 30);
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_node_cancels_everything_that_depends_on_it() {
+        let Some((state, fixture)) = fixture("job_pipeline_fail").await else {
+            return;
+        };
+        let token = account(&state, "job-dag-fail", 1000).await;
+        let service = GrpcJobService::new(state.clone());
+        let created = service
+            .create_job(Request::new(pipeline_request(
+                &token,
+                vec![
+                    node("a", &[], 10),
+                    node("b", &["a"], 10),
+                    node("c", &["b"], 10),
+                ],
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        tick(&state, &created.job_id).await;
+        let first = items(&service, &token, &created.job_id).await;
+        finish_task(&state, &first[0].task_id, "FAILED", "", 0).await;
+        tick(&state, &created.job_id).await;
+        assert_eq!(
+            states(&items(&service, &token, &created.job_id).await),
+            vec!["failed", "cancelled", "cancelled"]
+        );
+        assert_eq!(
+            job_view(&service, &token, &created.job_id).await.state,
+            "completed"
+        );
         fixture.cleanup().await.ok();
     }
 

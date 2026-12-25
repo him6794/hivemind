@@ -53,12 +53,12 @@ pub fn unusable_reason(
     }
     match accelerator_for(backend, inventory) {
         Some(_) => None,
-        None => Some("no matching accelerator with enough memory was found".to_owned()),
+        None => Some("no matching accelerator with enough free memory was found".to_owned()),
     }
 }
 
 /// The accelerator class the backend will run on, when the operator allows accelerators and the host has
-/// one of the backend's classes with enough memory. The first listed class wins.
+/// one of the backend's classes with enough free memory. The first listed class wins.
 #[must_use]
 pub fn accelerator_for(
     backend: &BackendEntry,
@@ -70,7 +70,7 @@ pub fn accelerator_for(
         .filter(|class| **class != DeviceClass::Cpu)
         .find(|class| {
             inventory.accelerator(**class).is_some_and(|accelerator| {
-                accelerator.memory_total_bytes >= backend.requires.min_accelerator_bytes
+                accelerator.memory_free_bytes >= backend.requires.min_accelerator_bytes
             })
         })
         .copied()
@@ -362,7 +362,8 @@ mod tests {
     fn an_accelerator_with_too_little_memory_does_not_count() {
         let catalog = library();
         let mut host = nvidia_host();
-        host.accelerators[0].memory_total_bytes = 2 * GIB;
+        // The card is large enough, but other programs hold most of it.
+        host.accelerators[0].memory_free_bytes = 2 * GIB;
         let picked = candidate_backends(&catalog, &host, GpuMode::Auto, &BackendChoice::Auto)
             .expect("usable backends");
         let ids: Vec<&str> = picked.iter().map(|b| b.backend_id.as_str()).collect();

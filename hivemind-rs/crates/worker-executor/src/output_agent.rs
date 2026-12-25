@@ -21,6 +21,26 @@ use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// After a task saved a tensor, the next pipeline node may be waiting for it, so polls come this often...
+const BUSY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// ...for this long. The other replicas and the consensus round finish in the meantime.
+const BUSY_WINDOW: Duration = Duration::from_secs(120);
+
+static LAST_SAVED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Tells the agent that a task on this Worker saved a tensor.
+pub fn note_saved_output() {
+    *LAST_SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+}
+
+fn saved_recently() -> bool {
+    LAST_SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < BUSY_WINDOW)
+}
 /// A computed output waits this long to be placed, as long as Nodepool retries.
 const SEALED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A day past the longest retention, in case a delete job never arrives.
@@ -99,8 +119,13 @@ impl ShardStore {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        // A retry overwrites the file in place, so its current size is not extra use.
+        let replaced = std::fs::metadata(path).map_or(0, |m| m.len());
         ensure!(
-            self.used_bytes().saturating_add(bytes.len() as u64) <= self.capacity_bytes,
+            self.used_bytes()
+                .saturating_sub(replaced)
+                .saturating_add(bytes.len() as u64)
+                <= self.capacity_bytes,
             "sealed output storage is full"
         );
         let temporary = path.with_extension("tmp");
@@ -236,6 +261,13 @@ async fn run_job(
             }
             client.confirm(confirm(true)).await?;
         }
+        "handover" => {
+            // The next node of a pipeline reads this tensor.
+            let bytes = crate::hcode_cache::shared_output_store_from_env()
+                .and_then(|store| store.get(&job.sha256, u64::try_from(job.size_bytes).ok()?))
+                .context("the saved tensor is no longer here")?;
+            client.put_shard(put(0, bytes)).await?;
+        }
         other => anyhow::bail!("unknown storage job {other}"),
     }
     Ok(())
@@ -278,10 +310,17 @@ pub fn start_output_agent(
         return;
     };
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
+        let mut tick = tokio::time::interval(BUSY_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut polled: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
-                _ = tick.tick() => {}
+                _ = tick.tick() => {
+                    if !saved_recently() && polled.is_some_and(|at| at.elapsed() < POLL_INTERVAL) {
+                        continue;
+                    }
+                    polled = Some(std::time::Instant::now());
+                }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() { break; }
                     continue;
@@ -296,8 +335,8 @@ pub fn start_output_agent(
             let poll = async {
                 let mut client = OutputStorageServiceClient::connect(endpoint)
                     .await?
-                    .max_decoding_message_size(8 * 1024 * 1024)
-                    .max_encoding_message_size(8 * 1024 * 1024);
+                    .max_decoding_message_size(hivemind_proto::OUTPUT_STORAGE_MESSAGE_MAX_BYTES)
+                    .max_encoding_message_size(hivemind_proto::OUTPUT_STORAGE_MESSAGE_MAX_BYTES);
                 run_once(&mut client, &token.current(), &worker_id, &store).await
             };
             match tokio::time::timeout(Duration::from_secs(60), poll).await {
@@ -312,6 +351,16 @@ pub fn start_output_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewriting_a_stored_file_does_not_count_it_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShardStore::open(dir.path(), 100).unwrap();
+        let path = dir.path().join("sealed").join("a".repeat(64));
+        store.write(&path, &[1; 80]).unwrap();
+        store.write(&path, &[2; 80]).unwrap();
+        assert!(store.write(&path.with_file_name("b"), &[3; 80]).is_err());
+    }
 
     #[test]
     fn sealed_claims_keep_only_ciphertext_and_replicas_agree() {

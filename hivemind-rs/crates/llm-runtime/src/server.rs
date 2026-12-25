@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 
 use crate::isolation::{
     build_oci_spec, verify_no_symlink, IsolationPolicy, OciSandboxConfig, SandboxMounts,
-    CONTAINER_API_KEY_FILE, CONTAINER_MODEL_FILE, CONTAINER_RUNTIME_DIR,
+    CONTAINER_API_KEY_FILE, CONTAINER_MODEL_FILE, CONTAINER_RUNTIME_DIR, CONTAINER_SOCKET_DIR,
 };
 
 /// Largest prompt accepted, in UTF-8 bytes.
@@ -324,7 +324,10 @@ impl ServerConfig {
                         self.context_size,
                         max_ctx,
                         budget,
-                        summary.kv_bytes_per_token(),
+                        // Every slot holds a full window, so the KV cache grows with the slots.
+                        summary
+                            .kv_bytes_per_token()
+                            .saturating_mul(u64::from(self.parallel_slots)),
                     )?;
                     Ok((plan.gpu_layers, plan.effective_context_size))
                 } else if self.gpu_backend == GpuBackend::Cpu
@@ -468,13 +471,13 @@ struct RawTimings {
 /// kills the server when the job closes. The operating system closes the job when the
 /// process exits, even when the process is killed and runs no destructors.
 #[cfg(windows)]
-type ProcessGuard = Option<KillOnCloseJob>;
+pub(crate) type ProcessGuard = Option<KillOnCloseJob>;
 
 #[cfg(not(windows))]
-type ProcessGuard = ();
+pub(crate) type ProcessGuard = ();
 
 #[cfg(windows)]
-fn bind_process_to_parent(child: &Child) -> Result<ProcessGuard, RuntimeError> {
+pub(crate) fn bind_process_to_parent(child: &Child) -> Result<ProcessGuard, RuntimeError> {
     let Some(process) = child.raw_handle() else {
         return Err(RuntimeError::Startup(
             "model server has no process handle to bind".to_owned(),
@@ -490,13 +493,13 @@ fn bind_process_to_parent(child: &Child) -> Result<ProcessGuard, RuntimeError> {
 }
 
 #[cfg(not(windows))]
-fn bind_process_to_parent(_child: &Child) -> Result<ProcessGuard, RuntimeError> {
+pub(crate) fn bind_process_to_parent(_child: &Child) -> Result<ProcessGuard, RuntimeError> {
     Ok(())
 }
 
 /// A job object configured to terminate its processes when the last handle closes.
 #[cfg(windows)]
-struct KillOnCloseJob {
+pub(crate) struct KillOnCloseJob {
     // Stored as an integer so the running server stays `Send` and `Sync`.
     handle: usize,
 }
@@ -558,14 +561,11 @@ impl Drop for KillOnCloseJob {
 #[cfg(windows)]
 const SANDBOX_BRIDGE_FILE: &str = "llm-sandbox-bridge.exe";
 /// The lowest memory limit the sandbox job gets. It is a safety net: the memory plan sizes the context.
-#[cfg(windows)]
-const SANDBOX_MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(crate) const SANDBOX_MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// The proxy task of a sandboxed server. Dropping it stops the proxy.
-#[cfg(windows)]
 struct MuxTask(tokio::task::JoinHandle<std::io::Result<()>>);
 
-#[cfg(windows)]
 impl Drop for MuxTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -705,6 +705,7 @@ pub struct LlamaServer {
     api_key: String,
     _api_key_file: Option<ApiKeyFile>,
     _oci_bundle_dir: Option<tempfile::TempDir>,
+    _proxy: Option<MuxTask>,
     _process_guard: ProcessGuard,
     gpu_layers: u32,
     effective_context_size: u32,
@@ -726,7 +727,10 @@ impl LlamaServer {
             return Self::start_in_appcontainer(config).await;
         }
         let oci_config = match backend {
-            crate::isolation::ExecutionBackend::Oci(oci) => Some(*oci),
+            crate::isolation::ExecutionBackend::Oci(oci) => {
+                let model_bytes = std::fs::metadata(&config.model).map_or(0, |file| file.len());
+                Some(oci.sized_for(model_bytes, config.threads))
+            }
             _ => None,
         };
         let (gpu_layers, effective_context_size) = config.resolve_launch_plan()?;
@@ -791,6 +795,15 @@ impl LlamaServer {
             .build()
             .map_err(|err| RuntimeError::Startup(err.to_string()))?;
 
+        // The container has no network, so its server listens on a socket file that is forwarded here.
+        let (port, proxy) = match &oci_bundle_dir {
+            Some(bundle) => {
+                let (port, proxy) = forward_to_socket(oci_socket(bundle.path())).await?;
+                (port, Some(proxy))
+            }
+            None => (port, None),
+        };
+
         let mut server = Self {
             child: Some(child),
             port,
@@ -798,6 +811,7 @@ impl LlamaServer {
             api_key,
             _api_key_file: Some(api_key_file),
             _oci_bundle_dir: oci_bundle_dir,
+            _proxy: proxy,
             _process_guard: process_guard,
             gpu_layers,
             effective_context_size,
@@ -905,6 +919,7 @@ impl LlamaServer {
             api_key,
             _api_key_file: Some(api_key_file),
             _oci_bundle_dir: None,
+            _proxy: None,
             _process_guard: None,
             gpu_layers,
             effective_context_size,
@@ -947,6 +962,7 @@ impl LlamaServer {
             api_key,
             _api_key_file: None,
             _oci_bundle_dir: None,
+            _proxy: None,
             _process_guard: ProcessGuard::default(),
             gpu_layers: 0,
             effective_context_size: 2048,
@@ -1193,16 +1209,80 @@ fn prepare_oci_command(
         config.parallel_slots,
     ));
 
+    // A `--host` that ends in `.sock` is a Unix socket to llama-server.
+    let host = container_args
+        .iter()
+        .position(|arg| arg == "--host")
+        .and_then(|flag| container_args.get_mut(flag + 1))
+        .ok_or(RuntimeError::InvalidConfig("the server has no --host"))?;
+    *host = format!("{CONTAINER_SOCKET_DIR}/{SOCKET_FILE}");
+
+    let bundle_dir = tempfile::tempdir()?;
+    let socket_dir = bundle_dir.path().join(SOCKET_DIR);
+    std::fs::create_dir(&socket_dir)?;
     let mounts = SandboxMounts {
         runtime_dir: runtime_dir.to_path_buf(),
         model_file: config.model.clone(),
         api_key_file: api_key_file.to_path_buf(),
+        socket_dir,
     };
     let spec = build_oci_spec(sandbox, &mounts, &container_args)?;
-    let bundle_dir = tempfile::tempdir()?;
+    let command = oci_run_command(sandbox, &spec, bundle_dir.path())?;
+    Ok((command, Some(bundle_dir)))
+}
+
+/// The command that runs `spec`, and the bundle folder it needs while it runs.
+/// Where a container's server socket is on the host, below its bundle.
+const SOCKET_DIR: &str = "socket";
+const SOCKET_FILE: &str = "server.sock";
+
+fn oci_socket(bundle: &Path) -> PathBuf {
+    bundle.join(SOCKET_DIR).join(SOCKET_FILE)
+}
+
+/// Forwards a loopback port to a server's Unix socket. The server still asks every request for its key.
+#[cfg(unix)]
+async fn forward_to_socket(socket: PathBuf) -> Result<(u16, MuxTask), RuntimeError> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let _ = client.set_nodelay(true);
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                // Until the server listens the connection just closes, which reads as "not ready".
+                if let Ok(mut server) = tokio::net::UnixStream::connect(&socket).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    Ok((port, MuxTask(task)))
+}
+
+#[cfg(not(unix))]
+async fn forward_to_socket(_socket: PathBuf) -> Result<(u16, MuxTask), RuntimeError> {
+    Err(RuntimeError::IsolationUnavailable(
+        "container sockets exist only on Linux",
+    ))
+}
+
+/// Writes the bundle for `spec` into `bundle` and returns the command that runs it.
+pub(crate) fn oci_run_command(
+    sandbox: &OciSandboxConfig,
+    spec: &serde_json::Value,
+    bundle: &Path,
+) -> Result<Command, RuntimeError> {
+    if sandbox.rootfs_dir.is_none() {
+        std::fs::create_dir_all(bundle.join(crate::isolation::BUNDLE_ROOTFS))?;
+    }
     let spec_bytes =
-        serde_json::to_vec_pretty(&spec).map_err(|err| RuntimeError::Startup(err.to_string()))?;
-    std::fs::write(bundle_dir.path().join("config.json"), spec_bytes)?;
+        serde_json::to_vec_pretty(spec).map_err(|err| RuntimeError::Startup(err.to_string()))?;
+    std::fs::write(bundle.join("config.json"), spec_bytes)?;
 
     let mut id_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut id_bytes);
@@ -1211,9 +1291,9 @@ fn prepare_oci_command(
     let mut cmd = Command::new(&sandbox.runtime_binary);
     cmd.arg("run")
         .arg("--bundle")
-        .arg(bundle_dir.path())
+        .arg(bundle)
         .arg(&container_id);
-    Ok((cmd, Some(bundle_dir)))
+    Ok(cmd)
 }
 
 /// Parses one `data: ...` SSE line from `llama-server`.
@@ -1466,7 +1546,7 @@ async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, Runtime
     Ok(body)
 }
 
-fn spawn_drain<R>(mut reader: R, tail: Arc<Mutex<VecDeque<u8>>>)
+pub(crate) fn spawn_drain<R>(mut reader: R, tail: Arc<Mutex<VecDeque<u8>>>)
 where
     R: AsyncReadExt + Unpin + Send + 'static,
 {

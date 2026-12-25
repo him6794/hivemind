@@ -156,8 +156,13 @@ pub fn probe_local_hardware(
     let mut sys = System::new();
     sys.refresh_memory();
 
-    let total_ram_mb = sys.total_memory() / (1024 * 1024);
-    let available_ram_mb = sys.available_memory() / (1024 * 1024);
+    let (mut total, mut available) = (sys.total_memory(), sys.available_memory());
+    if let Some(limit) = crate::memory_limit::current() {
+        total = total.min(limit.limit_bytes);
+        available = available.min(limit.free_bytes());
+    }
+    let total_ram_mb = total / (1024 * 1024);
+    let available_ram_mb = available / (1024 * 1024);
 
     #[allow(unused_mut)]
     let mut npus = detected_npus;

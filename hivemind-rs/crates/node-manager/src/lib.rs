@@ -8,8 +8,12 @@ pub mod hcode_sources;
 pub mod heartbeat;
 pub mod jobs;
 pub mod llm_control;
+pub mod llm_layers;
 pub mod outbound_session;
+pub mod pipeline_files;
+pub mod pipeline_nodes;
 pub mod service;
+pub mod spot_checks;
 pub mod worker_repository;
 
 use anyhow::Result;

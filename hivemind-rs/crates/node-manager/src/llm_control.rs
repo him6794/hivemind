@@ -9,8 +9,9 @@
 #![allow(clippy::result_large_err)]
 
 use crate::grpc::NodepoolState;
+use crate::llm_layers::{self, LayerReport, ReadyLayers};
 use hivemind_auth::worker_execution::{
-    llm_infer_task_id, WorkerExecutionSigner, WORKER_EXECUTION_ROLE,
+    llm_infer_task_id, llm_layer_task_id, WorkerExecutionSigner, WORKER_EXECUTION_ROLE,
 };
 use hivemind_llm_verifier::reputation::{NodeReputationTracker, ReputationPolicy};
 use hivemind_model_catalog::{
@@ -26,9 +27,10 @@ use hivemind_proto::{
     GetModelCatalogResponse, GetModelPeersRequest, GetModelPeersResponse,
     GetPublicNetworkStatusRequest, GetPublicNetworkStatusResponse, ListAccountDevicesRequest,
     ListAccountDevicesResponse, ListOnlineModelsRequest, ListOnlineModelsResponse, LlmInferChunk,
-    LlmInferRequest, LlmInferResponse, LlmRoutingOptions, OnlineModelInfo, PublicModelStatus,
-    PublishModelCatalogRequest, PublishModelCatalogResponse, ReportWorkerModelStatusRequest,
-    ReportWorkerModelStatusResponse, SwarmPeerInfo, UpdateDeviceMetadataRequest,
+    LlmInferRequest, LlmInferResponse, LlmLayerHop, LlmRoutingOptions, OnlineModelInfo,
+    PublicModelStatus, PublishModelCatalogRequest, PublishModelCatalogResponse,
+    ReportWorkerModelStatusRequest, ReportWorkerModelStatusResponse, SwarmPeerInfo,
+    SyncLlmLayersRequest, SyncLlmLayersResponse, UpdateDeviceMetadataRequest,
     UpdateDeviceMetadataResponse, WorkerLlmInferChunk, WorkerLlmInferRequest,
     WorkerLlmInferResponse,
 };
@@ -49,8 +51,13 @@ use tonic::{Code, Request, Response, Status};
 /// at their own request timeout, which is shorter than this.
 const WORKER_INFER_TIMEOUT: Duration = Duration::from_secs(330);
 const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// Lifetime of the token that authorizes one inference call.
 const WORKER_TOKEN_TTL_SECONDS: u64 = 120;
+/// How long a Worker may join a request whose layers are shared. A replacement can be needed late in a long answer.
+const LAYER_TOKEN_TTL_SECONDS: u64 = 3600;
+/// Workers named for one request, backups included.
+const MAX_LAYER_HOPS: usize = 64;
 /// A worker whose model status is older than this is not routed to. Workers
 /// re-report every 30 seconds.
 const MODEL_STATUS_FRESHNESS_SECONDS: i32 = 90;
@@ -338,8 +345,9 @@ pub async fn admit_llm_request_tx(
         "INSERT INTO llm_inference_requests (
             request_id, owner, model_id, worker_id, worker_owner, route_mode, trust_tier,
             execution_mode, reserved_input_tokens, reserved_output_tokens,
-            input_blocks_charged, output_blocks_charged, charged_cpt, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'admitted')",
+            input_blocks_charged, output_blocks_charged, charged_cpt, status,
+            input_cpt_per_million, output_cpt_per_million
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'admitted', $14, $15)",
     )
     .bind(request_id)
     .bind(owner)
@@ -354,6 +362,8 @@ pub async fn admit_llm_request_tx(
     .bind(admission.input_blocks() as i64)
     .bind(admission.output_blocks() as i64)
     .bind(admission.charge_cpt())
+    .bind(model.prices.input_cpt_per_million_tokens)
+    .bind(model.prices.output_cpt_per_million_tokens)
     .execute(&mut *tx)
     .await
     .map_err(|e| LlmBillingError::Database(e.to_string()))?;
@@ -377,6 +387,82 @@ pub async fn admit_llm_request_tx(
     })
 }
 
+/// The platform keeps this share of the value of the tokens a Worker served.
+const LLM_PLATFORM_FEE_BPS: i128 = 1_000;
+/// A price is CPT per million tokens, so tokens times price is in millionths of a CPT.
+const MICRO_PER_CPT: i64 = 1_000_000;
+
+/// What a provider is owed for the usage of one request, in millionths of a CPT.
+fn provider_micro_cpt(
+    input_tokens: u64,
+    output_tokens: u64,
+    input_price: i64,
+    output_price: i64,
+) -> i64 {
+    let value = i128::from(input_tokens) * i128::from(input_price.max(0))
+        + i128::from(output_tokens) * i128::from(output_price.max(0));
+    i64::try_from(value * (10_000 - LLM_PLATFORM_FEE_BPS) / 10_000).unwrap_or(i64::MAX)
+}
+
+/// Adds usage to what a provider is owed and pays every whole CPT of it into their balance.
+/// The remainder stays for later requests, so small requests are not rounded away.
+async fn pay_provider(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request_id: &str,
+    payer: &str,
+    worker_id: &str,
+    provider: &str,
+    micro: i64,
+) -> Result<i64, sqlx::Error> {
+    // A provider with no account is owed nothing and must not fail the caller's refund.
+    let exists = sqlx::query("SELECT 1 FROM users WHERE username = $1")
+        .bind(provider)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+    if !exists || micro <= 0 {
+        return Ok(0);
+    }
+    let owed: i64 = sqlx::query_scalar(
+        "INSERT INTO llm_provider_accruals (provider_user, micro_cpt) VALUES ($1, $2)
+         ON CONFLICT (provider_user) DO UPDATE
+         SET micro_cpt = llm_provider_accruals.micro_cpt + EXCLUDED.micro_cpt
+         RETURNING micro_cpt",
+    )
+    .bind(provider)
+    .bind(micro)
+    .fetch_one(&mut **tx)
+    .await?;
+    let whole = owed / MICRO_PER_CPT;
+    if whole == 0 {
+        return Ok(0);
+    }
+    sqlx::query("UPDATE llm_provider_accruals SET micro_cpt = $2 WHERE provider_user = $1")
+        .bind(provider)
+        .bind(owed % MICRO_PER_CPT)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE users SET balance = balance + $1 WHERE username = $2")
+        .bind(whole)
+        .bind(provider)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO ledger_entries (task_id, payer_user, provider_worker_id, provider_user,
+             kind, amount_cpt, currency, status, idempotency_key)
+         VALUES ($1, $2, $3, $4, 'llm_provider_credit', $5, 'CPT', 'settled', $6)",
+    )
+    .bind(request_id)
+    .bind(payer)
+    .bind(worker_id)
+    .bind(provider)
+    .bind(whole)
+    .bind(format!("llm-credit:{request_id}"))
+    .execute(&mut **tx)
+    .await?;
+    Ok(whole)
+}
+
 /// Atomically settles an admitted LLM request inside a single PostgreSQL transaction:
 /// - Idempotent/fenced via `FOR UPDATE` + status check (`admitted` -> `settled`/`failed_refunded`/`overrun_fault`).
 /// - Returns unused input & output token reservations back to `llm_block_quotas`.
@@ -388,7 +474,6 @@ pub async fn settle_llm_request_tx(
     request_id: &str,
     actual_input_tokens: u64,
     actual_output_tokens: u64,
-    worker_credit_cpt: i64,
     failure_reason: Option<&str>,
 ) -> Result<SettledLlmRequest, LlmBillingError> {
     let mut tx = pool
@@ -397,7 +482,8 @@ pub async fn settle_llm_request_tx(
         .map_err(|e| LlmBillingError::Database(e.to_string()))?;
 
     let req_row = sqlx::query(
-        "SELECT owner, model_id, worker_owner, reserved_input_tokens, reserved_output_tokens, status
+        "SELECT owner, model_id, worker_id, worker_owner, reserved_input_tokens,
+                reserved_output_tokens, status, input_cpt_per_million, output_cpt_per_million
          FROM llm_inference_requests
          WHERE request_id = $1
          FOR UPDATE",
@@ -439,23 +525,29 @@ pub async fn settle_llm_request_tx(
         u64::try_from(quota_row.get::<i64, _>("output_available_tokens")).unwrap_or(0);
 
     let overrun = actual_input_tokens > reserved_in || actual_output_tokens > reserved_out;
-    let (refund_in, refund_out, final_status, credited) = if overrun {
-        (0u64, 0u64, "overrun_fault".to_owned(), 0i64)
+    let (refund_in, refund_out, final_status) = if overrun {
+        (0u64, 0u64, "overrun_fault".to_owned())
     } else if failure_reason.is_some() && actual_output_tokens == 0 {
-        (
-            reserved_in,
-            reserved_out,
-            "failed_refunded".to_owned(),
-            0i64,
-        )
+        (reserved_in, reserved_out, "failed_refunded".to_owned())
     } else {
         (
             reserved_in - actual_input_tokens,
             reserved_out - actual_output_tokens,
             "settled".to_owned(),
-            worker_credit_cpt.max(0),
         )
     };
+    // A Worker serving its own owner earns nothing: nothing changed hands.
+    let provider_micro =
+        if final_status == "settled" && !worker_owner.is_empty() && worker_owner != owner {
+            provider_micro_cpt(
+                actual_input_tokens,
+                actual_output_tokens,
+                req_row.get("input_cpt_per_million"),
+                req_row.get("output_cpt_per_million"),
+            )
+        } else {
+            0
+        };
 
     let next_in = current_in
         .checked_add(refund_in)
@@ -477,19 +569,22 @@ pub async fn settle_llm_request_tx(
     .await
     .map_err(|e| LlmBillingError::Database(e.to_string()))?;
 
-    if credited > 0 && !worker_owner.is_empty() && worker_owner != owner {
-        sqlx::query("UPDATE users SET balance = balance + $1 WHERE username = $2")
-            .bind(credited)
-            .bind(&worker_owner)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| LlmBillingError::Database(e.to_string()))?;
-    }
+    let worker_id: String = req_row.get("worker_id");
+    let credited = pay_provider(
+        &mut tx,
+        request_id,
+        &owner,
+        &worker_id,
+        &worker_owner,
+        provider_micro,
+    )
+    .await
+    .map_err(|e| LlmBillingError::Database(e.to_string()))?;
 
     sqlx::query(
         "UPDATE llm_inference_requests
          SET actual_input_tokens = $1, actual_output_tokens = $2,
-             status = $3, status_message = $4, settled_at = NOW()
+             status = $3, status_message = $4, settled_at = NOW(), provider_micro_cpt = $6
          WHERE request_id = $5",
     )
     .bind(actual_input_tokens as i64)
@@ -497,6 +592,7 @@ pub async fn settle_llm_request_tx(
     .bind(&final_status)
     .bind(failure_reason.unwrap_or(""))
     .bind(request_id)
+    .bind(provider_micro)
     .execute(&mut *tx)
     .await
     .map_err(|e| LlmBillingError::Database(e.to_string()))?;
@@ -614,6 +710,10 @@ pub struct WorkerModelCandidate {
     pub quantization: String,
     /// The most output a request may ask for on this Worker. Zero when the Worker did not report one.
     pub max_output_tokens: u32,
+    /// The context window this Worker gives one request. Zero when the Worker did not report one.
+    pub context_size: u32,
+    /// The Worker user lets other accounts use this Worker.
+    pub accepts_public: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -686,7 +786,7 @@ pub fn rank_inference_candidates(
             return false;
         }
         let is_own = c.owner.eq_ignore_ascii_case(&criteria.requester_owner);
-        if strict_private && !is_own {
+        if !is_own && (strict_private || !c.accepts_public) {
             return false;
         }
         // No confidential-computing attestation exists yet, so no Worker can be shown to meet tier 2. Refuse the
@@ -1301,7 +1401,11 @@ impl GrpcLlmInferenceService {
     ) -> Result<(DispatchTarget, InFlightGuard), Status> {
         let deadline = Instant::now() + BUSY_WAIT;
         loop {
-            let candidates = self.load_candidates_for_model(model).await?;
+            let candidates = if criteria.route_mode == "distributed" {
+                Vec::new()
+            } else {
+                self.load_candidates_for_model(model).await?
+            };
             let policy = self.state.node_manager.worker_address_policy();
             let mut busy = 0usize;
             for (candidate, lan_direct) in rank_inference_candidates(&candidates, criteria) {
@@ -1339,10 +1443,19 @@ impl GrpcLlmInferenceService {
                             candidate,
                             lan_direct,
                             worker,
+                            hops: Vec::new(),
                         };
                         return Ok((target, slot));
                     }
                     None => busy += 1,
+                }
+            }
+            // No Worker holds the whole model, so the caller's own Workers may hold it together.
+            if busy == 0 && criteria.route_mode != "single" {
+                match self.acquire_shared(model, criteria, skip).await? {
+                    Some(Ok(taken)) => return Ok(taken),
+                    Some(Err(())) => busy += 1,
+                    None => {}
                 }
             }
             if busy == 0 {
@@ -1355,6 +1468,92 @@ impl GrpcLlmInferenceService {
             }
             tokio::time::sleep(BUSY_POLL).await;
         }
+    }
+
+    /// The caller's own Workers that share `model`, when together they hold all of it. The first element serves the
+    /// request and the hops hold the later layers. `Err` means they are there but busy.
+    async fn acquire_shared(
+        &self,
+        model: &ModelEntry,
+        criteria: &RoutingCriteria,
+        skip: &[String],
+    ) -> Result<Option<Result<(DispatchTarget, InFlightGuard), ()>>, Status> {
+        let mut workers =
+            llm_layers::ready(&self.db_pool, &criteria.requester_owner, &model.model_id)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        workers
+            .retain(|worker| shares_allowed(worker, criteria) && !skip.contains(&worker.worker_id));
+        if !llm_layers::coverage(&workers).0 {
+            return Ok(None);
+        }
+        // Backups of the same layers share the load.
+        rand::seq::SliceRandom::shuffle(workers.as_mut_slice(), &mut rand::thread_rng());
+        let policy = self.state.node_manager.worker_address_policy();
+        let mut busy = false;
+        for head in workers.iter().filter(|worker| worker.layers.start == 0) {
+            let Some(worker) = self
+                .state
+                .node_manager
+                .get_worker(&head.worker_id)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+            else {
+                continue;
+            };
+            if policy.check(&worker.ip).is_err() {
+                continue;
+            }
+            let Some(slot) =
+                self.in_flight
+                    .try_begin(&head.worker_id, &model.model_id, head.sequences)
+            else {
+                busy = true;
+                continue;
+            };
+            let target = DispatchTarget {
+                candidate: shared_candidate(model, criteria, head),
+                lan_direct: false,
+                worker,
+                hops: workers
+                    .iter()
+                    .filter(|worker| worker.layers.start > 0)
+                    .take(MAX_LAYER_HOPS)
+                    .cloned()
+                    .collect(),
+            };
+            return Ok(Some(Ok((target, slot))));
+        }
+        Ok(busy.then_some(Err(())))
+    }
+
+    /// Names and signs the Workers of a shared request, one token each.
+    fn sign_hops(
+        &self,
+        owner: &str,
+        request_id: &str,
+        model_id: &str,
+        hops: &[ReadyLayers],
+    ) -> Result<Vec<LlmLayerHop>, Status> {
+        hops.iter()
+            .map(|hop| {
+                let (start_layer, end_layer) = (hop.layers.start, hop.layers.end);
+                let task_id =
+                    llm_layer_task_id(request_id, model_id, start_layer, end_layer, &hop.endpoint);
+                Ok(LlmLayerHop {
+                    token: self.sign_for_worker(
+                        owner,
+                        &hop.worker_id,
+                        task_id,
+                        LAYER_TOKEN_TTL_SECONDS,
+                    )?,
+                    worker_id: hop.worker_id.clone(),
+                    endpoint: hop.endpoint.clone(),
+                    start_layer,
+                    end_layer,
+                })
+            })
+            .collect()
     }
 
     /// The caller's routing criteria, the model, the request id, and the clamped token limit.
@@ -1372,12 +1571,6 @@ impl GrpcLlmInferenceService {
             .map_err(|e| Status::not_found(e.to_string()))?
             .clone();
         let criteria = routing_criteria(owner, req.routing.clone().unwrap_or_default());
-        // Only single-Worker execution exists. Accepting "distributed" and running it as single would hide that.
-        if criteria.route_mode == "distributed" {
-            return Err(Status::failed_precondition(
-                "distributed execution is not available yet; use route_mode \"auto\" or \"single\"",
-            ));
-        }
         let request_id = if req.request_id.trim().is_empty() {
             format!("llm-{}", uuid::Uuid::new_v4())
         } else {
@@ -1396,11 +1589,26 @@ impl GrpcLlmInferenceService {
         worker_id: &str,
         request_id: &str,
     ) -> Result<String, Status> {
+        self.sign_for_worker(
+            owner,
+            worker_id,
+            llm_infer_task_id(request_id),
+            WORKER_TOKEN_TTL_SECONDS,
+        )
+    }
+
+    fn sign_for_worker(
+        &self,
+        owner: &str,
+        worker_id: &str,
+        task_id: String,
+        ttl_seconds: u64,
+    ) -> Result<String, Status> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| Status::internal(format!("system clock is before 1970: {e}")))?
             .as_secs();
-        let exp = usize::try_from(now + WORKER_TOKEN_TTL_SECONDS)
+        let exp = usize::try_from(now + ttl_seconds)
             .map_err(|_| Status::internal("token expiry does not fit"))?;
         let iat = usize::try_from(now).map_err(|_| Status::internal("token time does not fit"))?;
         WorkerExecutionSigner::from_pem(&self.state.worker_execution_private_key_pem)
@@ -1409,7 +1617,7 @@ impl GrpcLlmInferenceService {
                 sub: owner.to_owned(),
                 user_id: owner.to_owned(),
                 role: Some(WORKER_EXECUTION_ROLE.to_owned()),
-                task_id: Some(llm_infer_task_id(request_id)),
+                task_id: Some(task_id),
                 worker_id: Some(worker_id.to_owned()),
                 exp,
                 iat,
@@ -1421,17 +1629,21 @@ impl GrpcLlmInferenceService {
     async fn open_worker_stream(
         &self,
         owner: &str,
-        worker: &WorkerNode,
+        target: &DispatchTarget,
         request_id: &str,
         model_id: &str,
         req: &LlmInferRequest,
-        max_tokens: u32,
+        sent: &Delivered,
     ) -> Result<tonic::Streaming<WorkerLlmInferChunk>, Status> {
+        let worker = &target.worker;
+        let max_tokens = u32::try_from(sent.token_limit).unwrap_or(u32::MAX);
+        let hops = self.sign_hops(owner, request_id, model_id, &target.hops)?;
         let token = self.sign_worker_token(owner, &worker.worker_id, request_id)?;
         let connecting = Instant::now();
         let channel = connect_worker(&worker.ip).await?;
         self.record_rtt(&worker.worker_id, connecting.elapsed());
-        let call = worker_call(token, request_id, model_id, req, max_tokens);
+        let mut call = worker_call(token, request_id, model_id, req, max_tokens, hops);
+        call.resume_tokens = sent.tokens.clone();
         match tokio::time::timeout(
             WORKER_CONNECT_TIMEOUT,
             WorkerLlmServiceClient::new(channel).infer_stream(call),
@@ -1464,7 +1676,7 @@ impl GrpcLlmInferenceService {
         let mut last_error: Option<Status> = None;
         let mut first = Some(first);
         for attempt in 0..MAX_DISPATCH_ATTEMPTS {
-            let (target, _slot) = match first.take() {
+            let (mut target, mut _slot) = match first.take() {
                 Some(taken) => taken,
                 None => match self.acquire_target(&model, &criteria, &tried).await {
                     Ok(taken) => taken,
@@ -1488,7 +1700,7 @@ impl GrpcLlmInferenceService {
                 &target.candidate.owner,
                 &criteria.route_mode,
                 tier,
-                "single",
+                target.execution_mode(),
             )
             .await
             {
@@ -1498,45 +1710,84 @@ impl GrpcLlmInferenceService {
                     return;
                 }
             };
-            let template = LlmInferChunk {
+            let mut template = LlmInferChunk {
                 request_id: request_id.clone(),
                 model_id: model.model_id.clone(),
                 worker_id: target.candidate.worker_id.clone(),
                 worker_chain: vec![target.candidate.worker_id.clone()],
-                execution_mode: "single".to_owned(),
+                execution_mode: target.execution_mode().to_owned(),
                 trust_tier: tier.as_str().to_owned(),
                 data_privacy: tier.privacy_disclosure_header().to_owned(),
                 lan_direct: target.lan_direct,
                 ..Default::default()
             };
-            let started = Instant::now();
-            let end = match self
-                .open_worker_stream(
-                    &owner,
-                    &target.worker,
-                    &request_id,
-                    &model.model_id,
-                    &req,
-                    attempt_max,
-                )
-                .await
-            {
-                Ok(stream) => relay_worker_stream(stream, &template, &tx).await,
-                Err(status) => StreamEnd::FailedBeforeOutput(status),
+            let mut started = Instant::now();
+            let mut resumed = 0;
+            let mut sent = Delivered {
+                token_limit: attempt_max as usize,
+                ..Default::default()
+            };
+            let end = loop {
+                let end = match self
+                    .open_worker_stream(&owner, &target, &request_id, &model.model_id, &req, &sent)
+                    .await
+                {
+                    Ok(stream) => relay_worker_stream(stream, &template, &tx, &mut sent).await,
+                    Err(status) => sent.failed(status),
+                };
+                let StreamEnd::Broken { status, .. } = &end else {
+                    break end;
+                };
+                if target.hops.is_empty() || !sent.resumable() || tx.is_closed() {
+                    break end;
+                }
+                // The Worker with the first layers is gone. Another one goes on after the last token it sent, as the
+                // same request with the same reservation: all of these Workers belong to the caller.
+                let Some((next, slot)) = self.take_over(&model, &criteria, &tried).await else {
+                    break end;
+                };
+                tracing::warn!(
+                    %request_id,
+                    lost = %target.candidate.worker_id,
+                    next = %next.candidate.worker_id,
+                    reason = %status.message(),
+                    tokens = sent.tokens.len(),
+                    "a shared model request goes on from another Worker"
+                );
+                self.record_drop(&target.candidate.worker_id);
+                tried.push(next.candidate.worker_id.clone());
+                template.worker_id = next.candidate.worker_id.clone();
+                template.worker_chain = vec![next.candidate.worker_id.clone()];
+                started = Instant::now();
+                resumed = u32::try_from(sent.tokens.len()).unwrap_or(u32::MAX);
+                (target, _slot) = (next, slot);
             };
             match end {
                 StreamEnd::Finished {
                     prompt_tokens,
                     completion_tokens,
                     finish_reason,
+                    delivered_bytes,
+                    worker_chain,
                 } => {
-                    self.record_completion(&target.candidate, completion_tokens, started.elapsed());
+                    self.record_completion(
+                        &target.candidate,
+                        completion_tokens.saturating_sub(resumed),
+                        started.elapsed(),
+                    );
                     if let Err(status) = settle_delivered_request(
                         &self.db_pool,
                         &attempt_id,
-                        u64::from(prompt_tokens),
-                        u64::from(completion_tokens),
-                        admitted.charged_cpt,
+                        capped_count(
+                            u64::from(prompt_tokens),
+                            prompt_token_bound(&req),
+                            admitted.reserved_input_tokens,
+                        ),
+                        capped_count(
+                            u64::from(completion_tokens),
+                            delivered_bytes + SPECIAL_TOKENS,
+                            admitted.reserved_output_tokens,
+                        ),
                     )
                     .await
                     {
@@ -1555,6 +1806,7 @@ impl GrpcLlmInferenceService {
                             prompt_tokens,
                             completion_tokens,
                             charged_cpt: admitted.charged_cpt,
+                            worker_chain: target.chain(worker_chain),
                             ..template
                         }))
                         .await;
@@ -1562,6 +1814,14 @@ impl GrpcLlmInferenceService {
                 }
                 StreamEnd::FailedBeforeOutput(status) => {
                     refund_failed_request(&self.db_pool, &attempt_id, "worker_failed").await;
+                    if refused_by_smaller_window(
+                        &status,
+                        target.candidate.context_size,
+                        model.context_length,
+                    ) {
+                        last_error = Some(status);
+                        continue;
+                    }
                     if !worker_unable_to_serve(&status) {
                         let _ = tx.send(Err(status)).await;
                         return;
@@ -1569,8 +1829,15 @@ impl GrpcLlmInferenceService {
                     self.record_drop(&target.candidate.worker_id);
                     last_error = Some(status);
                 }
-                StreamEnd::Broken(status) => {
-                    settle_with_reservation(&self.db_pool, &attempt_id, &admitted).await;
+                StreamEnd::Broken { status, pieces } => {
+                    settle_interrupted(
+                        &self.db_pool,
+                        &attempt_id,
+                        &admitted,
+                        prompt_bytes(&req),
+                        pieces,
+                    )
+                    .await;
                     let _ = tx.send(Err(status)).await;
                     return;
                 }
@@ -1581,22 +1848,44 @@ impl GrpcLlmInferenceService {
         let _ = tx.send(Err(status)).await;
     }
 
+    /// Another Worker with the first layers of a shared model, for an answer that lost its first one. Waits a moment
+    /// for a busy one. `None` when there is none.
+    async fn take_over(
+        &self,
+        model: &ModelEntry,
+        criteria: &RoutingCriteria,
+        tried: &[String],
+    ) -> Option<(DispatchTarget, InFlightGuard)> {
+        let deadline = Instant::now() + BUSY_WAIT;
+        loop {
+            match self.acquire_shared(model, criteria, tried).await {
+                Ok(Some(Ok(taken))) => return Some(taken),
+                Ok(Some(Err(()))) if Instant::now() < deadline => {
+                    tokio::time::sleep(BUSY_POLL).await;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// Sends one inference call to the worker that hosts the model. The token is
     /// bound to this request and this worker, and expires quickly.
     async fn dispatch_to_worker(
         &self,
         owner: &str,
-        worker: &WorkerNode,
+        target: &DispatchTarget,
         request_id: &str,
         model_id: &str,
         req: &LlmInferRequest,
         max_tokens: u32,
     ) -> Result<WorkerLlmInferResponse, Status> {
+        let worker = &target.worker;
+        let hops = self.sign_hops(owner, request_id, model_id, &target.hops)?;
         let token = self.sign_worker_token(owner, &worker.worker_id, request_id)?;
         let connecting = Instant::now();
         let channel = connect_worker(&worker.ip).await?;
         self.record_rtt(&worker.worker_id, connecting.elapsed());
-        let call = worker_call(token, request_id, model_id, req, max_tokens);
+        let call = worker_call(token, request_id, model_id, req, max_tokens, hops);
         match tokio::time::timeout(
             WORKER_INFER_TIMEOUT,
             WorkerLlmServiceClient::new(channel).infer(call),
@@ -1640,7 +1929,8 @@ impl GrpcLlmInferenceService {
         let rows = sqlx::query(
             "SELECT wm.worker_id, wm.owner, wm.model_id, wm.state,
                     wm.hardware_type, wm.trust_tier, wm.lan_endpoint, wm.max_concurrent,
-                    wm.backend_id, wm.quantization, wm.max_output_tokens,
+                    wm.backend_id, wm.quantization, wm.max_output_tokens, wm.context_size,
+                    wm.accepts_public,
                     COALESCE(dm.tags_json, '[]') AS tags_json,
                     COALESCE(dm.paused, FALSE) AS paused
              FROM llm_worker_models wm
@@ -1709,6 +1999,8 @@ impl GrpcLlmInferenceService {
                     backend_id: r.get("backend_id"),
                     quantization: r.get("quantization"),
                     max_output_tokens,
+                    context_size: u32::try_from(r.get::<i32, _>("context_size")).unwrap_or(0),
+                    accepts_public: r.get("accepts_public"),
                 }
             })
             .collect())
@@ -1782,6 +2074,89 @@ struct DispatchTarget {
     candidate: WorkerModelCandidate,
     lan_direct: bool,
     worker: WorkerNode,
+    /// The Workers that hold the layers after this one's. Empty when it holds the whole model.
+    hops: Vec<ReadyLayers>,
+}
+
+impl DispatchTarget {
+    fn execution_mode(&self) -> &'static str {
+        if self.hops.is_empty() {
+            "single"
+        } else {
+            "distributed"
+        }
+    }
+
+    /// The Workers that computed the answer. The serving Worker's claim counts only for Workers it was given.
+    fn chain(&self, claimed: Vec<String>) -> Vec<String> {
+        std::iter::once(self.candidate.worker_id.clone())
+            .chain(
+                claimed
+                    .into_iter()
+                    .filter(|name| self.hops.iter().any(|hop| hop.worker_id == *name)),
+            )
+            .collect()
+    }
+}
+
+/// Whether `endpoint` is `IPv4:port` on the machine registered as `registered`.
+fn same_host(endpoint: &str, registered: &str) -> bool {
+    let registered = registered
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    match (
+        endpoint.parse::<std::net::SocketAddrV4>(),
+        registered.parse::<std::net::SocketAddrV4>(),
+    ) {
+        (Ok(endpoint), Ok(registered)) => endpoint.port() != 0 && endpoint.ip() == registered.ip(),
+        _ => false,
+    }
+}
+
+/// Whether the caller's choice of Workers allows this one to hold layers. The hardware of a layer Worker is not
+/// known, so a request that names one is not shared.
+fn shares_allowed(worker: &ReadyLayers, criteria: &RoutingCriteria) -> bool {
+    let named = |id: &String| *id == worker.worker_id;
+    criteria.hardware_type.is_none()
+        && criteria.requested_trust_tier != Some(TrustTier::Tier2ConfidentialTee)
+        && criteria.target_worker_id.as_ref().is_none_or(named)
+        && (criteria.target_worker_ids.is_empty() || criteria.target_worker_ids.iter().any(named))
+        && criteria
+            .device_tag
+            .as_ref()
+            .is_none_or(|tag| worker.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+}
+
+/// The first Worker of a shared model, described like one that holds the whole model.
+fn shared_candidate(
+    model: &ModelEntry,
+    criteria: &RoutingCriteria,
+    head: &ReadyLayers,
+) -> WorkerModelCandidate {
+    WorkerModelCandidate {
+        worker_id: head.worker_id.clone(),
+        owner: criteria.requester_owner.clone(),
+        model_id: model.model_id.clone(),
+        state: "loaded".to_owned(),
+        seeding_eligible: false,
+        hardware_type: String::new(),
+        trust_tier: TrustTier::Tier0Private,
+        tags: head.tags.clone(),
+        lan_endpoint: String::new(),
+        rtt_ms: DEFAULT_RTT_MS,
+        active_load: 0.0,
+        max_concurrent: head.sequences,
+        tokens_per_sec: DEFAULT_TOKENS_PER_SEC,
+        cost_cpt_per_million: model.prices.output_cpt_per_million_tokens,
+        reputation_weight: 1.0,
+        paused: false,
+        backend_id: "layer-engine".to_owned(),
+        quantization: model.quantization.clone(),
+        max_output_tokens: head.context_size.saturating_sub(1).max(1),
+        context_size: head.context_size,
+        accepts_public: false,
+    }
 }
 
 /// How one worker stream ended.
@@ -1791,11 +2166,57 @@ enum StreamEnd {
         prompt_tokens: u32,
         completion_tokens: u32,
         finish_reason: String,
+        /// Bytes of text that reached the user.
+        delivered_bytes: u64,
+        worker_chain: Vec<String>,
     },
     /// The worker failed before any text reached the user.
     FailedBeforeOutput(Status),
-    /// The stream broke after text reached the user, or the user went away.
-    Broken(Status),
+    /// The stream broke after text reached the user, or the user went away. `pieces` is how
+    /// many pieces of text reached the user.
+    Broken { status: Status, pieces: u64 },
+}
+
+/// What the user has of an answer, over every Worker that worked on it.
+#[derive(Default)]
+struct Delivered {
+    pieces: u64,
+    bytes: u64,
+    /// The generated tokens, when the Worker names them.
+    tokens: Vec<i32>,
+    /// The most tokens the answer can have. A Worker that names more is not believed.
+    token_limit: usize,
+    /// Text came without its tokens, so no other Worker can go on after it.
+    unnamed: bool,
+}
+
+impl Delivered {
+    /// The end of a stream that failed.
+    fn failed(&self, status: Status) -> StreamEnd {
+        if self.pieces > 0 {
+            StreamEnd::Broken {
+                status,
+                pieces: self.pieces,
+            }
+        } else {
+            StreamEnd::FailedBeforeOutput(status)
+        }
+    }
+
+    fn resumable(&self) -> bool {
+        !self.unnamed && !self.tokens.is_empty() && self.tokens.len() < self.token_limit
+    }
+
+    /// Notes the tokens of a chunk that is about to be shown.
+    fn note(&mut self, chunk: &WorkerLlmInferChunk) {
+        if chunk.tokens.is_empty() && !chunk.delta_content.is_empty()
+            || self.tokens.len() + chunk.tokens.len() > self.token_limit
+        {
+            self.unnamed = true;
+        } else {
+            self.tokens.extend_from_slice(&chunk.tokens);
+        }
+    }
 }
 
 /// Forwards one worker stream to the user and reports how it ended.
@@ -1803,8 +2224,8 @@ async fn relay_worker_stream(
     mut stream: tonic::Streaming<WorkerLlmInferChunk>,
     template: &LlmInferChunk,
     tx: &mpsc::Sender<Result<LlmInferChunk, Status>>,
+    sent: &mut Delivered,
 ) -> StreamEnd {
-    let mut delivered = false;
     loop {
         let next = match tokio::time::timeout(WORKER_INFER_TIMEOUT, stream.message()).await {
             Ok(result) => result,
@@ -1813,43 +2234,39 @@ async fn relay_worker_stream(
             )),
         };
         match next {
-            Ok(Some(chunk)) if chunk.done => {
-                return StreamEnd::Finished {
-                    prompt_tokens: chunk.prompt_tokens,
-                    completion_tokens: chunk.completion_tokens,
-                    finish_reason: chunk.finish_reason,
-                };
-            }
             Ok(Some(chunk)) => {
-                if chunk.delta_content.is_empty() {
-                    continue;
+                sent.note(&chunk);
+                if !chunk.delta_content.is_empty() {
+                    let length = chunk.delta_content.len() as u64;
+                    let piece = LlmInferChunk {
+                        delta_content: chunk.delta_content,
+                        ..template.clone()
+                    };
+                    if tx.send(Ok(piece)).await.is_err() {
+                        return StreamEnd::Broken {
+                            status: Status::cancelled("the client went away during the stream"),
+                            pieces: sent.pieces,
+                        };
+                    }
+                    sent.pieces += 1;
+                    sent.bytes += length;
                 }
-                let piece = LlmInferChunk {
-                    delta_content: chunk.delta_content,
-                    ..template.clone()
-                };
-                if tx.send(Ok(piece)).await.is_err() {
-                    return StreamEnd::Broken(Status::cancelled(
-                        "the client went away during the stream",
-                    ));
+                if chunk.done {
+                    return StreamEnd::Finished {
+                        prompt_tokens: chunk.prompt_tokens,
+                        completion_tokens: chunk.completion_tokens,
+                        finish_reason: chunk.finish_reason,
+                        delivered_bytes: sent.bytes,
+                        worker_chain: chunk.worker_chain,
+                    };
                 }
-                delivered = true;
             }
             Ok(None) => {
-                let status = Status::unavailable("worker ended the stream without a final chunk");
-                return if delivered {
-                    StreamEnd::Broken(status)
-                } else {
-                    StreamEnd::FailedBeforeOutput(status)
-                };
+                return sent.failed(Status::unavailable(
+                    "worker ended the stream without a final chunk",
+                ))
             }
-            Err(status) => {
-                return if delivered {
-                    StreamEnd::Broken(status)
-                } else {
-                    StreamEnd::FailedBeforeOutput(status)
-                };
-            }
+            Err(status) => return sent.failed(status),
         }
     }
 }
@@ -1866,6 +2283,12 @@ fn worker_unable_to_serve(status: &Status) -> bool {
         status.code(),
         Code::Unavailable | Code::ResourceExhausted | Code::DeadlineExceeded | Code::NotFound
     )
+}
+
+/// A refusal that may come only from this Worker's smaller window: the prompt can fit a
+/// Worker with a larger one. It is not the Worker's fault, so it does not count as a drop.
+fn refused_by_smaller_window(status: &Status, worker_window: u32, model_window: u32) -> bool {
+    status.code() == Code::InvalidArgument && worker_window > 0 && worker_window < model_window
 }
 
 /// The admission row of one attempt. The first attempt keeps the request id itself.
@@ -1931,6 +2354,11 @@ async fn connect_worker(registered: &str) -> Result<tonic::transport::Channel, S
     Endpoint::from_shared(endpoint)
         .map_err(|e| Status::internal(format!("worker address is invalid: {e}")))?
         .connect_timeout(WORKER_CONNECT_TIMEOUT)
+        // A Worker that lost power or its network closes nothing; only a missed ping shows it is gone.
+        .http2_keep_alive_interval(WORKER_KEEP_ALIVE)
+        .keep_alive_timeout(WORKER_KEEP_ALIVE)
+        // The connection counts as idle once its channel is dropped, even while an answer still streams over it.
+        .keep_alive_while_idle(true)
         .connect()
         .await
         .map_err(|e| Status::unavailable(format!("worker is unreachable: {e}")))
@@ -1942,6 +2370,7 @@ fn worker_call(
     model_id: &str,
     req: &LlmInferRequest,
     max_tokens: u32,
+    layer_hops: Vec<LlmLayerHop>,
 ) -> WorkerLlmInferRequest {
     WorkerLlmInferRequest {
         token,
@@ -1953,20 +2382,68 @@ fn worker_call(
         temperature: req.temperature,
         top_p: req.top_p,
         stop: req.stop.clone(),
+        layer_hops,
+        resume_tokens: Vec::new(),
     }
 }
 
-/// Settles an admission at its full reservation, for a stream whose usage is unknown.
-async fn settle_with_reservation(pool: &PgPool, attempt_id: &str, admitted: &AdmittedLlmRequest) {
-    if let Err(error) = settle_llm_request_tx(
-        pool,
-        attempt_id,
+/// Bytes of the text a request sends to the model.
+fn prompt_bytes(req: &LlmInferRequest) -> u64 {
+    let messages: usize = req.messages.iter().map(|m| m.content.len()).sum();
+    (messages + req.prompt.len()) as u64
+}
+
+/// Tokens a chat template may add around one message, and tokens that carry no text.
+const TEMPLATE_TOKENS: u64 = 64;
+const SPECIAL_TOKENS: u64 = 8;
+
+/// The most prompt tokens this request can be. A token is at least one byte of text.
+fn prompt_token_bound(req: &LlmInferRequest) -> u64 {
+    prompt_bytes(req) + TEMPLATE_TOKENS * (req.messages.len() as u64 + 2)
+}
+
+/// A Worker's token count is a claim. It is cut to what the text itself allows. A count above
+/// the reservation is left as it is, so that settlement faults it.
+fn capped_count(claimed: u64, bound: u64, reserved: u64) -> u64 {
+    if claimed > reserved {
+        claimed
+    } else {
+        claimed.min(bound)
+    }
+}
+
+/// What an interrupted stream is billed: the pieces the user received (each is at least one
+/// token) and an estimate of the prompt at four bytes a token. Nothing delivered costs nothing.
+fn interrupted_usage(
+    prompt_bytes: u64,
+    pieces: u64,
+    reserved_input: u64,
+    reserved_output: u64,
+) -> (u64, u64) {
+    if pieces == 0 {
+        return (0, 0);
+    }
+    (
+        prompt_bytes.div_ceil(4).min(reserved_input),
+        pieces.min(reserved_output),
+    )
+}
+
+async fn settle_interrupted(
+    pool: &PgPool,
+    attempt_id: &str,
+    admitted: &AdmittedLlmRequest,
+    prompt_bytes: u64,
+    pieces: u64,
+) {
+    let (input, output) = interrupted_usage(
+        prompt_bytes,
+        pieces,
         admitted.reserved_input_tokens,
         admitted.reserved_output_tokens,
-        admitted.charged_cpt,
-        Some("stream_interrupted"),
-    )
-    .await
+    );
+    if let Err(error) =
+        settle_llm_request_tx(pool, attempt_id, input, output, Some("stream_interrupted")).await
     {
         tracing::error!(attempt_id, %error, "could not settle an interrupted LLM stream");
     }
@@ -1993,7 +2470,7 @@ fn worker_grpc_endpoint(registered: &str) -> Result<String, Status> {
 
 /// Returns the whole reservation of a request that produced no output.
 async fn refund_failed_request(pool: &PgPool, request_id: &str, reason: &str) {
-    if let Err(error) = settle_llm_request_tx(pool, request_id, 0, 0, 0, Some(reason)).await {
+    if let Err(error) = settle_llm_request_tx(pool, request_id, 0, 0, Some(reason)).await {
         tracing::error!(request_id, %error, "could not refund a failed LLM request");
     }
 }
@@ -2013,19 +2490,10 @@ async fn settle_delivered_request(
     request_id: &str,
     prompt_tokens: u64,
     completion_tokens: u64,
-    charged_cpt: i64,
 ) -> Result<(), Status> {
     let mut attempt: u32 = 1;
     loop {
-        match settle_llm_request_tx(
-            pool,
-            request_id,
-            prompt_tokens,
-            completion_tokens,
-            charged_cpt,
-            None,
-        )
-        .await
+        match settle_llm_request_tx(pool, request_id, prompt_tokens, completion_tokens, None).await
         {
             Ok(_) => return Ok(()),
             Err(LlmBillingError::Database(error)) if attempt < SETTLE_ATTEMPTS => {
@@ -2060,7 +2528,7 @@ pub async fn reconcile_stale_admissions(
     let mut refunded = 0;
     for row in rows {
         let request_id: String = row.get("request_id");
-        match settle_llm_request_tx(pool, &request_id, 0, 0, 0, Some("expired_unsettled")).await {
+        match settle_llm_request_tx(pool, &request_id, 0, 0, Some("expired_unsettled")).await {
             Ok(_) => refunded += 1,
             // A live handler settled it between the query and this call.
             Err(LlmBillingError::AlreadySettled(..)) => {}
@@ -2679,9 +3147,20 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 .collect();
             available_hardware.sort();
             available_hardware.dedup();
+            // Shared layers serve only their own account, so another caller does not see them.
+            let shared = llm_layers::ready(&self.db_pool, &owner, &entry.model_id)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let (shared_complete, layer_replicas) = llm_layers::coverage(&shared);
+            let shared_output = shared
+                .iter()
+                .filter(|_| shared_complete)
+                .map(|worker| worker.context_size.saturating_sub(1))
+                .max();
             let max_output_tokens = eligible
                 .iter()
                 .map(|candidate| candidate.max_output_tokens)
+                .chain(shared_output)
                 .max()
                 .unwrap_or(0);
 
@@ -2693,8 +3172,8 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 input_cpt_per_million: entry.prices.input_cpt_per_million_tokens,
                 output_cpt_per_million: entry.prices.output_cpt_per_million_tokens,
                 online_single_workers: single_count,
-                distributed_layer_replicas: 0,
-                distributed_complete: single_count > 0,
+                distributed_layer_replicas: layer_replicas,
+                distributed_complete: single_count > 0 || shared_complete,
                 available_hardware,
                 available_formats: vec![entry.artifact_format.as_str().to_owned()],
                 max_output_tokens,
@@ -2730,8 +3209,8 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 worker_id, owner, model_id, state,
                 start_layer, end_layer, total_layers, rtt_ms, tokens_per_sec,
                 hardware_type, trust_tier, lan_endpoint, artifact_format, max_concurrent,
-                backend_id, quantization, max_output_tokens, context_size, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
+                backend_id, quantization, max_output_tokens, context_size, accepts_public, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
              ON CONFLICT (worker_id, model_id) DO UPDATE SET
                 state = EXCLUDED.state,
                 start_layer = EXCLUDED.start_layer,
@@ -2748,6 +3227,7 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 quantization = EXCLUDED.quantization,
                 max_output_tokens = EXCLUDED.max_output_tokens,
                 context_size = EXCLUDED.context_size,
+                accepts_public = EXCLUDED.accepts_public,
                 updated_at = NOW()",
         )
         .bind(&req.worker_id)
@@ -2776,6 +3256,7 @@ impl LlmInferenceService for GrpcLlmInferenceService {
         .bind(&req.quantization)
         .bind(i32::try_from(req.max_output_tokens).unwrap_or(i32::MAX))
         .bind(i32::try_from(req.context_size).unwrap_or(i32::MAX))
+        .bind(req.accepts_public_requests)
         .execute(&self.db_pool)
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -2783,7 +3264,77 @@ impl LlmInferenceService for GrpcLlmInferenceService {
         Ok(Response::new(ReportWorkerModelStatusResponse {
             success: true,
             status_message: "model status recorded".into(),
+            recent_demand: sqlx::query_as::<_, (String, i64)>(
+                "SELECT model_id, COUNT(*) FROM llm_inference_requests
+                 WHERE status = 'settled' AND created_at > NOW() - INTERVAL '7 days'
+                 GROUP BY model_id",
+            )
+            .fetch_all(&self.db_pool)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .into_iter()
+            .map(|(model, count)| (model, u32::try_from(count).unwrap_or(u32::MAX)))
+            .collect(),
         }))
+    }
+
+    async fn sync_llm_layers(
+        &self,
+        request: Request<SyncLlmLayersRequest>,
+    ) -> Result<Response<SyncLlmLayersResponse>, Status> {
+        let req = request.into_inner();
+        let (owner, worker) = self
+            .authenticate_enrolled_worker(&req.token, &req.worker_id)
+            .await?;
+        let database = |e: sqlx::Error| Status::internal(e.to_string());
+        if req.model_id.is_empty() {
+            llm_layers::forget(&self.db_pool, &req.worker_id)
+                .await
+                .map_err(database)?;
+            return Ok(Response::new(SyncLlmLayersResponse {
+                success: true,
+                ..Default::default()
+            }));
+        }
+        let (_, _, _, catalog) = self
+            .load_latest_catalog()
+            .await?
+            .ok_or_else(|| Status::failed_precondition("no model catalog published"))?;
+        catalog
+            .model(&req.model_id)
+            .map_err(|e| Status::not_found(e.to_string()))?;
+        let layout = req
+            .layout
+            .filter(llm_layers::layout_is_sane)
+            .ok_or_else(|| Status::invalid_argument("the layer sizes make no sense"))?;
+        // Other Workers will connect to this address, so it must be the machine Nodepool knows as this Worker.
+        if !same_host(&req.endpoint, &worker.ip) {
+            return Err(Status::invalid_argument(
+                "the layer endpoint is not at this Worker's registered address",
+            ));
+        }
+        self.state
+            .node_manager
+            .worker_address_policy()
+            .check(&req.endpoint)
+            .map_err(Status::invalid_argument)?;
+        let response = llm_layers::sync(
+            &self.db_pool,
+            &LayerReport {
+                worker_id: &req.worker_id,
+                owner: &owner,
+                model_id: &req.model_id,
+                layout,
+                free_bytes: req.free_bytes,
+                endpoint: &req.endpoint,
+                max_concurrent: req.max_concurrent,
+                ready: req.ready_start_layer..req.ready_end_layer,
+                ready_context: req.ready_context_size,
+            },
+        )
+        .await
+        .map_err(database)?;
+        Ok(Response::new(response))
     }
 
     async fn llm_infer(
@@ -2815,7 +3366,7 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 &target.candidate.owner,
                 &criteria.route_mode,
                 tier,
-                "single",
+                target.execution_mode(),
             )
             .await
             .map_err(|e| admission_status(&e))?;
@@ -2823,7 +3374,7 @@ impl LlmInferenceService for GrpcLlmInferenceService {
             match self
                 .dispatch_to_worker(
                     &owner,
-                    &target.worker,
+                    &target,
                     &request_id,
                     &model.model_id,
                     &req,
@@ -2840,9 +3391,16 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                     settle_delivered_request(
                         &self.db_pool,
                         &attempt_id,
-                        u64::from(reply.prompt_tokens),
-                        u64::from(reply.completion_tokens),
-                        admitted.charged_cpt,
+                        capped_count(
+                            u64::from(reply.prompt_tokens),
+                            prompt_token_bound(&req),
+                            admitted.reserved_input_tokens,
+                        ),
+                        capped_count(
+                            u64::from(reply.completion_tokens),
+                            reply.content.len() as u64 + SPECIAL_TOKENS,
+                            admitted.reserved_output_tokens,
+                        ),
                     )
                     .await?;
                     return Ok(Response::new(LlmInferResponse {
@@ -2856,8 +3414,8 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                         completion_tokens: reply.completion_tokens,
                         charged_cpt: admitted.charged_cpt,
                         worker_id: target.candidate.worker_id.clone(),
-                        worker_chain: vec![target.candidate.worker_id.clone()],
-                        execution_mode: "single".into(),
+                        worker_chain: target.chain(reply.worker_chain),
+                        execution_mode: target.execution_mode().into(),
                         trust_tier: tier.as_str().into(),
                         data_privacy: tier.privacy_disclosure_header().into(),
                         lan_direct: target.lan_direct,
@@ -2876,6 +3434,14 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                 }
                 Err(status) => {
                     refund_failed_request(&self.db_pool, &attempt_id, "worker_failed").await;
+                    if refused_by_smaller_window(
+                        &status,
+                        target.candidate.context_size,
+                        model.context_length,
+                    ) {
+                        last_error = Some(status);
+                        continue;
+                    }
                     if !worker_unable_to_serve(&status) {
                         return Err(status);
                     }
@@ -3158,7 +3724,34 @@ mod tests {
             backend_id: "llamacpp-cpu".into(),
             quantization: "Q4_K_M".into(),
             max_output_tokens: 4096,
+            context_size: 8192,
+            accepts_public: true,
         }
+    }
+
+    #[test]
+    fn other_accounts_reach_only_workers_that_share_publicly() {
+        let mut private = candidate(
+            "w-private",
+            "owner-b",
+            "cpu",
+            TrustTier::Tier1Public,
+            "",
+            10.0,
+            &[],
+        );
+        private.accepts_public = false;
+        let criteria = |requester: &str| RoutingCriteria {
+            requester_owner: requester.into(),
+            route_mode: "auto".into(),
+            ..Default::default()
+        };
+        let candidates = [private];
+        assert!(rank_inference_candidates(&candidates, &criteria("owner-a")).is_empty());
+        assert_eq!(
+            rank_inference_candidates(&candidates, &criteria("owner-b")).len(),
+            1
+        );
     }
 
     #[test]
@@ -3307,6 +3900,158 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_goes_on_elsewhere_only_when_every_shown_token_is_known() {
+        let chunk = |text: &str, tokens: &[i32]| WorkerLlmInferChunk {
+            delta_content: text.into(),
+            tokens: tokens.to_vec(),
+            ..Default::default()
+        };
+        let limit = |token_limit| Delivered {
+            token_limit,
+            ..Default::default()
+        };
+        let mut sent = limit(4);
+        assert!(!sent.resumable(), "nothing was generated yet");
+        // A token whose text is still held back counts too.
+        for (text, token) in [("a", 1), ("", 2), ("bc", 3)] {
+            sent.note(&chunk(text, &[token]));
+        }
+        assert_eq!(sent.tokens, [1, 2, 3]);
+        assert!(sent.resumable());
+        sent.note(&chunk("d", &[4]));
+        assert!(!sent.resumable(), "only the end is missing");
+
+        let mut unnamed = limit(4);
+        unnamed.note(&chunk("a", &[1]));
+        unnamed.note(&chunk("b", &[]));
+        assert!(!unnamed.resumable());
+        let mut flooded = limit(4);
+        flooded.note(&chunk("a", &[1; 5]));
+        assert!(!flooded.resumable() && flooded.tokens.is_empty());
+    }
+
+    /// Answers one piece, then stays silent with the stream open.
+    struct SilentWorker;
+
+    #[tonic::async_trait]
+    impl hivemind_proto::worker_llm_service_server::WorkerLlmService for SilentWorker {
+        type InferStreamStream =
+            tokio_stream::wrappers::ReceiverStream<Result<WorkerLlmInferChunk, Status>>;
+
+        async fn infer(
+            &self,
+            _: Request<WorkerLlmInferRequest>,
+        ) -> Result<Response<WorkerLlmInferResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn infer_stream(
+            &self,
+            _: Request<WorkerLlmInferRequest>,
+        ) -> Result<Response<Self::InferStreamStream>, Status> {
+            let (tx, rx) = mpsc::channel(2);
+            tokio::spawn(async move {
+                let first = WorkerLlmInferChunk {
+                    delta_content: "a".into(),
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(first)).await;
+                tx.closed().await;
+            });
+            Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+                rx,
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_vanishes_without_closing_its_connection_is_noticed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    hivemind_proto::worker_llm_service_server::WorkerLlmServiceServer::new(
+                        SilentWorker,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        // The network between them: once cut it carries nothing, and tells neither side.
+        let (cut, is_cut) = tokio::sync::watch::channel(false);
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = front.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut near, _) = front.accept().await.unwrap();
+            let mut far = tokio::net::TcpStream::connect(worker).await.unwrap();
+            let mut is_cut = is_cut;
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                _ = is_cut.changed() => {}
+            }
+            // Both sockets stay open.
+            std::future::pending::<()>().await;
+        });
+
+        // As in open_worker_stream, only the stream outlives the call.
+        let mut stream = {
+            let channel = connect_worker(&address).await.unwrap();
+            WorkerLlmServiceClient::new(channel)
+                .infer_stream(WorkerLlmInferRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+        };
+        assert_eq!(stream.message().await.unwrap().unwrap().delta_content, "a");
+        // A silent Worker that is still there is left alone.
+        let patience = WORKER_KEEP_ALIVE * 2 + Duration::from_secs(5);
+        assert!(tokio::time::timeout(patience, stream.message())
+            .await
+            .is_err());
+        cut.send(true).unwrap();
+        let end = tokio::time::timeout(patience, stream.message())
+            .await
+            .expect("the lost Worker is noticed");
+        assert!(end.is_err());
+    }
+
+    #[test]
+    fn layers_are_shared_only_with_workers_the_caller_allows() {
+        let worker = ReadyLayers {
+            worker_id: "w1".into(),
+            endpoint: "100.64.0.9:50055".into(),
+            layers: 0..4,
+            total: 8,
+            context_size: 4096,
+            sequences: 1,
+            tags: vec!["office".into()],
+        };
+        let allowed = |change: fn(&mut RoutingCriteria)| {
+            let mut criteria = RoutingCriteria::default();
+            change(&mut criteria);
+            shares_allowed(&worker, &criteria)
+        };
+        assert!(allowed(|_| {}));
+        assert!(allowed(|c| c.device_tag = Some("Office".into())));
+        assert!(!allowed(|c| c.device_tag = Some("home".into())));
+        assert!(!allowed(|c| c.target_worker_ids = vec!["w2".into()]));
+        assert!(!allowed(|c| c.hardware_type = Some("gpu".into())));
+        assert!(!allowed(
+            |c| c.requested_trust_tier = Some(TrustTier::Tier2ConfidentialTee)
+        ));
+    }
+
+    #[test]
+    fn a_layer_endpoint_must_be_on_the_registered_machine() {
+        assert!(same_host("100.64.0.9:50055", "100.64.0.9:50053"));
+        assert!(same_host("100.64.0.9:50055", "http://100.64.0.9:50053"));
+        assert!(!same_host("100.64.0.8:50055", "100.64.0.9:50053"));
+        assert!(!same_host("100.64.0.9:0", "100.64.0.9:50053"));
+        assert!(!same_host("100.64.0.9:50055:x", "100.64.0.9:50053"));
+        assert!(!same_host("evil.example:50055", "evil.example:50053"));
+    }
+
+    #[test]
     fn worker_call_forwards_top_p_and_stop_to_worker() {
         let req = LlmInferRequest {
             token: "user-jwt".into(),
@@ -3321,7 +4066,7 @@ mod tests {
             stream: false,
             routing: None,
         };
-        let call = worker_call("exec-jwt".into(), "req-42", "smollm2", &req, 64);
+        let call = worker_call("exec-jwt".into(), "req-42", "smollm2", &req, 64, Vec::new());
         assert!((call.top_p - 0.85).abs() < 1e-6);
         assert_eq!(call.stop, vec!["END".to_owned(), "\n\n".to_owned()]);
     }
@@ -3373,14 +4118,16 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_atomic_llm_billing_admission_settlement_and_race_safety() {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        let config = hivemind_config::HivemindConfig::for_test();
+        let Ok(fixture) = hivemind_database::postgres::create_isolated_test_pool_with_config(
+            &config,
+            "llm_billing_race",
+        )
+        .await
+        else {
             return;
         };
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(8)
-            .connect(&url)
-            .await
-            .expect("connect to TEST_DATABASE_URL");
+        let pool = fixture.pool.clone();
         hivemind_database::postgres::run_migrations(&pool)
             .await
             .expect("run migrations");
@@ -3477,7 +4224,7 @@ mod tests {
         assert_eq!(alice_bal, 400);
 
         // 2. Normal settlement refunds unused reserved tokens and credits worker owner bob.
-        let s1 = settle_llm_request_tx(&pool, "pg-req-1", 100, 50, 12, None)
+        let s1 = settle_llm_request_tx(&pool, "pg-req-1", 100, 50, None)
             .await
             .expect("settle req 1");
         assert_eq!(s1.status, "settled");
@@ -3486,7 +4233,7 @@ mod tests {
 
         // Double-settle MUST fail idempotently.
         assert!(matches!(
-            settle_llm_request_tx(&pool, "pg-req-1", 100, 50, 12, None).await,
+            settle_llm_request_tx(&pool, "pg-req-1", 100, 50, None).await,
             Err(LlmBillingError::AlreadySettled(_, _))
         ));
 
@@ -3495,10 +4242,58 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(bob_bal, 112);
+        // 100*40 + 50*60 = 7000 micro-CPT of usage. After the 10% fee bob is owed 6300, which is
+        // under one CPT: it accrues and is not paid yet.
+        assert_eq!(bob_bal, 100);
+        assert_eq!(s1.worker_credited_cpt, 0);
+        let accrued: i64 = sqlx::query_scalar(
+            "SELECT micro_cpt FROM llm_provider_accruals WHERE provider_user = 'pg_llm_bob'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(accrued, 6300);
+
+        // Usage that crosses one CPT pays whole CPT, keeps the remainder and writes the ledger.
+        let big = admit_llm_request_tx(
+            &pool,
+            "pg-req-big",
+            "pg_llm_alice",
+            &model,
+            512,
+            "w-bob-1",
+            "pg_llm_bob",
+            "auto",
+            TrustTier::Tier1Public,
+            "single_worker",
+        )
+        .await
+        .expect("admit big");
+        assert_eq!(big.charged_cpt, 0);
+        // A later catalog price does not change what this admission pays.
+        sqlx::query(
+            "UPDATE llm_inference_requests SET input_cpt_per_million = 1000000 WHERE request_id = 'pg-req-big'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let paid = settle_llm_request_tx(&pool, "pg-req-big", 3, 0, None)
+            .await
+            .expect("settle big");
+        assert_eq!(paid.worker_credited_cpt, 2); // 6300 + 2_700_000 = 2_706_300
+        let (bob_bal, accrued, ledger): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT balance FROM users WHERE username = 'pg_llm_bob'),
+                    (SELECT micro_cpt FROM llm_provider_accruals WHERE provider_user = 'pg_llm_bob'),
+                    (SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT FROM ledger_entries
+                      WHERE kind = 'llm_provider_credit' AND provider_user = 'pg_llm_bob')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((bob_bal, accrued, ledger), (102, 706_300, 2));
 
         // 3. 0-token failure refunds 100% of reservation!
-        let s2 = settle_llm_request_tx(&pool, "pg-req-2", 0, 0, 0, Some("worker_timeout"))
+        let s2 = settle_llm_request_tx(&pool, "pg-req-2", 0, 0, Some("worker_timeout"))
             .await
             .expect("zero-token refund settle");
         assert_eq!(s2.status, "failed_refunded");
@@ -3520,15 +4315,8 @@ mod tests {
         )
         .await
         .expect("admit req 3");
-        let s3 = settle_llm_request_tx(
-            &pool,
-            "pg-req-3",
-            a3.reserved_input_tokens + 10,
-            10,
-            0,
-            None,
-        )
-        .await;
+        let s3 =
+            settle_llm_request_tx(&pool, "pg-req-3", a3.reserved_input_tokens + 10, 10, None).await;
         assert!(matches!(
             s3,
             Err(LlmBillingError::Quota(QuotaError::Overrun))
@@ -3550,11 +4338,29 @@ mod tests {
         .unwrap();
         assert_eq!(
             in_avail as u64,
-            TOKENS_PER_BLOCK - 100 - a3.reserved_input_tokens
+            TOKENS_PER_BLOCK - 100 - 3 - a3.reserved_input_tokens
         );
         assert_eq!(
             out_avail as u64,
             TOKENS_PER_BLOCK - 50 - a3.reserved_output_tokens
         );
+    }
+
+    #[test]
+    fn an_interrupted_stream_bills_only_what_reached_the_caller() {
+        // Nothing delivered: nothing billed, whatever the prompt was.
+        assert_eq!(interrupted_usage(4000, 0, 8192, 512), (0, 0));
+        // Three relayed pieces and a 401 byte prompt: at least 3 output and about 101 input tokens.
+        assert_eq!(interrupted_usage(401, 3, 8192, 512), (101, 3));
+        // Never more than was reserved.
+        assert_eq!(interrupted_usage(1_000_000, 10_000, 8192, 512), (8192, 512));
+    }
+
+    #[test]
+    fn a_workers_token_counts_are_capped_by_what_was_relayed() {
+        assert_eq!(capped_count(50, 1000, 512), 50);
+        assert_eq!(capped_count(500, 20, 512), 20);
+        // More than the reservation stays as reported, so settlement still faults it.
+        assert_eq!(capped_count(600, 20, 512), 600);
     }
 }

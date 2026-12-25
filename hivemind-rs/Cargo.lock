@@ -2012,9 +2012,13 @@ dependencies = [
  "hivemind-auth",
  "hivemind-config",
  "hivemind-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
  "uuid",
 ]
 
@@ -2218,6 +2222,7 @@ dependencies = [
  "hivemind-model-catalog",
  "hivemind-model-swarm",
  "hivemind-models",
+ "hivemind-petals",
  "hivemind-proto",
  "rand 0.8.7",
  "serde_json",
@@ -2240,6 +2245,7 @@ dependencies = [
  "hivemind-llm-backend-abi",
  "hivemind-model-catalog",
  "hivemind-model-swarm",
+ "hivemind-petals",
  "rand 0.8.7",
  "reqwest 0.12.28",
  "serde",
@@ -2285,6 +2291,7 @@ dependencies = [
  "chrono",
  "general-compute-runtime",
  "hex",
+ "hivemind-artifact-peer",
  "hivemind-auth",
  "hivemind-client-core",
  "hivemind-client-runtime",
@@ -2401,15 +2408,10 @@ dependencies = [
 name = "hivemind-petals"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "hex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

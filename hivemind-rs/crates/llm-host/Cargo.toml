@@ -25,6 +25,7 @@ hivemind-llm-runtime = { path = "../llm-runtime" }
 hivemind-model-catalog = { path = "../model-catalog" }
 hivemind-model-swarm = { path = "../model-swarm" }
 hivemind-models = { path = "../models" }
+hivemind-petals = { path = "../petals" }
 hivemind-proto = { path = "../proto" }
 
 [dev-dependencies]

@@ -95,6 +95,32 @@ pub(crate) fn hcode_artifact_chunk_sql(mode: HcodeChunkRead) -> String {
         ),
     };
     let chunk_limit = general_compute_runtime::hcode_artifacts::CHUNK_BYTES;
+    // A verifier re-running a certified task reads the same inputs while its reservation lasts. Peer leases are
+    // not extended to it.
+    let spot_check = if matches!(mode, HcodeChunkRead::PeerLease) {
+        String::new()
+    } else {
+        format!(
+            " UNION ALL {select}
+         FROM tasks t
+         JOIN managed_spot_checks s ON s.task_id = t.task_id
+         JOIN general_compute_artifacts f ON f.task_id = t.task_id
+         JOIN general_compute_artifact_manifest_chunks m
+           ON m.task_id = f.task_id AND m.artifact_id = f.artifact_id
+         {chunk_join}
+         WHERE t.task_id = $1 AND t.owner = $2 AND t.runtime = 'hcode'
+           AND s.sampled AND s.verdict IS NULL AND s.verifier = $3
+           AND s.claimed_at > NOW() - INTERVAL '{} minutes'
+           AND s.execution_id = $4 AND s.worker_attempt_id = $5 AND s.request_digest = $6
+           AND $7 = 'managed-consensus-v1:' || replace(t.id::text, '-', '')
+           AND f.artifact_id = $8 AND m.offset_bytes = $9
+           AND s.round_id = $10 AND s.replica_id = $11 AND $12 = 1 AND $13::bigint = 1
+           AND (f.transport_mode = 'p2p' OR (f.complete AND f.availability_status = 'available'))
+           AND f.expires_at > NOW()
+           AND m.size_bytes <= {chunk_limit}{chunk_gate}",
+            crate::spot_checks::CLAIM_TIMEOUT_MINUTES
+        )
+    };
     format!(
         "{select}
          FROM tasks t
@@ -114,8 +140,9 @@ pub(crate) fn hcode_artifact_chunk_sql(mode: HcodeChunkRead) -> String {
            AND f.artifact_id = $8 AND m.offset_bytes = $9
            AND a.round_id = $10 AND r.replica_id = $11 AND $12 = 1
            AND $13::bigint = 1
-           AND f.complete AND f.availability_status = 'available' AND f.expires_at > NOW()
-           AND m.size_bytes <= {chunk_limit}{chunk_gate}"
+           AND (f.transport_mode = 'p2p' OR (f.complete AND f.availability_status = 'available'))
+           AND f.expires_at > NOW()
+           AND m.size_bytes <= {chunk_limit}{chunk_gate}{spot_check}"
     )
 }
 
@@ -5280,6 +5307,7 @@ impl TaskRepository {
         else {
             return Ok(true);
         };
+        let peer_served = self.hcode_task_uses_p2p(&task.task_id).await?;
         for artifact in inputs.artifacts {
             if !self
                 .general_compute_artifact_coordinates_match(
@@ -5296,7 +5324,12 @@ impl TaskRepository {
             if !self
                 .general_compute_artifact_state(&task.task_id, &artifact.artifact_id)
                 .await?
-                .is_some_and(|state| state.complete && state.availability_status == "available")
+                .is_some_and(|state| {
+                    // Nodepool never receives a peer-served file, so its live sources stand in
+                    // for the upload. They are checked below.
+                    (peer_served && state.availability_status != "expired")
+                        || (state.complete && state.availability_status == "available")
+                })
             {
                 return Ok(false);
             }
@@ -5969,6 +6002,19 @@ impl TaskRepository {
         .bind(artifact_id)
         .execute(&mut *tx)
         .await?;
+        // An owner whose machine Workers cannot reach may upload every file instead. The task
+        // then stops waiting for a peer source.
+        sqlx::query(
+            "UPDATE general_compute_artifacts a SET transport_mode = 'central', updated_at = NOW()
+             FROM tasks t
+             WHERE t.task_id = a.task_id AND a.task_id = $1 AND a.transport_mode = 'p2p'
+               AND t.status IN ('PENDING', 'QUEUED')
+               AND NOT EXISTS (SELECT 1 FROM general_compute_artifacts other
+                               WHERE other.task_id = a.task_id AND NOT other.complete)",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6134,6 +6180,88 @@ impl TaskRepository {
                 ))
             })
             .collect()
+    }
+
+    /// Deletes staged input bytes that are no longer needed: expired hcode inputs, and other inputs once their
+    /// task has ended. Nodepool holds these only until delivery.
+    ///
+    /// A general-compute manifest can carry files inline, so those leave it at the same time. That waits ten
+    /// minutes after the task ended, because a Worker repeating its last result is matched by the manifest.
+    pub async fn purge_staged_inputs(&self) -> Result<u64> {
+        let mut removed = self.strip_inline_manifests().await?;
+        for table in [
+            "general_compute_artifact_chunks",
+            "general_compute_artifact_sources",
+        ] {
+            removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} c USING tasks t
+                 WHERE t.task_id = c.task_id
+                   AND (EXISTS (SELECT 1 FROM general_compute_artifacts a
+                                WHERE a.task_id = c.task_id AND a.artifact_id = c.artifact_id
+                                  AND a.expires_at <= NOW())
+                        OR (t.runtime IS DISTINCT FROM 'hcode'
+                            AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')))"
+            )))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        }
+        Ok(removed)
+    }
+
+    /// Removes inline files from the manifests of ended tasks.
+    ///
+    /// The digests, sizes and the original request digest stay, so the record still names what ran. The manifest
+    /// no longer matches that request digest, so it can never be run again.
+    async fn strip_inline_manifests(&self) -> Result<u64> {
+        let mut removed = 0;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let task: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT t.task_id, t.general_compute_manifest_json FROM tasks t
+                 WHERE t.general_compute_manifest_json IS NOT NULL AND NOT t.manifest_stripped
+                   AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                   AND COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+                 LIMIT 1 FOR UPDATE OF t SKIP LOCKED",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((task_id, manifest)) = task else {
+                return Ok(removed);
+            };
+            // A manifest that cannot be read cannot be trusted to hold no files, so it is dropped whole.
+            let stripped = manifest
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<GeneralComputeRequest>(bytes).ok())
+                .map(|mut request| {
+                    request.source_artifact.inline_bytes = None;
+                    for artifact in &mut request.input_artifacts {
+                        artifact.inline_bytes = None;
+                    }
+                    serde_json::to_vec(&request)
+                })
+                .transpose()?;
+            // A pipeline recognises its task by the digest of the stored manifest.
+            sqlx::query(
+                "UPDATE job_items SET node_manifest_sha256 = encode(sha256($2), 'hex')
+                 WHERE task_id = $1 AND node_manifest_sha256 = encode(sha256($3), 'hex')",
+            )
+            .bind(&task_id)
+            .bind(&stripped)
+            .bind(&manifest)
+            .execute(&mut *tx)
+            .await?;
+            removed += sqlx::query(
+                "UPDATE tasks SET general_compute_manifest_json = $2, manifest_stripped = TRUE
+                 WHERE task_id = $1",
+            )
+            .bind(&task_id)
+            .bind(&stripped)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+        }
     }
 
     pub async fn find_by_task_id(&self, task_id: &str) -> Result<Option<Task>> {
@@ -6396,7 +6524,9 @@ impl TaskRepository {
                AND NOT EXISTS (
                    SELECT 1 FROM general_compute_artifacts a
                    WHERE a.task_id = tasks.task_id AND tasks.runtime = 'hcode'
-                     AND (NOT a.complete OR a.availability_status <> 'available' OR a.expires_at <= NOW()
+                     AND (a.expires_at <= NOW()
+                          OR (a.transport_mode = 'central'
+                              AND (NOT a.complete OR a.availability_status <> 'available'))
                           OR (a.transport_mode = 'p2p' AND NOT EXISTS (
                               SELECT 1 FROM ({available}) live WHERE live.artifact_row_id = a.id)))
                )
@@ -10868,13 +10998,11 @@ mod tests {
 
     async fn plain_task(repo: &TaskRepository, status: &str) -> String {
         let owner = format!("plain-owner-{}", Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 0)",
-        )
-        .bind(&owner)
-        .execute(&repo.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 0)")
+            .bind(&owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
         let task_id = format!("plain-task-{}", Uuid::new_v4());
         sqlx::query("INSERT INTO tasks (task_id, owner, status) VALUES ($1, $2, $3)")
             .bind(&task_id)
@@ -10901,15 +11029,24 @@ mod tests {
             let cancelled = repo.cancel(&cancelled_id).await.unwrap();
             assert_eq!(cancelled.status, TaskStatus::Cancelled, "{live}");
             assert!(cancelled.completed_at.is_some(), "{live}");
-            assert!(repo.cancel(&cancelled_id).await.is_err(), "cancelling twice, {live}");
-            assert!(repo.fail(&cancelled_id, "late").await.is_err(), "failing a cancelled task");
+            assert!(
+                repo.cancel(&cancelled_id).await.is_err(),
+                "cancelling twice, {live}"
+            );
+            assert!(
+                repo.fail(&cancelled_id, "late").await.is_err(),
+                "failing a cancelled task"
+            );
 
             let failed_id = plain_task(&repo, live).await;
             let failed = repo.fail(&failed_id, "worker lost").await.unwrap();
             assert_eq!(failed.status, TaskStatus::Failed, "{live}");
             assert_eq!(failed.status_message.as_deref(), Some("worker lost"));
             assert!(failed.completed_at.is_some(), "{live}");
-            assert!(repo.cancel(&failed_id).await.is_err(), "cancelling a failed task");
+            assert!(
+                repo.cancel(&failed_id).await.is_err(),
+                "cancelling a failed task"
+            );
         }
 
         for done in ["COMPLETED", "FAILED", "CANCELLED"] {
@@ -16363,7 +16500,10 @@ mod tests {
         let repo = TaskRepository::new(p);
         let (task, workers) = persisted_count_fixture(&repo, "output-artifacts").await;
         assert!(
-            repo.task_output_artifacts(&task.task_id).await.unwrap().is_empty(),
+            repo.task_output_artifacts(&task.task_id)
+                .await
+                .unwrap()
+                .is_empty(),
             "no certificate, no output artifacts"
         );
         let (attempt, assignments) = repo
@@ -16416,8 +16556,14 @@ mod tests {
         .bind(&attempt.round_id)
         .bind(&attempt.request_digest)
         .bind(format!("sha256:{}", "c".repeat(64)))
-        .bind(serde_json::json!(participants.iter().map(|a| &a.worker_id).collect::<Vec<_>>()))
-        .bind(serde_json::json!(participants.iter().map(|a| &a.replica_id).collect::<Vec<_>>()))
+        .bind(serde_json::json!(participants
+            .iter()
+            .map(|a| &a.worker_id)
+            .collect::<Vec<_>>()))
+        .bind(serde_json::json!(participants
+            .iter()
+            .map(|a| &a.replica_id)
+            .collect::<Vec<_>>()))
         .bind(format!("sha256:{}", "d".repeat(64)))
         .execute(&repo.pool)
         .await
@@ -16436,7 +16582,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("a", 48), ("b", 48)]
         );
-        assert!(artifacts.iter().all(|a| a.holder_worker_ids == expected_holders));
+        assert!(artifacts
+            .iter()
+            .all(|a| a.holder_worker_ids == expected_holders));
 
         // A task that asked for storage is placed once from its certificate.
         sqlx::query("UPDATE users SET balance = 1000 WHERE username = $1")
@@ -16455,7 +16603,11 @@ mod tests {
             .unwrap();
         }
         let storage = crate::output_storage::OutputStorage::new(repo.pool.clone(), 40);
-        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0, "no key, nothing stored");
+        assert_eq!(
+            storage.place_certified(&repo).await.unwrap(),
+            0,
+            "no key, nothing stored"
+        );
         storage
             .set_task_key(&task.task_id, &task.owner, &[1; 32], &[2; 32], 0)
             .await
@@ -18639,6 +18791,88 @@ mod tests {
             .await
             .unwrap();
         (task_id, request)
+    }
+
+    #[tokio::test]
+    async fn an_ended_task_keeps_its_manifest_but_not_the_files_in_it() {
+        let Some((p, fixture)) = pool("manifest_strip").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        let (task_id, request) =
+            create_assigned_general_compute_task(&repo, "strip", "strip-worker").await;
+        let stored = || async {
+            let task = repo.find_by_task_id(&task_id).await.unwrap().unwrap();
+            serde_json::from_slice::<GeneralComputeRequest>(
+                task.general_compute_manifest_json.as_deref().unwrap(),
+            )
+            .unwrap()
+        };
+        let end = |age: &'static str| {
+            let pool = repo.pool.clone();
+            let task_id = task_id.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() - $2::interval
+                     WHERE task_id = $1",
+                )
+                .bind(task_id)
+                .bind(age)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let digest = |request: &GeneralComputeRequest| {
+            general_compute_runtime::sha256_digest(&serde_json::to_vec(request).unwrap())
+                .trim_start_matches("sha256:")
+                .to_string()
+        };
+        sqlx::query(
+            "WITH j AS (INSERT INTO jobs (owner, name, source, state, item_count, per_item_max_cpt,
+                                          replica_count, job_max_cpt)
+                        VALUES ('o', 'n', '', 'completed', 1, 1, 3, 1) RETURNING id)
+             INSERT INTO job_items (job_id, item_index, task_id, input_json, state, node_manifest_sha256)
+             SELECT id, 0, $1, 'null', 'completed', $2 FROM j",
+        )
+        .bind(&task_id)
+        .bind(digest(&stored().await))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        // A running task and one that just ended keep their files.
+        repo.purge_staged_inputs().await.unwrap();
+        end("1 minute").await;
+        repo.purge_staged_inputs().await.unwrap();
+        assert!(stored().await.source_artifact.inline_bytes.is_some());
+
+        end("11 minutes").await;
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 1);
+        let kept = stored().await;
+        assert!(kept.source_artifact.inline_bytes.is_none());
+        assert_eq!(kept.source_artifact.sha256, request.source_artifact.sha256);
+        assert_eq!(kept.request_digest, request.request_digest);
+        assert!(kept.validate().is_err(), "it can never be run again");
+        let node: String =
+            sqlx::query_scalar("SELECT node_manifest_sha256 FROM job_items WHERE task_id = $1")
+                .bind(&task_id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            node,
+            digest(&kept),
+            "the pipeline still recognises its task"
+        );
+        let sources: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM general_compute_artifact_sources")
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(sources, 0);
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        fixture.cleanup().await.unwrap();
     }
 
     fn inline_general_compute_request(unique: &str, bytes: &[u8]) -> GeneralComputeRequest {

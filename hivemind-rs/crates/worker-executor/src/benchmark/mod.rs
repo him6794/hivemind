@@ -50,6 +50,11 @@ pub fn dispatch_helper(args: &[String]) -> Option<Result<()>> {
 
 pub fn executable_build_id() -> Result<String> {
     static BUILD_ID: OnceLock<String> = OnceLock::new();
+    // Hashing a large binary takes seconds of CPU, so callers wait for the first one instead of repeating it.
+    static HASHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _hashing = HASHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(value) = BUILD_ID.get() {
         return Ok(value.clone());
     }

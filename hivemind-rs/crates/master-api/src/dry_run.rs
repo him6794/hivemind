@@ -574,6 +574,7 @@ mod tests {
         let mut config = hivemind_config::HivemindConfig::default();
         config.server.nodepool_grpc_endpoint = Some(endpoint.clone());
         let router = crate::routes::create_router(crate::handlers::AppState {
+            file_host: None,
             grpc_client: crate::grpc_client::GrpcClient::new(endpoint),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -626,6 +627,7 @@ mod tests {
         let mut config = hivemind_config::HivemindConfig::default();
         config.server.nodepool_grpc_endpoint = Some(endpoint.clone());
         let router = crate::routes::create_router(crate::handlers::AppState {
+            file_host: None,
             grpc_client: crate::grpc_client::GrpcClient::new(endpoint),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -675,6 +677,7 @@ mod tests {
         use crate::handlers::{AppState, TaskSubmitRateLimiter};
 
         let router = crate::routes::create_router(AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

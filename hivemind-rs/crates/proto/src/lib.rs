@@ -232,9 +232,7 @@ pub const OUTPUT_ARTIFACT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 /// Validate Worker claims about kept tensors: bounded, sorted, unique, and
 /// well formed. This checks shape only; whether the bytes exist is proven by
 /// reading them, not by this check.
-pub fn validate_output_artifact_claims(
-    claims: &[OutputArtifactClaim],
-) -> Result<(), &'static str> {
+pub fn validate_output_artifact_claims(claims: &[OutputArtifactClaim]) -> Result<(), &'static str> {
     if claims.len() > OUTPUT_ARTIFACT_MAX_COUNT {
         return Err("too many output artifacts");
     }
@@ -255,7 +253,10 @@ pub fn validate_output_artifact_claims(
         }
         previous = Some(&claim.name);
         let digest_ok = claim.sha256.strip_prefix("sha256:").is_some_and(|hex| {
-            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
         if !digest_ok {
             return Err("output artifact digest is invalid");
@@ -266,7 +267,10 @@ pub fn validate_output_artifact_claims(
         total = total.saturating_add(claim.size_bytes);
         let shard_ok = |digest: &String| {
             digest.strip_prefix("sha256:").is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
         };
         if !claim.shard_sha256.is_empty()
@@ -294,6 +298,12 @@ pub const LEGACY_WORKER_RPC_MESSAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// addition to the bounded status, receipt, and protobuf field overhead.
 /// Keep the Worker client and server symmetric when changing this value.
 pub const WORKER_RPC_MESSAGE_MAX_BYTES: usize = 22 * 1024 * 1024;
+
+/// Maximum gRPC message size of the output storage service.
+///
+/// A holder hands over one whole saved output between pipeline nodes. Saved outputs
+/// are capped at 8 MiB per task, and the rest covers the message's other fields.
+pub const OUTPUT_STORAGE_MESSAGE_MAX_BYTES: usize = 9 * 1024 * 1024;
 
 /// Validate the identity, digest syntax, and size binding of one typed upload.
 pub fn validate_general_compute_chunk_upload(

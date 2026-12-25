@@ -1276,6 +1276,7 @@ pub fn start_session_loop(
                 &config,
                 &mut resume_token,
                 &mut last_received_sequence,
+                &mut resume_wait_started,
                 &mut shutdown,
             )
             .await;
@@ -1327,6 +1328,7 @@ async fn run_worker_session(
     config: &SessionLoopConfig,
     resume_token: &mut Option<String>,
     last_received_sequence: &mut u64,
+    resume_wait_started: &mut Option<std::time::Instant>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<SessionRunOutcome> {
     let configured_addr = config
@@ -1446,6 +1448,8 @@ async fn run_worker_session(
         anyhow::bail!("Worker session welcome did not include resume state");
     }
     *resume_token = Some(welcome.resume_token);
+    // An opened session ends any earlier wait, so a later refusal gets a full window.
+    *resume_wait_started = None;
 
     let mut heartbeat = tokio::time::interval(config.interval.max(Duration::from_secs(1)));
     loop {

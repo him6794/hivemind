@@ -13,6 +13,7 @@
 
 pub mod gguf;
 pub mod isolation;
+pub mod layers;
 pub mod manifest;
 pub mod memory;
 pub mod mux;
@@ -22,10 +23,11 @@ pub mod server;
 
 pub use gguf::{file_type_label, read_summary, GgufError, GgufSummary};
 pub use isolation::{
-    build_oci_spec, ExecutionBackend, IsolationPolicy, OciSandboxConfig, SandboxMounts,
-    CONTAINER_API_KEY_FILE, CONTAINER_MODEL_FILE, CONTAINER_RUNTIME_DIR,
+    build_oci_spec, build_pipe_oci_spec, ExecutionBackend, IsolationPolicy, OciSandboxConfig,
+    SandboxMounts, CONTAINER_API_KEY_FILE, CONTAINER_MODEL_FILE, CONTAINER_RUNTIME_DIR,
     DEFAULT_SANDBOX_CPU_PERIOD_US, DEFAULT_SANDBOX_MEMORY_LIMIT_BYTES, DEFAULT_SANDBOX_PIDS_LIMIT,
 };
+pub use layers::{LayerEngine, LayerEngineConfig};
 pub use manifest::{
     generate as generate_manifest, parse_pinned, sha256_file, FileDigest, ManifestError,
     RuntimeManifest,

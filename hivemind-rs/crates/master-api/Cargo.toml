@@ -19,10 +19,11 @@ anyhow.workspace = true
 jsonwebtoken.workspace = true
 sha2.workspace = true
 hex.workspace = true
+hivemind-artifact-peer = { path = "../artifact-peer" }
 hivemind-proto = { path = "../proto" }
 hivemind-models = { path = "../models" }
 hivemind-config = { path = "../config" }
-hivemind-client-runtime = { path = "../client-runtime" }
+hivemind-client-runtime = { path = "../client-runtime", features = ["embedded-overlay"] }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime" }
 

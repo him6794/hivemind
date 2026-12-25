@@ -24,8 +24,11 @@ use hivemind_proto::{
     HcodeArtifactChunkDownloadResponse, HcodePeerProbeRequest, HcodePeerReadAuthorization,
     HcodePeerReadRequest, HcodeSourceRegistration,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -33,12 +36,15 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tonic::{transport::Channel, Request, Response, Status};
 use uuid::Uuid;
 
+pub mod host;
 pub mod owner;
 
 pub const PEER_READ_REQUEST_MAX_BYTES: usize = 8 * 1024;
 pub const PEER_READ_RESPONSE_MAX_BYTES: usize = CHUNK_BYTES + 1024;
 const LIVE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_READS: usize = 8;
+/// How long a read waits for a free slot on a long-running host.
+const HOST_PERMIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Owns the exact bytes that were hashed, avoiding reopen/path/symlink races.
 /// Construction verifies the whole file and every chunk before serving anything.
@@ -49,29 +55,55 @@ pub struct PinnedSource {
     registration: HcodeSourceRegistration,
     source_id: Uuid,
     manifest: Arc<ArtifactManifest>,
-    bytes: Arc<Vec<u8>>,
+    content: Content,
+}
+
+/// Where the hosted bytes are. A file is hashed when it is pinned and every chunk read from it
+/// is hashed again, so a file changed later is refused rather than served.
+#[derive(Clone)]
+enum Content {
+    Memory(Arc<Vec<u8>>),
+    File(Arc<PathBuf>),
+}
+
+/// Checks a complete local file against its manifest without holding it in memory.
+pub fn verify_local_file(manifest: &ArtifactManifest, path: &Path) -> Result<()> {
+    check_manifest(manifest)?;
+    ensure!(
+        std::fs::symlink_metadata(path)?.file_type().is_file(),
+        "source must be a regular file"
+    );
+    let mut file = std::fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.len() == manifest.size_bytes,
+        "source exceeds hcode artifact limits"
+    );
+    let mut whole = Sha256::new();
+    for chunk in &manifest.chunks {
+        let mut bytes = vec![0; usize::try_from(chunk.size_bytes)?];
+        file.read_exact(&mut bytes)?;
+        ensure!(
+            sha256_digest(&bytes) == chunk.sha256,
+            "source chunk digest mismatch"
+        );
+        whole.update(&bytes);
+    }
+    ensure!(
+        format!("sha256:{:x}", whole.finalize()) == manifest.sha256,
+        "source content does not match its manifest"
+    );
+    Ok(())
 }
 
 /// Checks a complete local copy against its manifest: the hcode size limits, the
 /// whole-file digest, and every chunk digest. Hosts call this before registering,
 /// so a corrupt copy never reaches Nodepool.
 pub fn verify_local_content(manifest: &ArtifactManifest, bytes: &[u8]) -> Result<()> {
+    check_manifest(manifest)?;
     ensure!(
-        manifest.size_bytes >= 10
-            && manifest.size_bytes <= MAX_FILE_BYTES
-            && bytes.len() as u64 == manifest.size_bytes
-            && manifest.role == ArtifactRole::Input
-            && manifest.mime_type == "application/x-safetensors"
-            && manifest.inline_bytes.is_none()
-            && !manifest.chunks.is_empty()
-            && manifest.chunks.len() as u64 <= MAX_FILE_BYTES / CHUNK_BYTES as u64
-            && manifest
-                .chunks
-                .iter()
-                .all(|chunk| chunk.size_bytes <= CHUNK_BYTES as u64),
+        bytes.len() as u64 == manifest.size_bytes,
         "source exceeds hcode artifact limits"
     );
-    manifest.validate().map_err(anyhow::Error::msg)?;
     ensure!(
         sha256_digest(bytes) == manifest.sha256,
         "source content does not match its manifest"
@@ -95,6 +127,25 @@ pub fn verify_local_content(manifest: &ArtifactManifest, bytes: &[u8]) -> Result
     Ok(())
 }
 
+/// The hcode limits on a manifest. `validate` also requires the chunks to cover the file in order.
+fn check_manifest(manifest: &ArtifactManifest) -> Result<()> {
+    ensure!(
+        manifest.size_bytes >= 10
+            && manifest.size_bytes <= MAX_FILE_BYTES
+            && manifest.role == ArtifactRole::Input
+            && manifest.mime_type == "application/x-safetensors"
+            && manifest.inline_bytes.is_none()
+            && !manifest.chunks.is_empty()
+            && manifest.chunks.len() as u64 <= MAX_FILE_BYTES / CHUNK_BYTES as u64
+            && manifest
+                .chunks
+                .iter()
+                .all(|chunk| chunk.size_bytes <= CHUNK_BYTES as u64),
+        "source exceeds hcode artifact limits"
+    );
+    manifest.validate().map_err(anyhow::Error::msg)
+}
+
 pub(crate) fn canonical_id(value: &str) -> Result<Uuid> {
     let id = Uuid::parse_str(value)?;
     ensure!(
@@ -110,6 +161,25 @@ impl PinnedSource {
         manifest: ArtifactManifest,
         bytes: Vec<u8>,
     ) -> Result<Self> {
+        verify_local_content(&manifest, &bytes)?;
+        Self::bind(registration, manifest, Content::Memory(Arc::new(bytes)))
+    }
+
+    /// Hosts a file from disk. It hashes the whole file, so call it off the async executor.
+    pub fn from_file(
+        registration: HcodeSourceRegistration,
+        manifest: ArtifactManifest,
+        path: PathBuf,
+    ) -> Result<Self> {
+        verify_local_file(&manifest, &path)?;
+        Self::bind(registration, manifest, Content::File(Arc::new(path)))
+    }
+
+    fn bind(
+        registration: HcodeSourceRegistration,
+        manifest: ArtifactManifest,
+        content: Content,
+    ) -> Result<Self> {
         let source_id = canonical_id(&registration.source_id)?;
         canonical_id(&registration.registration_id)?;
         ensure!(
@@ -124,22 +194,6 @@ impl PinnedSource {
             "invalid source task identity"
         );
         ensure!(
-            manifest.size_bytes >= 10
-                && manifest.size_bytes <= MAX_FILE_BYTES
-                && bytes.len() as u64 == manifest.size_bytes
-                && manifest.role == ArtifactRole::Input
-                && manifest.mime_type == "application/x-safetensors"
-                && manifest.inline_bytes.is_none()
-                && !manifest.chunks.is_empty()
-                && manifest.chunks.len() as u64 <= MAX_FILE_BYTES / CHUNK_BYTES as u64
-                && manifest
-                    .chunks
-                    .iter()
-                    .all(|chunk| chunk.size_bytes <= CHUNK_BYTES as u64),
-            "source exceeds hcode artifact limits"
-        );
-        verify_local_content(&manifest, &bytes)?;
-        ensure!(
             registration.artifact_id == manifest.artifact_id
                 && registration.artifact_sha256 == manifest.sha256
                 && u64::try_from(registration.artifact_size_bytes).ok()
@@ -150,7 +204,7 @@ impl PinnedSource {
             registration,
             source_id,
             manifest: Arc::new(manifest),
-            bytes: Arc::new(bytes),
+            content,
         })
     }
 
@@ -171,9 +225,29 @@ pub struct GrpcArtifactPeer {
     sources: RwLock<BTreeMap<Uuid, PinnedSource>>,
     verifier: ArtifactReadTokenVerifier,
     probe_verifier: ArtifactProbeTokenVerifier,
-    nodepool: HcodeArtifactReadLeaseServiceClient<Channel>,
-    probe_nodepool: HcodeArtifactProbeServiceClient<Channel>,
+    nodepool: RwLock<Authorities>,
     concurrent: Arc<Semaphore>,
+    permit_wait: Duration,
+}
+
+/// The Nodepool services that confirm every read and probe.
+#[derive(Clone)]
+struct Authorities {
+    reads: HcodeArtifactReadLeaseServiceClient<Channel>,
+    probes: HcodeArtifactProbeServiceClient<Channel>,
+}
+
+impl Authorities {
+    fn new(nodepool: Channel) -> Self {
+        Self {
+            reads: HcodeArtifactReadLeaseServiceClient::new(nodepool.clone())
+                .max_encoding_message_size(PEER_READ_REQUEST_MAX_BYTES)
+                .max_decoding_message_size(32 * 1024),
+            probes: HcodeArtifactProbeServiceClient::new(nodepool)
+                .max_encoding_message_size(PEER_READ_REQUEST_MAX_BYTES)
+                .max_decoding_message_size(32 * 1024),
+        }
+    }
 }
 
 impl GrpcArtifactPeer {
@@ -197,14 +271,58 @@ impl GrpcArtifactPeer {
             sources: RwLock::new(saved),
             verifier: ArtifactReadTokenVerifier::from_pem(public_key)?,
             probe_verifier: ArtifactProbeTokenVerifier::from_pem(public_key)?,
-            nodepool: HcodeArtifactReadLeaseServiceClient::new(nodepool.clone())
-                .max_encoding_message_size(PEER_READ_REQUEST_MAX_BYTES)
-                .max_decoding_message_size(32 * 1024),
-            probe_nodepool: HcodeArtifactProbeServiceClient::new(nodepool)
-                .max_encoding_message_size(PEER_READ_REQUEST_MAX_BYTES)
-                .max_decoding_message_size(32 * 1024),
+            nodepool: RwLock::new(Authorities::new(nodepool)),
             concurrent: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
+            permit_wait: Duration::ZERO,
         })
+    }
+
+    /// A peer for a long-running host. It starts empty and its sources come and go. Extra
+    /// reads wait briefly for a slot, because the host may be a task's only source.
+    pub fn hosting(public_key: &str, nodepool: Channel) -> Result<Self> {
+        Ok(Self {
+            sources: RwLock::new(BTreeMap::new()),
+            verifier: ArtifactReadTokenVerifier::from_pem(public_key)?,
+            probe_verifier: ArtifactProbeTokenVerifier::from_pem(public_key)?,
+            nodepool: RwLock::new(Authorities::new(nodepool)),
+            concurrent: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
+            permit_wait: HOST_PERMIT_WAIT,
+        })
+    }
+
+    /// Hosts a source, replacing an earlier one for the same task artifact.
+    pub fn insert_source(&self, source: PinnedSource) -> Result<()> {
+        let mut sources = self
+            .sources
+            .write()
+            .map_err(|_| anyhow::anyhow!("source registry is unavailable"))?;
+        sources.retain(|_, kept| {
+            kept.registration.task_id != source.registration.task_id
+                || kept.manifest.artifact_id != source.manifest.artifact_id
+        });
+        sources.insert(source.source_id, source);
+        Ok(())
+    }
+
+    /// Stops hosting everything of one task.
+    pub fn remove_task(&self, task_id: &str) {
+        if let Ok(mut sources) = self.sources.write() {
+            sources.retain(|_, kept| kept.registration.task_id != task_id);
+        }
+    }
+
+    /// Points live validation at a new Nodepool channel after the overlay reconnected.
+    pub fn set_nodepool(&self, nodepool: Channel) {
+        if let Ok(mut current) = self.nodepool.write() {
+            *current = Authorities::new(nodepool);
+        }
+    }
+
+    fn authorities(&self) -> Result<Authorities, Status> {
+        self.nodepool
+            .read()
+            .map(|current| current.clone())
+            .map_err(|_| Status::internal("source registry is unavailable"))
     }
 
     /// Host-only renewal after an owner-authenticated Nodepool registration.
@@ -244,10 +362,14 @@ impl GrpcArtifactPeer {
             .max_encoding_message_size(PEER_READ_RESPONSE_MAX_BYTES)
     }
 
-    fn permit(&self) -> Result<SemaphorePermit<'_>, Status> {
-        self.concurrent
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("source read limit reached"))
+    async fn permit(&self) -> Result<SemaphorePermit<'_>, Status> {
+        if let Ok(permit) = self.concurrent.try_acquire() {
+            return Ok(permit);
+        }
+        match tokio::time::timeout(self.permit_wait, self.concurrent.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(Status::resource_exhausted("source read limit reached")),
+        }
     }
 
     /// Returns a clone of immutable bytes only if the requested scope is hosted
@@ -303,15 +425,34 @@ fn check_grant(
     Ok(())
 }
 
-fn chunk_bytes(source: &PinnedSource, scope: &ArtifactReadScope) -> Result<Vec<u8>, Status> {
+async fn chunk_bytes(source: &PinnedSource, scope: &ArtifactReadScope) -> Result<Vec<u8>, Status> {
+    let bytes = match &source.content {
+        Content::Memory(bytes) => bytes,
+        Content::File(path) => {
+            let (path, offset, size) = (path.clone(), scope.offset, scope.chunk_size_bytes);
+            let digest = scope.chunk_sha256.clone();
+            let read = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let mut file = std::fs::File::open(path.as_path())?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; usize::try_from(size)?];
+                file.read_exact(&mut bytes)?;
+                ensure!(sha256_digest(&bytes) == digest, "hosted file changed");
+                Ok(bytes)
+            })
+            .await;
+            return match read {
+                Ok(Ok(bytes)) => Ok(bytes),
+                _ => Err(Status::data_loss("hosted source is no longer intact")),
+            };
+        }
+    };
     let start = usize::try_from(scope.offset).map_err(|_| Status::out_of_range("invalid range"))?;
     let end = scope
         .offset
         .checked_add(scope.chunk_size_bytes)
         .and_then(|end| usize::try_from(end).ok())
         .ok_or_else(|| Status::out_of_range("invalid range"))?;
-    source
-        .bytes
+    bytes
         .get(start..end)
         .map(<[u8]>::to_vec)
         .ok_or_else(|| Status::out_of_range("invalid range"))
@@ -323,7 +464,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
         &self,
         request: Request<HcodePeerReadRequest>,
     ) -> Result<Response<HcodeArtifactChunkDownloadResponse>, Status> {
-        let _permit = self.permit()?;
+        let _permit = self.permit().await?;
         let request = request.into_inner();
         let id = canonical_source(&request.source_id)?;
         let read = self
@@ -331,7 +472,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
             .verify(&request.token, id)
             .map_err(|_| Status::unauthenticated("invalid artifact-read token"))?;
         let source = self.live_source(id, &read.scope)?;
-        let mut authority = self.nodepool.clone();
+        let mut authority = self.authorities()?.reads;
         // No success cache and no offline fallback, including on timeout or a
         // dropped Nodepool connection. Only the read capability leaves this peer.
         let grant = tokio::time::timeout(
@@ -347,7 +488,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
             .verify(&request.token, id)
             .map_err(|_| Status::unauthenticated("artifact-read token expired"))?;
         Ok(Response::new(HcodeArtifactChunkDownloadResponse {
-            bytes: chunk_bytes(&source, &read.scope)?,
+            bytes: chunk_bytes(&source, &read.scope).await?,
         }))
     }
 
@@ -357,7 +498,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
         &self,
         request: Request<HcodePeerProbeRequest>,
     ) -> Result<Response<HcodeArtifactChunkDownloadResponse>, Status> {
-        let _permit = self.permit()?;
+        let _permit = self.permit().await?;
         let request = request.into_inner();
         let id = canonical_source(&request.source_id)?;
         let probe = self
@@ -365,7 +506,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
             .verify(&request.token, id)
             .map_err(|_| Status::unauthenticated("invalid artifact-probe token"))?;
         let source = self.live_source(id, &probe.scope)?;
-        let mut authority = self.probe_nodepool.clone();
+        let mut authority = self.authorities()?.probes;
         let grant = tokio::time::timeout(
             LIVE_VALIDATION_TIMEOUT,
             authority.validate_probe_lease(Request::new(request.clone())),
@@ -378,7 +519,7 @@ impl HcodeArtifactPeerService for GrpcArtifactPeer {
             .verify(&request.token, id)
             .map_err(|_| Status::unauthenticated("artifact-probe token expired"))?;
         Ok(Response::new(HcodeArtifactChunkDownloadResponse {
-            bytes: chunk_bytes(&source, &probe.scope)?,
+            bytes: chunk_bytes(&source, &probe.scope).await?,
         }))
     }
 }

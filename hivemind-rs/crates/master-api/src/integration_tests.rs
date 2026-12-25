@@ -245,6 +245,7 @@ async fn dry_run_authorization_uses_live_nodepool_sessions() {
     config.auth.jwt_secret = "master-is-not-the-token-authority".into();
     let master_secret = config.auth.jwt_secret.clone();
     let app = crate::routes::create_router(crate::handlers::AppState {
+        file_host: None,
         grpc_client: client.clone(),
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -397,6 +398,7 @@ async fn task_list_http_filter_reaches_old_owned_tasks_and_rejects_invalid_ids()
     .unwrap();
 
     let app = crate::routes::create_router(crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config: fixture.api_config(),
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -656,6 +658,7 @@ async fn master_http_artifact_chunk_proxy_persists_a_manifest_bound_source() {
 
     let config = fixture.api_config();
     let state = crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -740,6 +743,7 @@ async fn master_http_managed_gpu_submission_persists_manifest_without_legacy_tor
     let response = {
         let config = fixture.api_config();
         let state = crate::handlers::AppState {
+            file_host: None,
             grpc_client: client,
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -931,6 +935,7 @@ async fn master_http_managed_gpu_result_returns_typed_json_without_legacy_torren
 
     let config = fixture.api_config();
     let state = crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1152,6 +1157,7 @@ async fn worker_path_routes_reject_unsafe_worker_ids_before_grpc() {
 
     let config = fixture.api_config();
     let state = crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1242,6 +1248,7 @@ async fn task_path_routes_reject_unsafe_task_ids_before_grpc() {
 
     let config = fixture.api_config();
     let state = crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1317,6 +1324,7 @@ async fn task_submission_routes_reject_invalid_resource_values_before_grpc() {
 
     let config = fixture.api_config();
     let state = crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config,
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1475,6 +1483,7 @@ async fn requester_first_run_from_registration_to_a_task_that_says_why_it_waits(
     let token = login.token;
 
     let app = crate::routes::create_router(crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config: fixture.api_config(),
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1579,6 +1588,7 @@ async fn router_for_new_user(
     let login = client.login(username, password).await.unwrap();
     assert!(login.success, "{}", login.status_message);
     let app = crate::routes::create_router(crate::handlers::AppState {
+        file_host: None,
         grpc_client: client,
         config: fixture.api_config(),
         task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -1648,7 +1658,11 @@ async fn api_token_routes_cover_the_whole_lifecycle() {
     let (status, _) = master_json(app.clone(), "GET", "/api/balance", &api_token, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    for (method, uri) in [("GET", "/api/tokens"), ("POST", "/api/tokens"), ("GET", "/api/balance")] {
+    for (method, uri) in [
+        ("GET", "/api/tokens"),
+        ("POST", "/api/tokens"),
+        ("GET", "/api/balance"),
+    ] {
         let (status, _) = master_json(app.clone(), method, uri, "not-a-token", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
@@ -1665,7 +1679,10 @@ async fn worker_and_job_routes_answer_for_an_account_with_no_activity() {
 
     let (status, workers) = master_json(app.clone(), "GET", "/api/workers", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{workers}");
-    assert!(workers["workers"].as_array().is_none_or(Vec::is_empty), "{workers}");
+    assert!(
+        workers["workers"].as_array().is_none_or(Vec::is_empty),
+        "{workers}"
+    );
 
     let (status, jobs) = master_json(app.clone(), "GET", "/api/jobs", &token, None).await;
     assert_eq!(status, StatusCode::OK, "{jobs}");
@@ -1696,11 +1713,18 @@ async fn worker_and_job_routes_answer_for_an_account_with_no_activity() {
         ("POST", format!("/api/jobs/{unknown}/cancel")),
     ] {
         let (status, body) = master_json(app.clone(), method, &uri, &token, None).await;
-        assert!(status.is_client_error(), "{method} {uri} answered {status}: {body}");
+        assert!(
+            status.is_client_error(),
+            "{method} {uri} answered {status}: {body}"
+        );
         assert_eq!(body["success"], false, "{method} {uri}: {body}");
     }
 
-    for (method, uri) in [("GET", "/api/workers"), ("GET", "/api/jobs"), ("POST", "/api/jobs/x/cancel")] {
+    for (method, uri) in [
+        ("GET", "/api/workers"),
+        ("GET", "/api/jobs"),
+        ("POST", "/api/jobs/x/cancel"),
+    ] {
         let (status, _) = master_json(app.clone(), method, uri, "not-a-token", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }

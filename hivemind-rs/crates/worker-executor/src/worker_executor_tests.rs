@@ -590,6 +590,8 @@ async fn concurrent_duplicate_execution_waits_for_the_original_result() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
+    // Only catches a hang: admission samples the host first, which takes seconds on a busy machine.
+    const HANG_LIMIT: Duration = Duration::from_secs(60);
     let started = Arc::new(tokio::sync::Barrier::new(2));
     let first_release = Arc::new(Notify::new());
     let second_release = Arc::new(Notify::new());
@@ -639,7 +641,7 @@ async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
         let task = task.clone();
         tokio::spawn(async move { executor.execute_task_with_attempt(&task, "attempt-a").await })
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while calls.load(Ordering::SeqCst) != 1 {
             tokio::task::yield_now().await;
         }
@@ -652,7 +654,7 @@ async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
         tokio::spawn(async move { executor.execute_task_with_attempt(&task, "attempt-b").await })
     };
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while calls.load(Ordering::SeqCst) != 2 {
             tokio::task::yield_now().await;
         }
@@ -669,7 +671,7 @@ async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
     );
 
     first_release.notify_one();
-    let first_result = tokio::time::timeout(Duration::from_secs(2), first)
+    let first_result = tokio::time::timeout(HANG_LIMIT, first)
         .await
         .expect("first attempt should finish")
         .expect("first attempt task should not panic")
@@ -681,7 +683,7 @@ async fn overlapping_attempts_keep_execution_and_cancellation_isolated() {
     );
 
     second_release.notify_one();
-    let second_result = tokio::time::timeout(Duration::from_secs(2), second)
+    let second_result = tokio::time::timeout(HANG_LIMIT, second)
         .await
         .expect("second attempt should finish")
         .expect("second attempt task should not panic")
@@ -1016,6 +1018,19 @@ fn a_cpu_past_its_hard_temperature_limit_holds_new_work_and_says_why() {
         .paused_reason
         .as_deref()
         .is_some_and(|reason| reason.starts_with("cpu_overtemp")));
+}
+
+#[test]
+fn a_warm_cpu_keeps_accepting_work_and_reports_the_throttle() {
+    let executor = WorkerExecutor::new(HivemindConfig::default());
+    executor.set_resource_telemetry_for_test(resource_policy::HostTelemetrySample {
+        cpu_temp_c: Some(85.0),
+        ..nominal_host_sample()
+    });
+    let status = executor.sharing_status();
+    assert!(status.accepts_tasks);
+    assert_eq!(status.paused_reason, None);
+    assert!(status.throttle_reason.is_some());
 }
 
 #[test]

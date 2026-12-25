@@ -64,6 +64,7 @@ pub struct JobSpec {
     pub host_count: i32,
     /// Empty for a job without a reduce step.
     pub reduce_source: String,
+    pub nodes: Vec<hivemind_proto::JobNode>,
 }
 
 /// Lazy nodepool gRPC client for user-deployed masters.
@@ -301,6 +302,7 @@ impl GrpcClient {
                     storage_gb: spec.storage_gb,
                     host_count: spec.host_count,
                     reduce_source: spec.reduce_source,
+                    nodes: spec.nodes,
                 }))
                 .await
                 .map(|r| r.into_inner())
@@ -342,6 +344,25 @@ impl GrpcClient {
             clients
                 .output
                 .fetch_output(Request::new(request))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
+    pub async fn list_task_outputs(
+        &mut self,
+        task_id: &str,
+        token: &str,
+    ) -> Result<hivemind_proto::ListTaskOutputsResponse, tonic::Status> {
+        let request = hivemind_proto::ListTaskOutputsRequest {
+            token: token.to_string(),
+            task_id: task_id.to_string(),
+        };
+        self.with_clients(|mut clients| async move {
+            clients
+                .artifact
+                .list_task_outputs(Request::new(request))
                 .await
                 .map(|r| r.into_inner())
         })

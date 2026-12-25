@@ -3,6 +3,7 @@ pub mod grpc_client;
 pub mod handlers;
 pub mod middleware;
 pub mod openai;
+pub mod p2p_host;
 pub mod routes;
 pub mod vpn_bootstrap;
 pub mod web_auth;
@@ -35,7 +36,9 @@ impl MasterApiServer {
         // Do not block UI startup on nodepool reachability in no-key mode. Remote
         // masters can still use login-driven VPN bootstrap before the overlay path exists.
         let grpc = GrpcClient::new(effective_nodepool_addr);
+        let file_host = p2p_host::start(&config, &grpc).await;
         let state = handlers::AppState {
+            file_host,
             grpc_client: grpc,
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(

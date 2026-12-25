@@ -85,6 +85,11 @@ pub fn verified_install(store: &Path, backend: &BackendEntry) -> Option<PathBuf>
     Some(dir)
 }
 
+/// The program in a backend's package that computes some of a model's layers.
+pub(crate) fn layer_engine_file() -> String {
+    format!("layer-engine{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// Unpacks a package into the store after checking it against the catalog. Returns the install directory.
 /// Nothing is left behind on failure.
 pub fn install_package(
@@ -141,11 +146,17 @@ pub fn install_package(
 }
 
 /// Zip entries carry no Unix permission bits, so extraction leaves the engine without an execute bit and
-/// the host cannot start it. Only the engine is made executable; the module library is only loaded.
+/// the host cannot start it. Only the engines are made executable; the module library is only loaded.
 #[cfg(unix)]
 fn mark_engine_executable(dir: &Path, engine_file: &str) -> Result<(), PackageError> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir.join(engine_file), fs::Permissions::from_mode(0o755))?;
+    for name in [engine_file, &layer_engine_file()] {
+        let path = dir.join(name);
+        // A package may come without the layer engine; it then cannot share a model.
+        if path.is_file() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
     Ok(())
 }
 
@@ -366,13 +377,17 @@ mod tests {
     fn the_installed_engine_is_executable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("exec");
-        let (zip, backend) = make_package(&dir, &good_listing(), &good_listing());
+        let mut listing = good_listing();
+        listing.push(("layer-engine", &b"layers"[..]));
+        let (zip, backend) = make_package(&dir, &listing, &listing);
         let installed = install_package(&dir.join("store"), &backend, &zip).expect("installs");
-        let engine_mode = fs::metadata(installed.join("engine.exe"))
-            .expect("engine")
-            .permissions()
-            .mode();
-        assert_eq!(engine_mode & 0o111, 0o111, "engine must be executable");
+        for name in ["engine.exe", "layer-engine"] {
+            let mode = fs::metadata(installed.join(name))
+                .expect("engine")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "{name} must be executable");
+        }
     }
 
     #[test]

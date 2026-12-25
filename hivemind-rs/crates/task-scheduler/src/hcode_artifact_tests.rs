@@ -619,6 +619,74 @@ mod hcode_artifacts {
     }
 
     #[tokio::test]
+    async fn a_reserved_verifier_reads_inputs_and_expired_inputs_are_deleted() {
+        let bytes = b"tensor bytes";
+        let Some((repo, fixture, task, _attempt, replica)) =
+            tensor_authorization_fixture("tensor_spot_check", bytes).await
+        else {
+            return;
+        };
+        sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE task_id = $1")
+            .bind(&task.task_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO managed_spot_checks (task_id, sampled, verifier, claimed_at, execution_id,
+                 worker_attempt_id, round_id, replica_id, request_digest)
+             VALUES ($1, true, 'verifier', NOW(), 'spot-exec', 'spot-attempt', 'spot-round',
+                 'spot-replica', $2)",
+        )
+        .bind(&task.task_id)
+        .bind(replica.request_digest.as_deref())
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let mut verifier = replica.clone();
+        verifier.claims.worker_id = Some("verifier".into());
+        verifier.execution_id = Some("spot-exec".into());
+        verifier.attempt_id = Some("spot-attempt".into());
+        verifier.consensus_round_id = Some("spot-round".into());
+        verifier.replica_id = Some("spot-replica".into());
+        let read = |claims: &WorkerExecutionClaims| {
+            let claims = claims.clone();
+            let repo = &repo;
+            async move {
+                repo.hcode_artifact_chunk_for_replica(&claims, "model", 0)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(read(&verifier).await, Some(bytes.to_vec()));
+        // The finished replica and a Worker without the reservation read nothing.
+        assert_eq!(read(&replica).await, None);
+        let mut other = verifier.clone();
+        other.claims.worker_id = Some("someone-else".into());
+        assert_eq!(read(&other).await, None);
+        sqlx::query("UPDATE managed_spot_checks SET claimed_at = NOW() - INTERVAL '16 minutes'")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(read(&verifier).await, None);
+
+        // Unexpired hcode inputs stay for a later re-run; expired ones are deleted.
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        sqlx::query(
+            "UPDATE general_compute_artifacts SET expires_at = NOW() - INTERVAL '1 second'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert!(repo.purge_staged_inputs().await.unwrap() >= 1);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM general_compute_artifact_chunks")
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn tensor_artifact_quota_serializes_concurrent_submissions() {
         let Some((p, fixture)) = pool("hcode_artifact_concurrent_quota").await else {
             return;
@@ -725,15 +793,21 @@ mod hcode_artifacts {
         task.deterministic = true;
         task.max_cpt = 100;
         let task = repo.create(&task).await.unwrap();
-        sqlx::query("UPDATE general_compute_artifacts SET complete = true, availability_status = 'available' WHERE task_id = $1")
-            .bind(&task.task_id).execute(&repo.pool).await.unwrap();
         async fn queued(repo: &TaskRepository) -> bool {
             repo.find_pending().await.unwrap().iter().any(|t| t.task_id == "p2p-task")
         }
 
-        // Central mode keeps the existing behaviour: no source is required.
+        // Central mode waits for the upload and needs no source.
+        assert!(!queued(&repo).await);
+        let uploaded = |complete: bool| {
+            format!("UPDATE general_compute_artifacts SET complete = {complete}, availability_status = '{}'",
+                if complete { "available" } else { "pending" })
+        };
+        sqlx::query(sqlx::AssertSqlSafe(uploaded(true))).execute(&repo.pool).await.unwrap();
         assert!(queued(&repo).await);
         assert!(repo.hcode_artifacts_ready(&task).await.unwrap());
+        // From here on Nodepool holds no bytes at all.
+        sqlx::query(sqlx::AssertSqlSafe(uploaded(false))).execute(&repo.pool).await.unwrap();
         assert!(!repo.hcode_task_uses_p2p("p2p-task").await.unwrap());
 
         // p2p mode waits for a source instead of reading Nodepool bytes.

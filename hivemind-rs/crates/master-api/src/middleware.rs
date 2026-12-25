@@ -65,6 +65,14 @@ pub async fn auth_middleware(
                     // for request routing / rate-limiting; nodepool remains the
                     // authority and validates the forwarded bearer token.
                     request.extensions_mut().insert(claims);
+                    if let Some(host) = &state.file_host {
+                        let owner = request
+                            .extensions()
+                            .get::<Claims>()
+                            .map(|claims| claims.sub.clone())
+                            .unwrap_or_default();
+                        host.note_token(&owner, &token);
+                    }
                     let gate_token = token.clone();
                     request.extensions_mut().insert(RawToken(token));
                     if !matches!(
@@ -332,6 +340,7 @@ mod api_token_gate_tests {
 
     fn state() -> AppState {
         AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

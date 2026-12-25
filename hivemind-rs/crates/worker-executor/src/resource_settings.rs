@@ -164,6 +164,8 @@ pub struct CatalogModel {
     pub context_length: u32,
     pub size_mb: u64,
     pub ram_mb: u64,
+    /// Successful requests for this model across the network in the last week.
+    pub recent_demand: u32,
     /// The most output a request may ask for on this computer, once the model is planned.
     pub max_output_tokens: Option<u32>,
     /// The context window this computer gives the model, once it is hosted. It follows the memory free here.
@@ -292,7 +294,7 @@ pub fn desired_hosting(
                     family: model.family.clone(),
                     size_mb: model.size_mb,
                     min_vram_mb: 0,
-                    demand_score: 1,
+                    demand_score: model.recent_demand,
                 })
                 .collect();
             select_models_to_host(
@@ -355,6 +357,8 @@ pub struct ResourceSettingsView {
     pub settings: ResourceSettings,
     pub accepts_tasks: bool,
     pub paused_reason: Option<String>,
+    /// Why the Worker takes fewer tasks at once, while it still accepts them.
+    pub throttle_reason: Option<String>,
     /// Whether the Worker can read a CPU, GPU, or battery temperature. Without one, the
     /// thermal rules cannot apply, and the page says so.
     pub temperature_detected: bool,
@@ -503,6 +507,7 @@ mod tests {
             context_length: 8192,
             size_mb,
             ram_mb: size_mb * 2,
+            recent_demand: 0,
             max_output_tokens: None,
             context_size: None,
             available,
@@ -510,6 +515,25 @@ mod tests {
             state: "not_downloaded".to_owned(),
             state_detail: String::new(),
         }
+    }
+
+    #[test]
+    fn automatic_hosting_prefers_the_model_requested_most() {
+        let mut popular = model("popular", 900, true);
+        popular.family = "popular".into();
+        popular.recent_demand = 7;
+        let mut small = model("small", 500, true);
+        small.family = "small".into();
+        let settings = ResourceSettings {
+            protection: ResourceProtectionPolicy {
+                max_disk_gb: 1,
+                ..ResourceProtectionPolicy::default()
+            },
+            models: ModelHostingPolicy::AutoRecommended,
+        };
+        // Both do not fit in 1 GB, so the order decides which one is hosted.
+        let (hosted, _) = desired_hosting(&settings, &[small, popular], 4).unwrap();
+        assert_eq!(hosted, vec!["popular".to_owned()]);
     }
 
     #[test]

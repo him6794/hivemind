@@ -6,8 +6,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
 chrono.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tonic.workspace = true
 uuid.workspace = true
 hivemind-auth = { path = "../auth" }
@@ -16,4 +21,3 @@ general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-
 
 [dev-dependencies]
 hivemind-config = { path = "../config" }
-tokio-stream.workspace = true

@@ -24,6 +24,9 @@ use rand::RngCore;
 pub const METAINFO_SUFFIX: &str = ".metainfo";
 /// How often a Worker re-announces the files it holds. Nodepool drops an announce after 180 seconds.
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How soon the announcer looks again while this Worker has no address for peers.
+const ADDRESS_RETRY: Duration = Duration::from_secs(5);
 /// Most peers asked for at once.
 const PEER_LIMIT: u32 = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,6 +123,10 @@ pub async fn fetch(
     if peers.is_empty() {
         return Err(DistributionError::NoPeers(artifact.label.clone()));
     }
+    // A new Worker's store is empty, down to its directories.
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(io_error)?;
+    }
     let options = DownloadOptions {
         max_bytes_per_sec: download_limit,
         ..DownloadOptions::default()
@@ -138,13 +145,23 @@ pub async fn fetch(
 pub struct SwarmClient {
     endpoint: Arc<Mutex<String>>,
     identity: IdentitySource,
+    dialer: Option<crate::layers::LayerDialer>,
 }
 
 impl SwarmClient {
-    /// `endpoint` is Nodepool's address, read on every call because it can change.
+    /// `endpoint` is Nodepool's address, read on every call because it can change. `dialer` turns overlay addresses
+    /// into ones this process can connect to: with the built-in overlay the system has no route to them.
     #[must_use]
-    pub fn new(endpoint: Arc<Mutex<String>>, identity: IdentitySource) -> Self {
-        Self { endpoint, identity }
+    pub fn new(
+        endpoint: Arc<Mutex<String>>,
+        identity: IdentitySource,
+        dialer: Option<crate::layers::LayerDialer>,
+    ) -> Self {
+        Self {
+            endpoint,
+            identity,
+            dialer,
+        }
     }
 
     async fn connect(
@@ -205,11 +222,21 @@ impl SwarmClient {
         if !reply.success {
             return Err(DistributionError::Nodepool(reply.status_message));
         }
-        Ok(reply
+        let listed = reply
             .peers
             .iter()
-            .filter_map(|peer| peer.peer_addr.parse::<SocketAddr>().ok())
-            .collect())
+            .filter_map(|peer| peer.peer_addr.parse::<SocketAddr>().ok());
+        let Some(dialer) = &self.dialer else {
+            return Ok(listed.collect());
+        };
+        let mut peers = Vec::new();
+        for peer in listed {
+            match dialer(peer.to_string()).await {
+                Ok(address) => peers.extend(address.parse::<SocketAddr>()),
+                Err(error) => tracing::debug!(%peer, %error, "a peer cannot be reached"),
+            }
+        }
+        Ok(peers)
     }
 
     /// Tells Nodepool this Worker holds `infohash` and serves it at `peer_addr`. `bytes_left` is zero for a
@@ -248,10 +275,13 @@ struct Held {
     file: PathBuf,
 }
 
+/// Gives the address peers dial for this Worker's files, or `None` while it has none.
+pub type SeedAddress = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
+
 /// The complete files this Worker serves to the swarm, through one listener.
 pub struct Offer {
     hub: Arc<SeedHub>,
-    advertise: SocketAddr,
+    advertise: SeedAddress,
     upload_limit: Mutex<Option<u64>>,
     held: Mutex<BTreeMap<[u8; 20], Held>>,
 }
@@ -259,7 +289,7 @@ pub struct Offer {
 impl Offer {
     /// `advertise` is the address peers dial. `upload_limit` is the most bytes per second served, `None` for no limit.
     #[must_use]
-    pub fn new(hub: Arc<SeedHub>, advertise: SocketAddr, upload_limit: Option<u64>) -> Self {
+    pub fn new(hub: Arc<SeedHub>, advertise: SeedAddress, upload_limit: Option<u64>) -> Self {
         Self {
             hub,
             advertise,
@@ -268,10 +298,10 @@ impl Offer {
         }
     }
 
-    /// The address peers dial to reach this Worker's files.
+    /// The address peers dial to reach this Worker's files, once there is one.
     #[must_use]
-    pub fn advertise(&self) -> SocketAddr {
-        self.advertise
+    pub fn advertise(&self) -> Option<SocketAddr> {
+        (self.advertise)()
     }
 
     /// Starts serving `file`, which must be complete and match `metainfo`.
@@ -370,8 +400,15 @@ pub fn spawn_announcer(client: Arc<SwarmClient>, offer: Arc<Offer>) -> tokio::ta
         let mut ticker = tokio::time::interval(ANNOUNCE_INTERVAL);
         loop {
             ticker.tick().await;
+            // The address is known soon after sign-in; waiting a whole interval for it would hide the files.
+            let address = loop {
+                match offer.advertise() {
+                    Some(address) => break address,
+                    None => tokio::time::sleep(ADDRESS_RETRY).await,
+                }
+            };
             for infohash in offer.offered() {
-                if let Err(error) = client.announce(&infohash, offer.advertise(), 0).await {
+                if let Err(error) = client.announce(&infohash, address, 0).await {
                     tracing::debug!(%error, %infohash, "a file could not be announced to Nodepool");
                 }
             }
@@ -411,7 +448,7 @@ mod tests {
         let (source, artifact, metainfo) = describe(dir.path(), "model.gguf", &bytes);
 
         let hub = SeedHub::new(8);
-        let offer = Offer::new(hub.clone(), "127.0.0.1:1".parse().expect("address"), None);
+        let offer = Offer::new(hub.clone(), Arc::new(|| None), None);
         offer
             .offer(&artifact.label, metainfo.clone(), source)
             .expect("offered");
@@ -423,7 +460,7 @@ mod tests {
         tokio::spawn(hub.clone().serve(listener));
 
         let target_dir = tempfile::tempdir().expect("tempdir");
-        let destination = target_dir.path().join("model.gguf");
+        let destination = target_dir.path().join("not/yet/there/model.gguf");
         fetch(&artifact, &metainfo, &destination, &[peer], None)
             .await
             .expect("fetched");
@@ -494,11 +531,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (path, _, metainfo) = describe(dir.path(), "model.gguf", &content(50_000));
         let hub = SeedHub::new(4);
-        let offer = Offer::new(
-            hub.clone(),
-            "127.0.0.1:1".parse().expect("address"),
-            Some(1 << 20),
-        );
+        let offer = Offer::new(hub.clone(), Arc::new(|| None), Some(1 << 20));
         offer
             .offer("model", metainfo.clone(), path)
             .expect("offered");

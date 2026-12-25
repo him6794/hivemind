@@ -129,7 +129,7 @@ impl GrpcHcodeArtifactProbeService {
             vpn,
             signer,
             verifier,
-            concurrent: Semaphore::new(8),
+            concurrent: Semaphore::new(64),
             #[cfg(test)]
             peer_url: None,
         })

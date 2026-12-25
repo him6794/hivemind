@@ -26,7 +26,18 @@ async fn a_real_server_gives_stable_greedy_output_and_exact_counts() {
     let mut config = ServerConfig::new(binary, model, 512, 2);
     config.startup_timeout = Duration::from_secs(120);
     config.request_timeout = Duration::from_secs(120);
-    let server = LlamaServer::start(&config, IsolationPolicy::UnsafeDevelopmentHost)
+    let policy = IsolationPolicy::UnsafeDevelopmentHost;
+    let host = greedy_twice(&config, policy).await;
+    if let Err(error) = IsolationPolicy::Required.require_backend() {
+        eprintln!("the sandbox was not tried: {error}");
+        return;
+    }
+    let sandboxed = greedy_twice(&config, IsolationPolicy::Required).await;
+    assert_eq!(sandboxed, host, "the sandbox changes nothing");
+}
+
+async fn greedy_twice(config: &ServerConfig, policy: IsolationPolicy) -> String {
+    let server = LlamaServer::start(config, policy)
         .await
         .expect("server starts after the key check passes");
     let request = CompletionRequest {
@@ -52,6 +63,7 @@ async fn a_real_server_gives_stable_greedy_output_and_exact_counts() {
     );
     assert_eq!(first.completion_tokens, 16);
     assert_eq!(first.stop_type, "limit");
+    first.content
 }
 
 #[tokio::test]

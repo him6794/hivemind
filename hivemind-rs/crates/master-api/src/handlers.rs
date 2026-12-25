@@ -24,6 +24,8 @@ use crate::middleware::AuthUser;
 /// authority for token validation and authorization.
 #[derive(Clone)]
 pub struct AppState {
+    /// Serves submitted files to Workers from this machine. None when it cannot.
+    pub file_host: Option<Arc<hivemind_artifact_peer::host::OwnerHost>>,
     pub grpc_client: GrpcClient,
     pub config: HivemindConfig,
     pub task_submit_limiter: Arc<tokio::sync::Mutex<TaskSubmitRateLimiter>>,
@@ -203,7 +205,7 @@ pub struct RemoveWorkerBody {
     pub worker_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneralComputeArtifactChunkBody {
     pub artifact_id: String,
@@ -1122,7 +1124,7 @@ fn vpn_bootstrap_http_status(state: hivemind_client_runtime::VpnBootstrapState) 
 /// token enrolls the VPN through the same token-only path the middleware gate
 /// uses. A remote Master whose Nodepool is reachable only over the VPN must
 /// already hold an enrolled overlay, which website sign-in provides. Without
-/// one, this returns 502 and the caller signs in through the website first.
+/// one, this returns 503 and the caller signs in through the website first.
 pub async fn login(
     State(state): State<AppState>,
     Json(body): Json<LoginBody>,
@@ -1140,7 +1142,7 @@ pub async fn login(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(LoginResponse {
                 success: false,
-                message: "External overlay enrollment is required before Master login".into(),
+                message: "External overlay enrollment is required before Master login. Sign in through the website first.".into(),
                 token: None,
             }),
         );
@@ -1581,6 +1583,8 @@ pub struct JobItemBody {
     pub output_truncated: bool,
     pub status_message: String,
     pub input_bytes: i64,
+    /// The pipeline node this item runs. Empty for a plain job.
+    pub node_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1648,6 +1652,7 @@ pub async fn create_job(
         storage_gb: body.storage_gb,
         host_count: body.host_count,
         reduce_source: body.reduce_source,
+        nodes: Vec::new(),
     };
     let mut grpc = state.grpc_client.clone();
     match grpc
@@ -1684,6 +1689,162 @@ pub async fn create_job(
                 job_max_cpt: 0,
             }),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PipelineNodeBody {
+    pub node_id: String,
+    /// The program of an `hcode` or DSL node.
+    #[serde(default)]
+    pub source: String,
+    /// Any JSON value. Absent means null.
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub max_cpt: i64,
+    /// Any runtime a task can be submitted with. Absent means `hcode`.
+    #[serde(default, alias = "kind")]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub general_compute_manifest_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub managed_gpu_manifest_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub managed_dsl_backend_id: Option<String>,
+    #[serde(default)]
+    pub managed_dsl_semantics_manifest_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePipelineBody {
+    #[serde(default)]
+    pub name: String,
+    /// Zero means the sum of the node caps.
+    #[serde(default)]
+    pub budget_cpt: i64,
+    pub nodes: Vec<PipelineNodeBody>,
+    #[serde(default)]
+    pub replica_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PipelineCreatedResponse {
+    pub success: bool,
+    pub message: String,
+    pub pipeline_id: String,
+    pub node_count: i64,
+    pub budget_cpt: i64,
+}
+
+/// POST /api/pipelines
+///
+/// A pipeline is a job whose items depend on each other, so it is listed, read and cancelled as one.
+pub async fn create_pipeline(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    Json(body): Json<CreatePipelineBody>,
+) -> (StatusCode, Json<PipelineCreatedResponse>) {
+    let refuse = |status: StatusCode, message: String| {
+        (
+            status,
+            Json(PipelineCreatedResponse {
+                success: false,
+                message,
+                pipeline_id: String::new(),
+                node_count: 0,
+                budget_cpt: 0,
+            }),
+        )
+    };
+    let nodes = body
+        .nodes
+        .into_iter()
+        .map(|node| hivemind_proto::JobNode {
+            node_id: node.node_id,
+            source: node.source,
+            input: node
+                .input
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            depends_on: node.depends_on,
+            max_cpt: node.max_cpt,
+            runtime: node.runtime.unwrap_or_default(),
+            general_compute_manifest_json: node
+                .general_compute_manifest_json
+                .map(|value| value.to_string().into_bytes())
+                .unwrap_or_default(),
+            managed_gpu_manifest_json: node
+                .managed_gpu_manifest_json
+                .map(|value| value.to_string().into_bytes())
+                .unwrap_or_default(),
+            managed_dsl_backend_id: node.managed_dsl_backend_id.unwrap_or_default(),
+            managed_dsl_semantics_manifest_sha256: node
+                .managed_dsl_semantics_manifest_sha256
+                .unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
+    if nodes.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, "a pipeline needs nodes".into());
+    }
+    let spec = JobSpec {
+        job_max_cpt: body.budget_cpt,
+        replica_count: body.replica_count,
+        nodes,
+        ..Default::default()
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc
+        .create_job(&token, &body.name, "", Vec::new(), spec)
+        .await
+    {
+        Ok(resp) if resp.success => (
+            StatusCode::CREATED,
+            Json(PipelineCreatedResponse {
+                success: true,
+                message: resp.status_message,
+                pipeline_id: resp.job_id,
+                node_count: resp.item_count,
+                budget_cpt: resp.job_max_cpt,
+            }),
+        ),
+        Ok(resp) => refuse(StatusCode::BAD_REQUEST, resp.status_message),
+        Err(status) => refuse(token_status_code(&status), status.message().to_string()),
+    }
+}
+
+/// GET /api/pipelines/:pipeline_id
+pub async fn get_pipeline(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath(pipeline_id): AxumPath<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut grpc = state.grpc_client.clone();
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success": false, "message": message})),
+        )
+    };
+    let job = match grpc.get_job(&token, &pipeline_id).await {
+        Ok(resp) if resp.success => resp.job.map(job_body),
+        Ok(resp) => return refuse(StatusCode::NOT_FOUND, &resp.status_message),
+        Err(status) => return refuse(token_status_code(&status), status.message()),
+    };
+    // A pipeline holds at most 64 nodes, so one page carries all of them.
+    match grpc.list_job_items(&token, &pipeline_id, 0, 100).await {
+        Ok(resp) if resp.success => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "message": resp.status_message,
+                "pipeline": job,
+                "nodes": resp.items.into_iter().map(job_item_body).collect::<Vec<_>>(),
+            })),
+        ),
+        Ok(resp) => refuse(StatusCode::NOT_FOUND, &resp.status_message),
+        Err(status) => refuse(token_status_code(&status), status.message()),
     }
 }
 
@@ -1748,6 +1909,22 @@ pub async fn get_job(
     }
 }
 
+fn job_item_body(item: hivemind_proto::JobItemView) -> JobItemBody {
+    JobItemBody {
+        index: item.index,
+        task_id: item.task_id,
+        state: item.state,
+        max_cpt: item.max_cpt,
+        billed_cpt: item.billed_cpt,
+        output_preview: item.output_preview,
+        output_bytes: item.output_bytes,
+        output_truncated: item.output_truncated,
+        status_message: item.status_message,
+        input_bytes: item.input_bytes,
+        node_id: item.node_id,
+    }
+}
+
 /// GET /api/jobs/:job_id/items?offset=0&limit=50
 pub async fn list_job_items(
     State(state): State<AppState>,
@@ -1791,22 +1968,7 @@ pub async fn list_job_items(
                 success: true,
                 message: resp.status_message,
                 total: resp.total,
-                items: resp
-                    .items
-                    .into_iter()
-                    .map(|item| JobItemBody {
-                        index: item.index,
-                        task_id: item.task_id,
-                        state: item.state,
-                        max_cpt: item.max_cpt,
-                        billed_cpt: item.billed_cpt,
-                        output_preview: item.output_preview,
-                        output_bytes: item.output_bytes,
-                        output_truncated: item.output_truncated,
-                        status_message: item.status_message,
-                        input_bytes: item.input_bytes,
-                    })
-                    .collect(),
+                items: resp.items.into_iter().map(job_item_body).collect(),
             }),
         ),
         Ok(resp) => (
@@ -1921,14 +2083,15 @@ pub async fn create_task(
     if let Some(response) = enforce_task_submit_rate_limit(&state, &owner).await {
         return response;
     }
-    create_task_from_submission(state, token, TaskSubmission { body }).await
+    create_task_from_submission(state, claims.sub, token, TaskSubmission { body }).await
 }
 
 /// POST /api/tasks/:task_id/general-compute/artifacts/chunk
 ///
-/// Master is only an authenticated HTTP-to-gRPC proxy. Nodepool validates the
-/// user token, task ownership, mutable task state, and persisted manifest
-/// coordinates before writing any bytes.
+/// A file of a task this Master hosts stays on this machine, checked against the manifest the
+/// task was created with. For any other task the Master only forwards the chunk: Nodepool
+/// validates the user token, task ownership, mutable task state, and persisted manifest
+/// coordinates before staging any bytes.
 pub async fn upload_general_compute_artifact_chunk(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
@@ -1961,6 +2124,43 @@ pub async fn upload_general_compute_artifact_chunk(
                 accepted_chunks: 0,
             }),
         );
+    }
+    if let Some(host) = state.file_host.clone() {
+        let (task, chunk) = (task_id.clone(), body.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            host.put_chunk(
+                &task,
+                &chunk.artifact_id,
+                chunk.offset,
+                &chunk.sha256,
+                &chunk.bytes,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        match stored {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::OK,
+                    Json(GeneralComputeArtifactChunkResponse {
+                        success: true,
+                        message: "kept on this machine for the task's Workers".into(),
+                        accepted_chunks: 1,
+                    }),
+                )
+            }
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(GeneralComputeArtifactChunkResponse {
+                        success: false,
+                        message: error.to_string(),
+                        accepted_chunks: 0,
+                    }),
+                )
+            }
+        }
     }
     let offset = match i64::try_from(body.offset) {
         Ok(offset) => offset,
@@ -2007,8 +2207,86 @@ pub async fn upload_general_compute_artifact_chunk(
     }
 }
 
+/// Reserves space for a task's files on this machine, when Workers can fetch them from here.
+///
+/// `p2p_artifacts` true requires it and never lets the files reach Nodepool; false turns it off.
+/// Without it, hosting is used whenever this Master is on the overlay.
+async fn host_task_files(
+    state: &AppState,
+    account: &str,
+    token: &str,
+    body: &CreateTaskBody,
+    input: &str,
+) -> Result<
+    Option<Arc<hivemind_artifact_peer::host::OwnerHost>>,
+    Box<(StatusCode, Json<TaskResponse>)>,
+> {
+    let refuse = |status: StatusCode, message: String| {
+        Box::new((
+            status,
+            Json(TaskResponse {
+                success: false,
+                message,
+                task: None,
+            }),
+        ))
+    };
+    let required = body.p2p_artifacts == Some(true);
+    let files = (body.runtime.as_deref().map(str::trim) == Some("hcode"))
+        .then(|| general_compute_runtime::hcode_artifacts::parse_input(input))
+        .transpose()
+        .map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?
+        .flatten()
+        .map(|envelope| envelope.artifacts);
+    let Some(files) = files else {
+        return if required {
+            Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "p2p_artifacts requires an hcode task with tensor artifacts".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if body.p2p_artifacts == Some(false) {
+        return Ok(None);
+    }
+    // An API token has no account name here and cannot register this machine as a source.
+    let host = match &state.file_host {
+        Some(host) if !account.is_empty() && host.available().await => host.clone(),
+        _ if required => {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this Master is not on the overlay, so Workers cannot fetch files from it; \
+                 sign in with a password session and retry"
+                    .into(),
+            ))
+        }
+        _ => return Ok(None),
+    };
+    let (owner, token, task_id) = (account.to_owned(), token.to_owned(), body.task_id.clone());
+    let store = host.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        store.prepare(&owner, &token, &task_id, files, required)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    match prepared {
+        Ok(()) => Ok(Some(host)),
+        Err(error) if error.to_string() == "task_id already exists" => {
+            Err(refuse(StatusCode::CONFLICT, error.to_string()))
+        }
+        Err(error) if required => Err(refuse(StatusCode::INSUFFICIENT_STORAGE, error.to_string())),
+        Err(error) => {
+            tracing::warn!(%error, "task files will be staged on Nodepool instead");
+            Ok(None)
+        }
+    }
+}
+
 async fn create_task_from_submission(
     state: AppState,
+    account: String,
     token: String,
     submission: TaskSubmission,
 ) -> (StatusCode, Json<TaskResponse>) {
@@ -2083,6 +2361,10 @@ async fn create_task_from_submission(
         .transpose()
         .unwrap_or_default()
         .unwrap_or_default();
+    let hosted = match host_task_files(&state, &account, &token, &body, &ts).await {
+        Ok(hosted) => hosted,
+        Err(response) => return *response,
+    };
     let req = ProtoResourceSpec {
         cpu_cores: 0,
         memory_mb: body.memory_gb.unwrap_or(0) as i64 * 1024,
@@ -2095,7 +2377,7 @@ async fn create_task_from_submission(
         storage_available_gb: 0,
         score_suite: None,
     };
-    match grpc
+    let created = grpc
         .upload_task(
             &body.task_id,
             &ts,
@@ -2115,11 +2397,16 @@ async fn create_task_from_submission(
             body.managed_consensus_version.unwrap_or(0),
             body.managed_replica_count.unwrap_or(0),
             body.managed_quorum.unwrap_or(0),
-            body.p2p_artifacts.unwrap_or(false),
+            hosted.is_some(),
             output_storage,
         )
-        .await
-    {
+        .await;
+    if let Some(host) = hosted {
+        if !created.as_ref().is_ok_and(|response| response.success) {
+            host.discard(&body.task_id);
+        }
+    }
+    match created {
         Ok(resp) => {
             let s = if resp.success {
                 StatusCode::CREATED
@@ -2555,6 +2842,41 @@ pub async fn get_task_output(
                 "available_shards": reply.available_shards,
                 "data_hex": hex::encode(reply.bytes),
                 "expires_at_unix_ms": reply.expires_at_unix_ms,
+            })),
+        ),
+        Err(status) => refuse(token_status_code(&status), status.message()),
+    }
+}
+
+/// GET /api/tasks/:task_id/outputs
+///
+/// Names, digests and sizes only. Nodepool answers for the task's owner alone.
+pub async fn list_task_outputs(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath(task_id): AxumPath<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success":false,"message":message})),
+        )
+    };
+    let Some(task_id) = normalized_task_id(&task_id) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid task_id");
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc.list_task_outputs(&task_id, &token).await {
+        Ok(reply) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "outputs": reply.outputs.into_iter().map(|output| serde_json::json!({
+                    "name": output.name,
+                    "sha256": output.sha256,
+                    "size_bytes": output.size_bytes,
+                    "holder_count": output.holder_count,
+                })).collect::<Vec<_>>(),
             })),
         ),
         Err(status) => refuse(token_status_code(&status), status.message()),
@@ -4098,6 +4420,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_managed_source_is_rejected_before_nodepool_rpc() {
         let state = AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:0"),
             config: HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),
@@ -4109,9 +4432,13 @@ mod tests {
             1,
         );
 
-        let (status, response) =
-            create_task_from_submission(state, "unused-token".into(), TaskSubmission { body })
-                .await;
+        let (status, response) = create_task_from_submission(
+            state,
+            String::new(),
+            "unused-token".into(),
+            TaskSubmission { body },
+        )
+        .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(response.message, "hcode task_source exceeds the byte limit");

@@ -106,6 +106,19 @@ pub fn create_router(state: AppState) -> Router {
             "/api/jobs/:job_id/cancel",
             post(super::handlers::cancel_job),
         )
+        .route(
+            "/api/pipelines",
+            post(super::handlers::create_pipeline)
+                .layer(DefaultBodyLimit::max(JOB_CREATE_BODY_MAX_BYTES)),
+        )
+        .route(
+            "/api/pipelines/:pipeline_id",
+            get(super::handlers::get_pipeline),
+        )
+        .route(
+            "/api/pipelines/:pipeline_id/cancel",
+            post(super::handlers::cancel_job),
+        )
         .route("/api/tasks/quote", post(super::handlers::quote_task))
         .route(
             "/api/tasks/dry-run",
@@ -140,6 +153,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/tasks/:task_id/log",
             get(super::handlers::get_task_log),
+        )
+        .route(
+            "/api/tasks/:task_id/outputs",
+            get(super::handlers::list_task_outputs),
         )
         .route(
             "/api/tasks/:task_id/outputs/:name",
@@ -218,6 +235,7 @@ mod tests {
     async fn vpn_routes_reject_missing_bearer_before_bootstrap() {
         let config = hivemind_config::HivemindConfig::default();
         let app = super::create_router(AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),
@@ -298,6 +316,7 @@ mod tests {
 
     fn task_route_app() -> Router {
         let state = AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

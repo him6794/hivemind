@@ -66,6 +66,19 @@ pub fn llm_infer_task_id(request_id: &str) -> String {
     format!("{LLM_INFER_TASK_ID_PREFIX}{request_id}")
 }
 
+/// Task id that binds a worker-execution token to one Worker's part in a request whose layers are shared. Naming the
+/// endpoint lets the Worker before it check where it is about to connect.
+#[must_use]
+pub fn llm_layer_task_id(
+    request_id: &str,
+    model_id: &str,
+    start_layer: u32,
+    end_layer: u32,
+    endpoint: &str,
+) -> String {
+    format!("llm-layer:{request_id}:{start_layer}-{end_layer}:{endpoint}:{model_id}")
+}
+
 /// Extended claims remain backward-compatible with legacy execution tokens;
 /// general-compute consumers must require every optional identity field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
