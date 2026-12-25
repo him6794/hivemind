@@ -85,6 +85,7 @@ export function parseSseChatChunk(rawLine) {
   }
   try {
     const parsed = JSON.parse(payload);
+    if (parsed.error) return { done: false, delta: '', error: llmStreamError(parsed.error) };
     const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
     const delta =
       choice?.delta?.content ??
@@ -99,10 +100,39 @@ export function parseSseChatChunk(rawLine) {
       finishReason: choice?.finish_reason ?? null,
       usage: parsed.usage ?? null,
       workerId: parsed.hivemind_worker_id ?? null,
+      timing: parsed.hivemind_timing ?? null,
     };
   } catch {
     return null;
   }
+}
+
+// A failure the Master reports after the answer has started, when the HTTP status can no longer change.
+function llmStreamError({ code, message: detail } = {}) {
+  if (code === 'insufficient_quota') return localeError(NOT_ENOUGH_CPT);
+  if (code === 'incomplete') return localeError(ANSWER_CUT_SHORT);
+  return llmHttpError(0, detail);
+}
+
+export const ANSWER_CUT_SHORT = 'The answer ended before it was complete. Send the message again.';
+const NOT_ENOUGH_CPT = 'Your CPT balance is too low for this request.';
+
+function positiveNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+// What the chat shows under a finished answer, or null when the Master sent no figures.
+export function answerStats({ usage, timing } = {}) {
+  const tokens = positiveNumber(usage?.completion_tokens);
+  const rate = positiveNumber(timing?.tokens_per_second);
+  const firstMs = positiveNumber(timing?.time_to_first_token_ms);
+  if (tokens === null && rate === null && firstMs === null) return null;
+  return {
+    tokens,
+    rate: rate === null ? null : rate.toFixed(1),
+    firstTokenSeconds: firstMs === null ? null : (firstMs / 1000).toFixed(1),
+  };
 }
 
 export function formatOpenAiSnippets({ baseUrl, apiKey, model } = {}) {
@@ -215,6 +245,7 @@ const KNOWN_CHAT_FAILURES = new Map([
 // An HTTP failure from the Master. A known chat failure is worded here; other server words are shown as
 // they are; otherwise the message is worded here so that it can be translated.
 export function llmHttpError(status, serverMessage = '') {
+  if (status === 402) return localeError(NOT_ENOUGH_CPT);
   const detail = typeof serverMessage === 'string' ? serverMessage.trim() : '';
   if (detail) {
     const known = KNOWN_CHAT_FAILURES.get(detail);

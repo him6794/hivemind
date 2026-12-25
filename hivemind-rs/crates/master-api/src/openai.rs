@@ -17,6 +17,7 @@ use hivemind_proto::{
 };
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
@@ -29,7 +30,43 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 pub struct OpenAiChatMessage {
     pub role: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<MessageContent>,
+}
+
+/// Editors and chat front ends send either plain text or a list of typed parts.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl MessageContent {
+    /// The text of the message, or the kind of the first part that is not text.
+    fn into_text(self) -> Result<String, String> {
+        match self {
+            Self::Text(text) => Ok(text),
+            Self::Parts(parts) => {
+                let mut texts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    if part.kind != "text" {
+                        return Err(part.kind);
+                    }
+                    texts.push(part.text);
+                }
+                Ok(texts.join("\n"))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +75,9 @@ pub struct ChatCompletionsRequest {
     pub messages: Vec<OpenAiChatMessage>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// The newer name of `max_tokens`; it wins when both are sent.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -112,6 +152,10 @@ pub fn openai_error_response(
         .into_response()
 }
 
+fn is_insufficient_balance(status: &tonic::Status) -> bool {
+    status.message().starts_with("insufficient CPT balance")
+}
+
 pub fn map_grpc_status_to_openai_error(status: &tonic::Status) -> Response {
     let (http_status, error_type, code) = match status.code() {
         tonic::Code::InvalidArgument => (
@@ -130,10 +174,21 @@ pub fn map_grpc_status_to_openai_error(status: &tonic::Status) -> Response {
             "permission_denied",
         ),
         tonic::Code::NotFound => (StatusCode::NOT_FOUND, "not_found_error", "model_not_found"),
+        // Every Worker is busy: worth trying again, unlike an account without enough CPT.
         tonic::Code::ResourceExhausted => (
             StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "rate_limit_exceeded",
+        ),
+        tonic::Code::FailedPrecondition if is_insufficient_balance(status) => (
+            StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
             "insufficient_quota",
+        ),
+        tonic::Code::FailedPrecondition => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "failed_precondition",
         ),
         tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -268,6 +323,12 @@ pub fn format_chat_sse_chunk(chunk: &LlmInferChunk, created: i64) -> serde_json:
         "hivemind_data_privacy": chunk.data_privacy,
     });
 
+    add_usage(&mut payload, chunk);
+    payload
+}
+
+/// The last chunk says what the answer used.
+fn add_usage(payload: &mut serde_json::Value, chunk: &LlmInferChunk) {
     if chunk.done && (chunk.prompt_tokens > 0 || chunk.completion_tokens > 0) {
         payload["usage"] = serde_json::json!({
             "prompt_tokens": chunk.prompt_tokens,
@@ -275,7 +336,6 @@ pub fn format_chat_sse_chunk(chunk: &LlmInferChunk, created: i64) -> serde_json:
             "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
         });
     }
-    payload
 }
 
 pub fn format_legacy_sse_chunk(chunk: &LlmInferChunk, created: i64) -> serde_json::Value {
@@ -288,7 +348,7 @@ pub fn format_legacy_sse_chunk(chunk: &LlmInferChunk, created: i64) -> serde_jso
     } else {
         None
     };
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "id": format!("cmpl-{}", chunk.request_id),
         "object": "text_completion",
         "created": created,
@@ -299,7 +359,147 @@ pub fn format_legacy_sse_chunk(chunk: &LlmInferChunk, created: i64) -> serde_jso
             "finish_reason": finish_reason,
         }],
         "hivemind_worker_id": chunk.worker_id,
-    })
+    });
+    add_usage(&mut payload, chunk);
+    payload
+}
+
+/// How fast an answer arrived at this Master, network included.
+struct StreamTiming {
+    asked: Instant,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl StreamTiming {
+    fn new(asked: Instant) -> Self {
+        Self {
+            asked,
+            first: None,
+            last: None,
+        }
+    }
+
+    fn text_arrived(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    /// `None` before any text. The rate leaves out the first token, which the wait for the prompt belongs to.
+    fn summary(&self, completion_tokens: u32) -> Option<serde_json::Value> {
+        let (first, last) = (self.first?, self.last?);
+        let seconds = last.duration_since(first).as_secs_f64();
+        let rate = (completion_tokens > 1 && seconds > 0.0)
+            .then(|| (f64::from(completion_tokens - 1) / seconds * 10.0).round() / 10.0);
+        Some(serde_json::json!({
+            "time_to_first_token_ms": first.duration_since(self.asked).as_millis() as u64,
+            "tokens_per_second": rate,
+        }))
+    }
+}
+
+fn stream_error(message: &str, code: &str) -> Event {
+    let body = serde_json::json!({
+        "error": { "message": message, "type": "stream_error", "code": code }
+    });
+    Event::default().data(body.to_string())
+}
+
+/// Passes an answer on as server-sent events. A failure is an `error` event, never a silent end.
+async fn relay_sse<S>(
+    mut answer: S,
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+    format: fn(&LlmInferChunk, i64) -> serde_json::Value,
+    asked: Instant,
+) where
+    S: tokio_stream::Stream<Item = Result<LlmInferChunk, tonic::Status>> + Unpin,
+{
+    let created = unix_now_secs();
+    let mut timing = StreamTiming::new(asked);
+    loop {
+        // Dropping the answer stops the Worker, so a client that left does not pay for the rest.
+        let item = tokio::select! {
+            item = answer.next() => item,
+            () = tx.closed() => return,
+        };
+        let chunk = match item {
+            Some(Ok(chunk)) if chunk.error_message.is_empty() => chunk,
+            Some(Ok(chunk)) => {
+                let _ = tx
+                    .send(Ok(stream_error(&chunk.error_message, "upstream_error")))
+                    .await;
+                return;
+            }
+            Some(Err(status)) => {
+                let code = if is_insufficient_balance(&status) {
+                    "insufficient_quota"
+                } else {
+                    "grpc_stream_error"
+                };
+                let _ = tx.send(Ok(stream_error(status.message(), code))).await;
+                return;
+            }
+            None => {
+                let message = "The answer ended before it was complete.";
+                let _ = tx.send(Ok(stream_error(message, "incomplete"))).await;
+                return;
+            }
+        };
+        if !chunk.delta_content.is_empty() {
+            timing.text_arrived(Instant::now());
+        }
+        let mut json = format(&chunk, created);
+        if chunk.done {
+            if let Some(summary) = timing.summary(chunk.completion_tokens) {
+                json["hivemind_timing"] = summary;
+            }
+        }
+        if tx
+            .send(Ok(Event::default().data(json.to_string())))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if chunk.done {
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
+        }
+    }
+}
+
+fn sse_response(
+    answer: tonic::Streaming<LlmInferChunk>,
+    routing: &LlmRoutingOptions,
+    format: fn(&LlmInferChunk, i64) -> serde_json::Value,
+    asked: Instant,
+) -> Response {
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(relay_sse(answer, tx, format, asked));
+    let mut resp = Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let private =
+        routing.own_devices_only || routing.trust_tier.eq_ignore_ascii_case("tier0_private");
+    attach_disclosure_headers(
+        resp.headers_mut(),
+        if private {
+            "private-tier0"
+        } else {
+            "public-unencrypted-to-worker"
+        },
+        if routing.trust_tier.is_empty() {
+            "tier1_public"
+        } else {
+            &routing.trust_tier
+        },
+        "stream",
+        "",
+        false,
+    );
+    resp
 }
 
 // =============================================================================
@@ -381,22 +581,38 @@ pub async fn chat_completions(
         );
     }
 
+    let mut messages = Vec::with_capacity(body.messages.len());
+    for message in body.messages {
+        let content = match message.content.map(MessageContent::into_text) {
+            None => String::new(),
+            Some(Ok(text)) => text,
+            Some(Err(kind)) => {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "unsupported_content",
+                    format!("Message parts of type `{kind}` are not supported; send text."),
+                )
+            }
+        };
+        messages.push(LlmChatMessage {
+            role: message.role,
+            content,
+        });
+    }
+
     let request_id = Uuid::new_v4().to_string();
     let routing = parse_routing_headers(&headers);
     let rpc_req = LlmInferRequest {
         token,
         request_id: request_id.clone(),
         model_id: body.model.clone(),
-        messages: body
-            .messages
-            .into_iter()
-            .map(|m| LlmChatMessage {
-                role: m.role,
-                content: m.content,
-            })
-            .collect(),
+        messages,
         prompt: String::new(),
-        max_tokens: body.max_tokens.unwrap_or(512),
+        max_tokens: body
+            .max_completion_tokens
+            .or(body.max_tokens)
+            .unwrap_or(512),
         temperature: body.temperature.unwrap_or(0.7),
         top_p: body.top_p.unwrap_or(0.95),
         stop: body.stop.map(StopParam::into_vec).unwrap_or_default(),
@@ -406,85 +622,11 @@ pub async fn chat_completions(
 
     let mut grpc = state.grpc_client.clone();
     let created = unix_now_secs();
+    let asked = Instant::now();
 
     if body.stream {
         match grpc.llm_infer_stream(rpc_req).await {
-            Ok(stream) => {
-                let privacy = if routing.own_devices_only
-                    || routing.trust_tier.eq_ignore_ascii_case("tier0_private")
-                {
-                    "private-tier0"
-                } else {
-                    "public-unencrypted-to-worker"
-                };
-                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
-                tokio::spawn(async move {
-                    let mut inner = stream;
-                    while let Some(item) = inner.next().await {
-                        match item {
-                            Ok(chunk) => {
-                                if !chunk.error_message.is_empty() {
-                                    let err_json = serde_json::json!({
-                                        "error": {
-                                            "message": chunk.error_message,
-                                            "type": "stream_error",
-                                            "code": "upstream_error",
-                                        }
-                                    });
-                                    let _ = tx
-                                        .send(Ok(Event::default().data(err_json.to_string())))
-                                        .await;
-                                    break;
-                                }
-                                let json = format_chat_sse_chunk(&chunk, created);
-                                if tx
-                                    .send(Ok(Event::default().data(json.to_string())))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if chunk.done {
-                                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let err_json = serde_json::json!({
-                                    "error": {
-                                        "message": err.message(),
-                                        "type": "stream_error",
-                                        "code": "grpc_stream_error",
-                                    }
-                                });
-                                let _ = tx
-                                    .send(Ok(Event::default().data(err_json.to_string())))
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                });
-                let sse_stream = ReceiverStream::new(rx);
-                let mut resp = Sse::new(sse_stream)
-                    .keep_alive(KeepAlive::default())
-                    .into_response();
-                resp.headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                attach_disclosure_headers(
-                    resp.headers_mut(),
-                    privacy,
-                    if routing.trust_tier.is_empty() {
-                        "tier1_public"
-                    } else {
-                        &routing.trust_tier
-                    },
-                    "stream",
-                    "",
-                    false,
-                );
-                resp
-            }
+            Ok(stream) => sse_response(stream, &routing, format_chat_sse_chunk, asked),
             Err(status) => map_grpc_status_to_openai_error(&status),
         }
     } else {
@@ -578,38 +720,11 @@ pub async fn legacy_completions(
 
     let mut grpc = state.grpc_client.clone();
     let created = unix_now_secs();
+    let asked = Instant::now();
 
     if body.stream {
         match grpc.llm_infer_stream(rpc_req).await {
-            Ok(stream) => {
-                let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
-                tokio::spawn(async move {
-                    let mut inner = stream;
-                    while let Some(item) = inner.next().await {
-                        match item {
-                            Ok(chunk) => {
-                                let json = format_legacy_sse_chunk(&chunk, created);
-                                if tx
-                                    .send(Ok(Event::default().data(json.to_string())))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                if chunk.done {
-                                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
-                let sse_stream = ReceiverStream::new(rx);
-                Sse::new(sse_stream)
-                    .keep_alive(KeepAlive::default())
-                    .into_response()
-            }
+            Ok(stream) => sse_response(stream, &routing, format_legacy_sse_chunk, asked),
             Err(status) => map_grpc_status_to_openai_error(&status),
         }
     } else {
@@ -866,6 +981,118 @@ mod tests {
         let vd = format_chat_sse_chunk(&done_chunk, 1_700_000_000);
         assert_eq!(vd["choices"][0]["finish_reason"], "stop");
         assert_eq!(vd["usage"]["total_tokens"], 46);
+    }
+
+    async fn relayed(items: Vec<Result<LlmInferChunk, tonic::Status>>) -> String {
+        let (tx, rx) = mpsc::channel(32);
+        relay_sse(
+            tokio_stream::iter(items),
+            tx,
+            format_chat_sse_chunk,
+            Instant::now(),
+        )
+        .await;
+        let body = Sse::new(ReceiverStream::new(rx))
+            .into_response()
+            .into_body();
+        String::from_utf8(axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec()).unwrap()
+    }
+
+    fn piece(text: &str) -> LlmInferChunk {
+        LlmInferChunk {
+            delta_content: text.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_answer_never_ends_silently() {
+        let done = Ok(LlmInferChunk {
+            done: true,
+            prompt_tokens: 3,
+            completion_tokens: 2,
+            ..Default::default()
+        });
+        let whole = relayed(vec![Ok(piece("a")), Ok(piece("b")), done]).await;
+        assert!(whole.contains("time_to_first_token_ms") && whole.contains("tokens_per_second"));
+        assert!(whole.contains("\"total_tokens\":5") && whole.trim_end().ends_with("[DONE]"));
+
+        let cut = relayed(vec![Ok(piece("a"))]).await;
+        assert!(cut.contains("\"code\":\"incomplete\"") && !cut.contains("[DONE]"));
+        let broke = tonic::Status::failed_precondition("insufficient CPT balance: 1");
+        let refused = relayed(vec![Err(broke)]).await;
+        assert!(refused.contains("\"code\":\"insufficient_quota\""));
+    }
+
+    #[tokio::test]
+    async fn an_answer_nobody_reads_is_dropped_at_once() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let silent = tokio_stream::pending::<Result<LlmInferChunk, tonic::Status>>();
+        let relay = relay_sse(silent, tx, format_chat_sse_chunk, Instant::now());
+        tokio::time::timeout(std::time::Duration::from_secs(5), relay)
+            .await
+            .expect("the relay stops when the client is gone");
+    }
+
+    #[test]
+    fn the_token_rate_leaves_out_the_wait_for_the_first_token() {
+        let asked = Instant::now();
+        let at = |ms| asked + std::time::Duration::from_millis(ms);
+        let mut timing = StreamTiming::new(asked);
+        assert!(timing.summary(5).is_none());
+        timing.text_arrived(at(4000));
+        assert!(timing.summary(1).unwrap()["tokens_per_second"].is_null());
+        timing.text_arrived(at(6000));
+        let summary = timing.summary(21).unwrap();
+        assert_eq!(summary["time_to_first_token_ms"], 4000);
+        assert_eq!(summary["tokens_per_second"], 10.0);
+    }
+
+    #[test]
+    fn message_content_is_text_or_text_parts() {
+        let text = |json: &str| {
+            serde_json::from_str::<OpenAiChatMessage>(json)
+                .unwrap()
+                .content
+                .map(MessageContent::into_text)
+        };
+        assert_eq!(
+            text(r#"{"role":"user","content":"a"}"#),
+            Some(Ok("a".into()))
+        );
+        assert_eq!(text(r#"{"role":"assistant","content":null}"#), None);
+        assert_eq!(
+            text(
+                r#"{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#
+            ),
+            Some(Ok("a\nb".into()))
+        );
+        assert_eq!(
+            text(r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}"#),
+            Some(Err("image_url".into()))
+        );
+    }
+
+    #[test]
+    fn an_empty_balance_and_busy_workers_are_different_errors() {
+        let status = |status: tonic::Status| map_grpc_status_to_openai_error(&status).status();
+        assert_eq!(
+            status(tonic::Status::failed_precondition(
+                "insufficient CPT balance: need 5"
+            )),
+            StatusCode::PAYMENT_REQUIRED
+        );
+        assert_eq!(
+            status(tonic::Status::failed_precondition(
+                "no model catalog published"
+            )),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(tonic::Status::resource_exhausted("busy")),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]

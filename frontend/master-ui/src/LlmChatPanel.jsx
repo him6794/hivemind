@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Square } from 'lucide-react';
 import { Badge, badgeVariants } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -8,9 +8,11 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/shadcn-utils';
 import { useLocale } from './LocaleProvider.jsx';
-import { message } from './locale.mjs';
+import { localeError, message } from './locale.mjs';
 import {
+  ANSWER_CUT_SHORT,
   DEFAULT_LLM_MODEL,
+  answerStats,
   buildLlmRoutingHeaders,
   chooseSelectedModel,
   effectiveMaxTokens,
@@ -51,6 +53,9 @@ export function LlmChatPanel({ token, apiBase = '' }) {
   const [copiedLabel, setCopiedLabel] = useState('');
   const [copyFailed, setCopyFailed] = useState(false);
   const [loadingModels, setLoadingModels] = useState(false);
+  const stopRef = useRef(null);
+  // Leaving the console ends the answer, so the Worker stops too.
+  useEffect(() => () => stopRef.current?.abort(), []);
 
   const baseUrl = useMemo(() => normalizeApiBaseUrl(apiBase || window.location.origin), [apiBase]);
   const snippets = useMemo(
@@ -109,7 +114,10 @@ export function LlmChatPanel({ token, apiBase = '' }) {
     if (!content || streaming || !token) return;
 
     const nextMessages = [...messages, { role: 'user', content }];
+    const stop = new AbortController();
+    stopRef.current = stop;
     let assistantText = '';
+    let finished = null;
     setMessages([...nextMessages, { role: 'assistant', content: '' }]);
     setPrompt('');
     setStreaming(true);
@@ -128,6 +136,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
     try {
       const res = await fetch(`${apiBase}/v1/chat/completions`, {
         method: 'POST',
+        signal: stop.signal,
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
@@ -135,7 +144,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
         },
         body: JSON.stringify({
           model: selectedModel,
-          messages: nextMessages,
+          messages: nextMessages.map(({ role, content: text }) => ({ role, content: text })),
           stream: true,
           max_tokens: effectiveMaxTokens(maxTokensText, selectedRow),
         }),
@@ -169,7 +178,9 @@ export function LlmChatPanel({ token, apiBase = '' }) {
         for (const line of lines) {
           const parsed = parseSseChatChunk(line);
           if (!parsed) continue;
+          if (parsed.error) throw parsed.error;
           if (parsed.done) break;
+          if (parsed.finishReason) finished = parsed;
           if (parsed.delta) {
             assistantText += parsed.delta;
             setMessages([...nextMessages, { role: 'assistant', content: assistantText }]);
@@ -179,11 +190,24 @@ export function LlmChatPanel({ token, apiBase = '' }) {
           }
         }
       }
+      if (!finished) throw localeError(ANSWER_CUT_SHORT);
+      setMessages([...nextMessages, {
+        role: 'assistant',
+        content: assistantText,
+        stats: answerStats(finished),
+        cutAtLimit: finished.finishReason === 'length',
+      }]);
     } catch (err) {
-      setErrorText(llmFailure(err));
-      // Keep the part of the answer that already arrived.
-      setMessages(assistantText ? [...nextMessages, { role: 'assistant', content: assistantText }] : nextMessages);
+      if (!stop.signal.aborted) setErrorText(llmFailure(err));
+      // Keep the part of the answer that already arrived. Without one, the message goes back to the box.
+      if (assistantText) {
+        setMessages([...nextMessages, { role: 'assistant', content: assistantText }]);
+      } else {
+        setMessages(messages);
+        setPrompt((current) => current || content);
+      }
     } finally {
+      stopRef.current = null;
       setStreaming(false);
     }
   }
@@ -392,6 +416,16 @@ export function LlmChatPanel({ token, apiBase = '' }) {
                     {t(msg.role === 'user' ? 'You' : 'Assistant')}
                   </div>
                   <div className="llm-message-text whitespace-pre-wrap">{msg.content || (streaming ? '…' : '')}</div>
+                  {msg.cutAtLimit ? (
+                    <p className="mt-1 text-xs text-amber-700 dark:text-amber-400" role="status">{t('The answer stopped at the output limit. Raise Max output tokens for a longer one.')}</p>
+                  ) : null}
+                  {msg.stats ? (
+                    <div className="llm-answer-stats mt-1 flex flex-wrap gap-3 text-xs text-muted-foreground">
+                      {msg.stats.tokens ? <span>{t('{count} tokens', { count: msg.stats.tokens })}</span> : null}
+                      {msg.stats.rate ? <span>{t('{rate} tokens/s', { rate: msg.stats.rate })}</span> : null}
+                      {msg.stats.firstTokenSeconds ? <span>{t('First token after {seconds} s', { seconds: msg.stats.firstTokenSeconds })}</span> : null}
+                    </div>
+                  ) : null}
                 </div>
               ))
             )}
@@ -410,6 +444,8 @@ export function LlmChatPanel({ token, apiBase = '' }) {
 
           <form onSubmit={(e) => void sendChat(e)} className="space-y-2">
             <Textarea
+              id="llm-prompt"
+              aria-label={t('Ask anything…')}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={t('Ask anything…')}
@@ -420,6 +456,12 @@ export function LlmChatPanel({ token, apiBase = '' }) {
                 <Send aria-hidden="true" className="size-4" />
                 {streaming ? t('Streaming…') : t('Send Message')}
               </Button>
+              {streaming ? (
+                <Button type="button" variant="outline" onClick={() => stopRef.current?.abort()}>
+                  <Square aria-hidden="true" className="size-4" />
+                  {t('Stop')}
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 variant="outline"

@@ -2227,11 +2227,20 @@ async fn relay_worker_stream(
     sent: &mut Delivered,
 ) -> StreamEnd {
     loop {
-        let next = match tokio::time::timeout(WORKER_INFER_TIMEOUT, stream.message()).await {
-            Ok(result) => result,
-            Err(_) => Err(Status::deadline_exceeded(
-                "worker went silent during the stream",
-            )),
+        let next = tokio::select! {
+            next = tokio::time::timeout(WORKER_INFER_TIMEOUT, stream.message()) => match next {
+                Ok(result) => result,
+                Err(_) => Err(Status::deadline_exceeded(
+                    "worker went silent during the stream",
+                )),
+            },
+            // Ending the stream stops the Worker, also while it still reads the prompt.
+            () = tx.closed() => {
+                return StreamEnd::Broken {
+                    status: Status::cancelled("the client went away during the stream"),
+                    pieces: sent.pieces,
+                }
+            }
         };
         match next {
             Ok(Some(chunk)) => {

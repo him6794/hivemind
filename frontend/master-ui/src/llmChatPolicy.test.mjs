@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ANSWER_CUT_SHORT,
   DEFAULT_LLM_MODEL,
   DEFAULT_MAX_TOKENS,
+  answerStats,
   buildLlmRoutingHeaders,
   chooseSelectedModel,
   effectiveMaxTokens,
@@ -60,6 +62,26 @@ test('requiresPublicPrivacyWarning warns whenever public pool can be used', () =
   );
   assert.equal(requiresPublicPrivacyWarning({ ownDevicesOnly: true }), false);
   assert.equal(requiresPublicPrivacyWarning({ trustTier: 'tier2_tee' }), false);
+});
+
+test('a failure inside the stream is an error, not an empty chunk', () => {
+  const failure = (error) => errorMessage(parseSseChatChunk(`data: ${JSON.stringify({ error })}`).error, '');
+  assert.equal(t('en', failure({ code: 'incomplete', message: 'x' })), ANSWER_CUT_SHORT);
+  assert.match(t('zh', failure({ code: 'insufficient_quota', message: 'x' })), /餘額不足/);
+  assert.match(t('en', failure({ code: 'grpc_stream_error', message: 'all eligible workers are busy; try again shortly' })), /is busy/);
+  assert.match(t('en', errorMessage(llmHttpError(402, 'insufficient CPT balance: 1'), '')), /balance is too low/);
+});
+
+test('answerStats shows only the figures the Master sent', () => {
+  assert.equal(answerStats({}), null);
+  assert.deepEqual(
+    answerStats({ usage: { completion_tokens: 21 }, timing: { tokens_per_second: 10, time_to_first_token_ms: 4040 } }),
+    { tokens: 21, rate: '10.0', firstTokenSeconds: '4.0' },
+  );
+  assert.deepEqual(
+    answerStats({ usage: { completion_tokens: 1 }, timing: { tokens_per_second: null, time_to_first_token_ms: 90 } }),
+    { tokens: 1, rate: null, firstTokenSeconds: '0.1' },
+  );
 });
 
 test('parseSseChatChunk handles deltas, [DONE], and comments', () => {

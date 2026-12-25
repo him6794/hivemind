@@ -381,4 +381,11 @@ export const zh = {
   'Pipeline {id} started. Follow it under Jobs.': '管線 {id} 已開始，請到「批次工作」查看進度。',
   'Nodes (JSON)': '節點（JSON）',
   'Run pipeline': '執行管線',
+  'The answer ended before it was complete. Send the message again.': '回答尚未完成就中斷了，請重新傳送訊息。',
+  'Your CPT balance is too low for this request.': '你的 CPT 餘額不足以執行這次請求。',
+  'The answer stopped at the output limit. Raise Max output tokens for a longer one.': '回答已達輸出上限而停止。若要更長的回答，請提高「最大輸出 token 數」。',
+  '{count} tokens': '{count} 個 token',
+  '{rate} tokens/s': '每秒 {rate} 個 token',
+  'First token after {seconds} s': '首個 token 等待 {seconds} 秒',
+  'Stop': '停止',
 };
