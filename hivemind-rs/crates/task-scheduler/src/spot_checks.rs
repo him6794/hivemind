@@ -16,10 +16,18 @@ use hivemind_managed_consensus::spot_check::{
 use hivemind_proto::ManagedConsensusResult;
 use prost::Message;
 use sqlx::{PgPool, Row};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 /// Certificates older than this are never sampled, so turning sampling on does not queue the whole history.
 const SAMPLE_WINDOW_DAYS: i32 = 7;
+/// Certificates decided on in one statement.
+const SAMPLE_BATCH: i64 = 500;
+/// How often new certificates are looked at, and how long a verifier with nothing to do, or that cannot be
+/// reached, is left alone.
+const PASS_INTERVAL: Duration = Duration::from_secs(60);
 /// A re-run that has not answered after this long is handed out again, and its input access ends.
 pub(crate) const CLAIM_TIMEOUT_MINUTES: i32 = 15;
 
@@ -70,30 +78,42 @@ impl SpotCheckSettings {
 /// Decides for each new certificate whether it is re-run. The decision is stored, so a task is sampled once even
 /// if the rate or the seed changes later.
 pub(crate) async fn record_samples(pool: &PgPool, rate_bps: u64, seed: &[u8]) -> Result<()> {
-    // A task whose files came from its owner's machine has no copy a verifier could read later.
-    let tasks: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT c.task_id, EXISTS (SELECT 1 FROM general_compute_artifacts a
-                                   WHERE a.task_id = c.task_id AND a.transport_mode = 'p2p')
-         FROM managed_consensus_certificates c
-         WHERE c.created_at > NOW() - ($1::int * INTERVAL '1 day')
-           AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s WHERE s.task_id = c.task_id)
-         ORDER BY c.created_at
-         LIMIT 500",
-    )
-    .bind(SAMPLE_WINDOW_DAYS)
-    .fetch_all(pool)
-    .await?;
-    for (task_id, peer_served) in tasks {
+    loop {
+        // A task whose files came from its owner's machine has no copy a verifier could read later.
+        let tasks: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT c.task_id, EXISTS (SELECT 1 FROM general_compute_artifacts a
+                                       WHERE a.task_id = c.task_id AND a.transport_mode = 'p2p')
+             FROM managed_consensus_certificates c
+             WHERE c.created_at > NOW() - ($1::int * INTERVAL '1 day')
+               AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s WHERE s.task_id = c.task_id)
+             ORDER BY c.created_at
+             LIMIT $2",
+        )
+        .bind(SAMPLE_WINDOW_DAYS)
+        .bind(SAMPLE_BATCH)
+        .fetch_all(pool)
+        .await?;
+        let last = (tasks.len() as i64) < SAMPLE_BATCH;
+        let (ids, sampled): (Vec<String>, Vec<bool>) = tasks
+            .into_iter()
+            .map(|(id, peer_served)| {
+                let sampled = !peer_served && is_sampled(&id, seed, rate_bps);
+                (id, sampled)
+            })
+            .unzip();
         sqlx::query(
-            "INSERT INTO managed_spot_checks (task_id, sampled) VALUES ($1, $2)
+            "INSERT INTO managed_spot_checks (task_id, sampled)
+             SELECT * FROM UNNEST($1::text[], $2::bool[])
              ON CONFLICT (task_id) DO NOTHING",
         )
-        .bind(&task_id)
-        .bind(!peer_served && is_sampled(&task_id, seed, rate_bps))
+        .bind(&ids)
+        .bind(&sampled)
         .execute(pool)
         .await?;
+        if last {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// The result the certificate's replicas agreed on. `None` when it is a failure or is no longer stored.
@@ -116,8 +136,8 @@ pub(crate) async fn agreed_result(
         .filter(|result| result.status == "completed"))
 }
 
-/// Reserves the oldest sampled task for `worker_id`, owned by `owner`, and records the identity its execution
-/// token will carry. Only a reservation lets that Worker read the task's inputs.
+/// Reserves a sampled task for `worker_id`, owned by `owner`, and records the identity its execution token will
+/// carry. The oldest goes first, but one that was tried and given back waits behind those not tried yet. Only a reservation lets that Worker read the task's inputs.
 pub(crate) async fn claim(
     pool: &PgPool,
     worker_id: &str,
@@ -134,12 +154,12 @@ pub(crate) async fn claim(
                    SELECT 1 FROM managed_consensus_replicas r
                    WHERE r.task_id = s.task_id
                      AND (LOWER(r.provider_user) = LOWER($2) OR r.worker_id = $1))
-             ORDER BY s.created_at, s.task_id
+             ORDER BY s.attempts, s.created_at, s.task_id
              LIMIT 1
              FOR UPDATE SKIP LOCKED
          )
          UPDATE managed_spot_checks s
-         SET claimed_at = NOW(), verifier = $1,
+         SET claimed_at = NOW(), verifier = $1, attempts = s.attempts + 1,
              execution_id = 'spot-exec-' || $3, worker_attempt_id = 'spot-attempt-' || $3,
              round_id = 'spot-round-' || $3, replica_id = 'spot-replica-' || $3,
              request_digest = c.request_digest
@@ -215,64 +235,81 @@ pub(crate) async fn submit(
     Ok(verdict)
 }
 
-/// One pass: sample new certificates, then give each reachable verifier one task and record what it returns.
-pub async fn run_once(
-    repo: &TaskRepository,
-    settings: &SpotCheckSettings,
-    private_key_pem: &str,
-) -> Result<()> {
+/// Has `worker_id` run the next task due, and records what it returns. `false` when nothing is due or the
+/// verifier is offline or cannot be used now.
+async fn check_next(repo: &TaskRepository, worker_id: &str, private_key_pem: &str) -> Result<bool> {
     let pool = &repo.pool;
-    record_samples(pool, settings.rate_bps, settings.seed.as_bytes()).await?;
-    for worker_id in &settings.verifiers {
-        let worker = sqlx::query(
-            "SELECT username, ip FROM worker_nodes WHERE worker_id = $1 AND status <> 'OFFLINE'",
-        )
-        .bind(worker_id)
-        .fetch_optional(pool)
-        .await?;
-        let Some(worker) = worker else {
-            continue;
-        };
-        let owner: String = worker.get("username");
-        let ip: String = worker.get("ip");
-        let Some((task_id, assignment)) = claim(pool, worker_id, &owner, &ip).await? else {
-            continue;
-        };
-        let Some(task) = repo.find_by_task_id(&task_id).await? else {
-            continue;
-        };
-        let Some(agreed) = agreed_result(pool, &task_id).await? else {
-            submit(pool, worker_id, &task_id, RerunOutcome::Failed).await?;
-            continue;
-        };
-        let rerun = crate::dispatcher::execute_spot_check(
-            repo,
-            &task,
-            &assignment,
-            private_key_pem,
-            agreed.usage_units,
-        )
-        .await;
-        match rerun {
-            Ok(result) if result.status == "completed" => {
-                submit(
-                    pool,
-                    worker_id,
-                    &task_id,
-                    RerunOutcome::Completed(result.output),
-                )
-                .await?;
+    let worker = sqlx::query(
+        "SELECT username, ip FROM worker_nodes WHERE worker_id = $1 AND status <> 'OFFLINE'",
+    )
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(worker) = worker else {
+        return Ok(false);
+    };
+    let owner: String = worker.get("username");
+    let ip: String = worker.get("ip");
+    let Some((task_id, assignment)) = claim(pool, worker_id, &owner, &ip).await? else {
+        return Ok(false);
+    };
+    let (task, agreed) = (
+        repo.find_by_task_id(&task_id).await?,
+        agreed_result(pool, &task_id).await?,
+    );
+    let (Some(task), Some(agreed)) = (task, agreed) else {
+        submit(pool, worker_id, &task_id, RerunOutcome::Failed).await?;
+        return Ok(true);
+    };
+    let rerun = crate::dispatcher::execute_spot_check(
+        repo,
+        &task,
+        &assignment,
+        private_key_pem,
+        agreed.usage_units,
+    )
+    .await;
+    let outcome = match rerun {
+        Ok(result) if result.status == "completed" => RerunOutcome::Completed(result.output),
+        Ok(_) => RerunOutcome::Failed,
+        Err(error) => {
+            tracing::warn!(%task_id, %worker_id, %error, "spot check could not be run");
+            release(pool, &task_id).await?;
+            return Ok(false);
+        }
+    };
+    submit(pool, worker_id, &task_id, outcome).await?;
+    Ok(true)
+}
+
+/// Samples new certificates and keeps every verifier busy while tasks are due, until dropped. Verifiers work
+/// side by side, one task at a time each, so a slow one holds up only itself.
+pub async fn run(pool: PgPool, settings: SpotCheckSettings, private_key_pem: String) {
+    let repo = Arc::new(TaskRepository::new(pool));
+    let private_key_pem: Arc<str> = private_key_pem.into();
+    let mut loops = JoinSet::new();
+    for worker_id in settings.verifiers {
+        let (repo, key) = (repo.clone(), private_key_pem.clone());
+        loops.spawn(async move {
+            loop {
+                match check_next(&repo, &worker_id, &key).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%worker_id, %error, "spot check failed"),
+                }
+                tokio::time::sleep(PASS_INTERVAL).await;
             }
-            Ok(_) => {
-                submit(pool, worker_id, &task_id, RerunOutcome::Failed).await?;
-            }
-            Err(error) => {
-                tracing::warn!(%task_id, %worker_id, %error, "spot check could not be run");
-                release(pool, &task_id).await?;
-            }
+        });
+    }
+    let mut tick = tokio::time::interval(PASS_INTERVAL);
+    loop {
+        tick.tick().await;
+        if let Err(error) =
+            record_samples(&repo.pool, settings.rate_bps, settings.seed.as_bytes()).await
+        {
+            tracing::warn!(%error, "new certificates could not be sampled");
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -394,6 +431,28 @@ mod tests {
         );
         // A verdict is final.
         assert!(submit(&pool, "v1", "same", done("5")).await.is_err());
+
+        // A verifier that cannot be reached gives its task back, behind the ones not tried yet.
+        completed_task(&pool, "first", "1", "1").await;
+        completed_task(&pool, "second", "1", "1").await;
+        record_samples(&pool, 10_000, seed).await.unwrap();
+        sqlx::query("UPDATE managed_spot_checks SET created_at = NOW() - INTERVAL '1 hour' WHERE task_id = 'first'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO worker_nodes (worker_id, username, ip) VALUES ('v2', 'root', '127.0.0.1:1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repo = TaskRepository::new(pool.clone());
+        let key = &config.auth.worker_execution_private_key_pem;
+        assert!(!check_next(&repo, "v2", key).await.unwrap());
+        assert!(!check_next(&repo, "absent", key).await.unwrap());
+        let mut order = Vec::new();
+        while let Some((task_id, _)) = claim(&pool, "v1", "root", "10.0.0.1:1").await.unwrap() {
+            order.push(task_id);
+        }
+        assert_eq!(order, ["second", "first"]);
 
         pool.close().await;
         fixture.cleanup().await.ok();

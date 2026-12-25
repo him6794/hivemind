@@ -4905,47 +4905,12 @@ impl MasterNodeService for GrpcMasterNodeService {
             .await
             .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT
-             FROM ledger_entries
-             WHERE status = 'settled'
-               AND (kind IN ('provider_credit', 'output_storage_provider_credit', 'llm_provider_credit')
-                    OR kind ~ '^consensus_provider_credit_[0-9]+$')
-               AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
-                    SELECT worker_id FROM worker_nodes WHERE username = $1
-               )))",
-        )
-        .bind(&claims.sub)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-        let limit = req.limit.clamp(1, 100);
-        #[derive(sqlx::FromRow)]
-        struct EarningsRow {
-            task_id: String,
-            payer_user: String,
-            provider_worker_id: Option<String>,
-            amount_cpt: i64,
-            status: String,
-            created_at: chrono::DateTime<chrono::Utc>,
-        }
-        let rows: Vec<EarningsRow> = sqlx::query_as(
-            "SELECT task_id, payer_user, provider_worker_id, amount_cpt, status, created_at
-             FROM ledger_entries
-             WHERE status = 'settled'
-               AND (kind IN ('provider_credit', 'output_storage_provider_credit', 'llm_provider_credit')
-                    OR kind ~ '^consensus_provider_credit_[0-9]+$')
-               AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
-                    SELECT worker_id FROM worker_nodes WHERE username = $1
-               )))
-             ORDER BY created_at DESC
-             LIMIT $2",
-        )
-        .bind(&claims.sub)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        let total = crate::earnings::total(pool, &claims.sub)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let rows = crate::earnings::recent(pool, &claims.sub, req.limit.clamp(1, 100))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(GetProviderEarningsResponse {
             success: true,
             status_message: "OK".into(),

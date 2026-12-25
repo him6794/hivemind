@@ -5,14 +5,21 @@
 //! only — no account, task, Worker or prompt.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
+/// For reading the request and for sending the reply, not for the queries.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// PostgreSQL gives up on one figure after this long, so that a slow one costs only itself.
+const QUERY_TIMEOUT: &str = "SET LOCAL statement_timeout = '2s'";
+/// Scrapes within this time of each other get the same figures.
+const REUSE_FOR: Duration = Duration::from_secs(10);
 
 /// Parses the configured address and refuses any that the public network could reach.
 pub fn metrics_address(value: &str) -> Result<SocketAddr> {
@@ -60,17 +67,18 @@ const GAUGES: &[Gauge] = &[
     },
     Gauge {
         name: "hivemind_consensus_replicas",
-        help: "Consensus replicas by state.",
+        help: "Consensus replicas assigned in the last 24 hours, by state.",
         label: "state",
-        query:
-            "SELECT state::text, COUNT(*)::float8 FROM managed_consensus_replicas GROUP BY state",
+        query: "SELECT state::text, COUNT(*)::float8 FROM managed_consensus_replicas
+                WHERE assigned_at > NOW() - INTERVAL '24 hours' GROUP BY state",
     },
     Gauge {
         name: "hivemind_consensus_divergent_tasks",
-        help: "Tasks whose successful replicas reported more than one result.",
+        help: "Tasks of the last 24 hours whose replicas reported more than one result.",
         label: "",
         query: "SELECT '', COUNT(*)::float8 FROM (
-                    SELECT task_id FROM managed_consensus_replicas WHERE result_digest IS NOT NULL
+                    SELECT task_id FROM managed_consensus_replicas
+                    WHERE result_digest IS NOT NULL AND assigned_at > NOW() - INTERVAL '24 hours'
                     GROUP BY task_id HAVING COUNT(DISTINCT result_digest) > 1) d",
     },
     Gauge {
@@ -101,11 +109,32 @@ const GAUGES: &[Gauge] = &[
     },
 ];
 
-/// The whole exposition. A query that fails is reported, not silently left out.
-pub async fn render(pool: &PgPool) -> Result<String> {
+async fn read(pool: &PgPool, query: &'static str) -> sqlx::Result<Vec<(String, f64)>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(QUERY_TIMEOUT).execute(&mut *tx).await?;
+    let rows = sqlx::query_as(query).fetch_all(&mut *tx).await?;
+    tx.rollback().await?;
+    Ok(rows)
+}
+
+/// The whole exposition. A figure that cannot be read is left out, logged and counted in
+/// `hivemind_metrics_unreadable`; it is an error only when none can be read.
+async fn render(pool: &PgPool, gauges: &[Gauge]) -> Result<String> {
     let mut out = String::new();
-    for gauge in GAUGES {
-        let rows: Vec<(String, f64)> = sqlx::query_as(gauge.query).fetch_all(pool).await?;
+    let mut unreadable = 0;
+    for gauge in gauges {
+        let rows = match read(pool, gauge.query).await {
+            Ok(rows) => rows,
+            // Without a connection the others would only wait for one in turn.
+            Err(error @ (sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))) => {
+                return Err(error.into())
+            }
+            Err(error) => {
+                tracing::warn!(gauge = gauge.name, %error, "a metric could not be read");
+                unreadable += 1;
+                continue;
+            }
+        };
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} gauge\n",
             name = gauge.name,
@@ -127,42 +156,72 @@ pub async fn render(pool: &PgPool) -> Result<String> {
             }
         }
     }
+    if unreadable == gauges.len() {
+        bail!("no metric could be read");
+    }
+    out.push_str(&format!(
+        "# HELP hivemind_metrics_unreadable Metrics left out of this reply because reading them failed.\n\
+         # TYPE hivemind_metrics_unreadable gauge\nhivemind_metrics_unreadable {unreadable}\n"
+    ));
     Ok(out)
+}
+
+/// The figures last read. The lock is held while reading, so there is one reader at a time
+/// however many scrapes arrive.
+#[derive(Default)]
+struct Latest(Mutex<Option<(Instant, String)>>);
+
+impl Latest {
+    async fn get(&self, pool: &PgPool) -> Result<String> {
+        let mut latest = self.0.lock().await;
+        if let Some((read_at, body)) = latest.as_ref() {
+            if read_at.elapsed() < REUSE_FOR {
+                return Ok(body.clone());
+            }
+        }
+        let body = render(pool, GAUGES).await?;
+        *latest = Some((Instant::now(), body.clone()));
+        Ok(body)
+    }
 }
 
 /// Serves `GET /metrics` until the process stops.
 pub async fn serve(listener: TcpListener, pool: PgPool) {
+    let latest = Arc::new(Latest::default());
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let pool = pool.clone();
+        let (pool, latest) = (pool.clone(), latest.clone());
         tokio::spawn(async move {
-            let exchange = async {
-                let mut request = [0_u8; 1024];
-                let read = stream.read(&mut request).await?;
-                let (status, body) = if !request[..read].starts_with(b"GET /metrics ") {
-                    ("404 Not Found", String::new())
-                } else {
-                    match render(&pool).await {
-                        Ok(body) => ("200 OK", body),
-                        Err(error) => {
-                            tracing::warn!(%error, "metrics could not be read");
-                            ("500 Internal Server Error", String::new())
-                        }
-                    }
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).await?;
-                stream.write_all(body.as_bytes()).await?;
-                stream.shutdown().await
+            let mut request = [0_u8; 1024];
+            let Ok(Ok(read)) =
+                tokio::time::timeout(REQUEST_TIMEOUT, stream.read(&mut request)).await
+            else {
+                return;
             };
-            let _ = tokio::time::timeout(REQUEST_TIMEOUT, exchange).await;
+            let (status, body) = if !request[..read].starts_with(b"GET /metrics ") {
+                ("404 Not Found", String::new())
+            } else {
+                match latest.get(&pool).await {
+                    Ok(body) => ("200 OK", body),
+                    Err(error) => {
+                        tracing::warn!(%error, "metrics could not be read");
+                        ("503 Service Unavailable", String::new())
+                    }
+                }
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                stream.write_all(reply.as_bytes()).await?;
+                stream.shutdown().await
+            })
+            .await;
         });
     }
 }
@@ -186,33 +245,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn every_gauge_reads_the_migrated_schema_and_reports_a_queued_task() {
+    async fn migrated(name: &str) -> Option<hivemind_database::postgres::IsolatedTestPool> {
         let config = hivemind_config::HivemindConfig::for_test();
-        let fixture = match hivemind_database::postgres::create_isolated_test_pool_with_config(
-            &config, "metrics",
-        )
-        .await
-        {
-            Ok(fixture) => fixture,
-            Err(error) => {
-                assert!(
-                    std::env::var("HIVEMIND_REQUIRE_TEST_DATABASE").is_err(),
-                    "{error}"
-                );
-                return;
-            }
-        };
+        let fixture =
+            match hivemind_database::postgres::create_isolated_test_pool_with_config(&config, name)
+                .await
+            {
+                Ok(fixture) => fixture,
+                Err(error) => {
+                    assert!(
+                        std::env::var("HIVEMIND_REQUIRE_TEST_DATABASE").is_err(),
+                        "{error}"
+                    );
+                    return None;
+                }
+            };
         hivemind_database::postgres::run_migrations(&fixture.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO tasks (task_id, owner) VALUES ('secret-task', 'secret-owner')")
-            .execute(&fixture.pool)
-            .await
-            .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, fixture.pool.clone()));
+        Some(fixture)
+    }
+
+    async fn scrape(address: SocketAddr) -> String {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\n\r\n")
@@ -220,13 +274,64 @@ mod tests {
             .unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).await.unwrap();
-        server.abort();
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_figure_that_fails_or_is_too_slow_costs_only_itself() {
+        let Some(fixture) = migrated("metrics_slow").await else {
+            return;
+        };
+        let gauge = |name, query| Gauge {
+            name,
+            help: "h",
+            label: "",
+            query,
+        };
+        let good = "SELECT '', 7::float8";
+        let gauges = [
+            gauge("slow", "SELECT '', 1::float8 FROM pg_sleep(30)"),
+            gauge("broken", "SELECT '', 1::float8 FROM no_such_table"),
+            gauge("good", good),
+        ];
+        let begun = Instant::now();
+        let body = render(&fixture.pool, &gauges).await.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(15));
+        assert!(body.contains("\ngood 7\n"), "{body}");
+        assert!(body.contains("hivemind_metrics_unreadable 2\n"), "{body}");
+        assert!(!body.contains("broken") && !body.contains("slow"), "{body}");
+        assert!(render(&fixture.pool, &gauges[1..2]).await.is_err());
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn every_gauge_reads_the_migrated_schema_and_reports_a_queued_task() {
+        let Some(fixture) = migrated("metrics").await else {
+            return;
+        };
+        sqlx::query("INSERT INTO tasks (task_id, owner) VALUES ('secret-task', 'secret-owner')")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, fixture.pool.clone()));
+        let reply = scrape(address).await;
         assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
         assert!(
             reply.contains("hivemind_tasks{status=\"PENDING\"} 1\n"),
             "{reply}"
         );
+        assert!(reply.contains("hivemind_metrics_unreadable 0\n"), "{reply}");
         assert!(!reply.contains("secret"), "no identifiers may appear");
+
+        // A second scrape straight away does not go to the database again.
+        sqlx::query("INSERT INTO tasks (task_id, owner) VALUES ('second', 'owner')")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(scrape(address).await, reply);
+        server.abort();
         fixture.cleanup().await.ok();
     }
 }

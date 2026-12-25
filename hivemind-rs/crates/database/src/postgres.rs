@@ -757,6 +757,13 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // Rows arrive in this order, so a block range index of a few pages finds the recent ones.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_managed_consensus_replicas_assigned
+         ON managed_consensus_replicas USING brin (assigned_at);",
+    )
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         "ALTER TABLE tasks
@@ -1643,6 +1650,23 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // A provider's earnings; see `earnings.rs` in node-manager.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_entries_provider_time
+         ON ledger_entries (provider_user, created_at DESC) INCLUDE (kind, amount_cpt)
+         WHERE status = 'settled' AND provider_user IS NOT NULL
+           AND kind LIKE '%provider_credit%'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_entries_worker_time
+         ON ledger_entries (provider_worker_id, created_at DESC) INCLUDE (kind, amount_cpt)
+         WHERE status = 'settled' AND provider_user IS NULL
+           AND kind LIKE '%provider_credit%'",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_task_attestations_task_id ON task_attestations(task_id);",
     )
@@ -2311,17 +2335,21 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
          ADD COLUMN IF NOT EXISTS worker_attempt_id VARCHAR(255),
          ADD COLUMN IF NOT EXISTS round_id VARCHAR(255),
          ADD COLUMN IF NOT EXISTS replica_id VARCHAR(255),
-         ADD COLUMN IF NOT EXISTS request_digest VARCHAR(71);",
+         ADD COLUMN IF NOT EXISTS request_digest VARCHAR(71),
+         ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;",
     )
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DROP INDEX IF EXISTS idx_managed_spot_checks_due")
+        .execute(&mut *tx)
+        .await?;
     // Each of these is read every few seconds, or for every replica, and must not grow with the history.
     for index in [
         "idx_tasks_consensus_attempt ON tasks (managed_consensus_attempt_id)
          WHERE managed_consensus_attempt_id IS NOT NULL",
         "idx_managed_consensus_replicas_task ON managed_consensus_replicas (task_id)",
         "idx_managed_consensus_certificates_created ON managed_consensus_certificates (created_at)",
-        "idx_managed_spot_checks_due ON managed_spot_checks (created_at, task_id)
+        "idx_managed_spot_checks_queue ON managed_spot_checks (attempts, created_at, task_id)
          WHERE sampled AND verdict IS NULL",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(

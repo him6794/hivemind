@@ -1,5 +1,6 @@
 pub mod account;
 pub mod allowance;
+mod earnings;
 pub mod expiry;
 pub mod grpc;
 pub mod hcode_probes;

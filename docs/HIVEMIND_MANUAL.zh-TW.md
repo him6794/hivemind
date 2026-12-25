@@ -330,8 +330,8 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | `VPN_STARTUP_TIMEOUT_SECS` | Default 120；可設定 1–300 秒 | Bounded Nodepool readiness deadline |
 | `WORKER_NODEPOOL_TOKEN` | Operator／已登入 registration flow 使用 | UI-driven registration 可初始為空；不是 public package 內嵌 token。沒有畫面的 Worker 設定後會自動加入內網 |
 | `HIVEMIND_MASTER_FILES_DIR`／`HIVEMIND_MASTER_FILES_MAX_GB` | Master 保管待傳檔案的位置與上限 | 任務結束後自動刪除；重啟後繼續提供 |
-| `HIVEMIND_METRICS_ADDR` | 未設定即關閉 | Nodepool 指標；只接受本機或內網位址 |
-| `HIVEMIND_SPOT_CHECK_VERIFIERS` 等 | 未設定即關閉 | 抽樣重算；見 `.env.example` |
+| `HIVEMIND_METRICS_ADDR` | 未設定即關閉 | Nodepool 指標；只接受本機或內網位址。10 秒內的重複抓取共用同一份數字；讀不到的項目會略過，並計入 `hivemind_metrics_unreadable` |
+| `HIVEMIND_SPOT_CHECK_VERIFIERS` 等 | 未設定即關閉 | 抽樣重算；見 `.env.example`。每台驗證機各自一次重算一筆，連續做到沒有待查任務為止 |
 | `HIVEMIND_LLM_CHECK_RATE_BPS`／`HIVEMIND_LLM_CHECK_VERIFIERS` | 未設定即關閉 | 抽查其他帳號 Worker 的模型回答；結果用 `hivemind spot-check answers` 查詢。驗證用的 Worker 會看到被抽到的提示與回答，只能用營運者自己的機器 |
 | `LLM_HOST_ISOLATION` | `required` | Windows 用 AppContainer；Linux 需安裝 `runc` 或 `crun`。目前 Linux 隔離不支援 GPU |
 | `HIVEMIND_WORKER_STATE_ROOT` | Durable Worker state directory override | Absolute persistent path；stop-fence state 不應當 temp 刪除 |

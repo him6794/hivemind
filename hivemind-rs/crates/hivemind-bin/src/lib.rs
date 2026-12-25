@@ -1139,23 +1139,11 @@ async fn run_service_inner(
             .max_encoding_message_size(hivemind_proto::OUTPUT_STORAGE_MESSAGE_MAX_BYTES);
         match hivemind_task_scheduler::spot_checks::SpotCheckSettings::from_env() {
             Ok(Some(settings)) => {
-                let spot_state = np_state.clone();
-                let key = config.auth.worker_execution_private_key_pem.clone();
-                tokio::spawn(async move {
-                    let repo = hivemind_task_scheduler::task_repository::TaskRepository::new(
-                        spot_state.scheduler.database().pool.clone(),
-                    );
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) =
-                            hivemind_task_scheduler::spot_checks::run_once(&repo, &settings, &key)
-                                .await
-                        {
-                            tracing::warn!(error = %error, "spot check pass failed");
-                        }
-                    }
-                });
+                tokio::spawn(hivemind_task_scheduler::spot_checks::run(
+                    np_state.scheduler.database().pool.clone(),
+                    settings,
+                    config.auth.worker_execution_private_key_pem.clone(),
+                ));
             }
             Ok(None) => {}
             Err(error) => {
