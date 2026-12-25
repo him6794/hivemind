@@ -42,6 +42,31 @@ The deployment split in the previous section implies a hard trust boundary. Futu
 
 If a change would let nodepool trust an unvalidated assertion from a master or worker, or would route a trust-sensitive operation (registration, billing, capacity, trust control) through another untrusted client instead of the authenticated gRPC path, that change violates this model.
 
+## Nodepool Keeps No Files Long Term
+
+This is a hard rule set by the project owner.
+
+- Nodepool must not be long-term storage for file bytes: task artifacts and tensor inputs, datasets, model weights or model slices, output files, and logs saved as files. This applies to its disk and its database.
+- Temporary staging for delivery is allowed. It must be bounded in size, carry an expiry, and be deleted once delivered or expired. Every staging path states those bounds and has a test for the deletion.
+- Data that must outlive delivery lives on Workers. Nodepool keeps what it needs to authorize, schedule, verify, and settle: digests, sizes, manifests, locations, leases, signatures, and availability evidence.
+- A submitter's or Worker's claim that a file exists is still a claim. Admission and settlement must rest on evidence Nodepool can check.
+
+## Networking
+
+- Nodepool, Masters, and Workers communicate over the Headscale overlay. Peer-to-peer file transfer uses it too.
+- Every supported client platform must join the overlay by itself after login. Where the embedded client is missing for a platform, build it; do not ask users to install or configure a VPN.
+
+## No Interim Solutions
+
+This is a hard rule set by the project owner.
+
+- Do not pick a stopgap, a partial mechanism, or a borrowed shortcut to reduce the amount of work. Build the design the feature actually needs.
+- Never trade away security, performance, usability, or compatibility to finish sooner. If a design cannot meet all four, say so with the evidence and keep working on the design; do not ship the weaker one.
+- Compatibility includes existing clients, stored data, and every supported platform. A migration must say how old clients and old records keep working.
+- Do not use the llama.cpp RPC backend for distributed inference. It has no authentication or encryption, and it does not meet the rules above.
+- When a dependency lacks a needed capability (such as running a range of model layers), modify it ourselves.
+- "Done" means wired end to end and verified. Anything unverified is reported as unverified.
+
 ## Request Flow
 
 Official website path:

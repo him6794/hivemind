@@ -93,6 +93,9 @@
 - **保留**：每個請求先保留 `context_length` 個輸入 token 與 `max_new_tokens` 個輸出 token。伺服器不接受放不進 context window 的 prompt，並以 `n_predict` 限制輸出，兩個上限都不會被超過，不需要 tokenizer 就有上限。保留以 token 計，不以 UTF-8 位元組數估計：文字正規化會改變位元組長度，這個上限不安全。
 - **結算**：完成後，保留量與實際用量的差額退回額度。失敗且未產生 token 的請求全數退回，不收費。實際用量超過保留量時，結算失敗，保留量維持已用，視為故障，不靜默放行。
 - **舊公式的修正**：先前以 `cost(context_length − max_new_tokens, max_new_tokens)` 保留金額，只有輸出單價不低於輸入單價時才是上限。prompt 本身可以佔滿整個 window（此時 completion 為 0），輸入單價較高時會低估。分開保留後不需要這個假設。
+- **供應端入帳（2026-12-24）**：依實際用量與核准當下的單價計算，平台留 10%。不足 1 CPT 的部分按供應者累積，滿 1 CPT 才入帳，並寫入 `ledger_entries`（`llm_provider_credit`）。服務自己帳號的請求不入帳。
+- **中斷的串流（2026-12-24）**：只計已送到使用者的部分。輸出以送達的片段數計（每段至少一個 token），輸入以每 4 位元組一個 token 估算；沒有送出任何內容則全退。
+- **回報值上限**：Worker 回報的 token 數不得超過內容長度允許的上限；超過保留量仍視為故障。
 - **併發**：admission 必須與扣款、寫回額度在同一個資料庫交易內完成。否則兩個請求可能同時看到足夠的額度。
 - **token 計數**：prompt tokens 取自服務節點回報的 `tokens_evaluated`（關閉 prompt cache 後即完整 prompt）。已在本機以 `llama-tokenize` 交叉驗證：`The capital of France is` 為 5 個 token，與回報值相符。Nodepool 抽樣重算仍未實作（第 9 節）。
 - **CPT 不可兌換**（`PUBLIC_NETWORK_LIMITATIONS.md`）。供應端收到的 CPT 只能在 Hivemind 內花用，因此參與動機來自自己也會消費。這是互助模型，不是外部市場。若要吸引只供應算力、不消費的節點，需要真實成本補貼或兌換機制，那是另一個產品決策。

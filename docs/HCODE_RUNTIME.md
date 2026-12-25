@@ -404,6 +404,9 @@ paths or URLs; hcode still has no filesystem or network access.
 | `tensor_info(artifact, name)` | Return `{"dtype":"F32","shape":[2,2]}` (the original storage dtype and shape), without decoding elements. |
 | `save_tensor(name, tensor)` | Keep a tensor as an output artifact and return its encoded size in bytes. The name is 1–64 bytes of `a-z`, `0-9`, `_`, `-`, and each name may be saved once. At most 4 tensors and 8 MiB in total. NaN and infinity are refused. The bytes are a canonical safetensors file (dtype `F64` or `I64`, little-endian, header padded with spaces to 8 bytes), so equal programs give equal digests. Charges one unit per element, at least one. The runtime returns the bytes and their `sha256`; keeping them available to later tasks is a separate step. |
 
+In a pipeline run by Nodepool, a node reads what an earlier node saved with
+`load_tensor("<node>.<saved name>", "<saved name>")`.
+
 For a supplied artifact named `model` with an F32 tensor `weights = [[1,2],[3,4]]`:
 
 ```hcode

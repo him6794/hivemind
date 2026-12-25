@@ -132,6 +132,46 @@ hivemind-bin pipeline check examples/hcode/federated-training/pipeline.json
 執行方式與固定預期值見範例 README。資料為合成資料，不需下載資料集；
 測試比較獨立參考計算與逐回合損失。
 
+## 由 Nodepool 執行的管線
+
+`POST /api/pipelines` 接收一組節點，Nodepool 依 `depends_on` 逐一派發，
+進度在 `/api/jobs/<pipeline_id>/items`。
+
+```json
+{
+  "name": "example",
+  "replica_count": 3,
+  "nodes": [
+    {"node_id": "make", "max_cpt": 1000,
+     "source": "save_tensor(\"weights\", tensor([1.5, 2.5])); return 3;"},
+    {"node_id": "use", "max_cpt": 1000, "depends_on": ["make"],
+     "source": "return tolist(load_tensor(\"make.weights\", \"weights\") * 2.0);"}
+  ]
+}
+```
+
+- 有相依的節點收到 `{"input": 自己的輸入, "deps": {"make": 上游的輸出}}`。
+- 上游用 `save_tensor("weights", …)` 存的張量，下游以
+  `load_tensor("make.weights", "weights")` 讀取。`hcode` 與 general compute
+  節點可讀；GPU 與 DSL 節點只收到文字輸出。
+- 張量由算出它的 Worker 傳來，經 Nodepool 短暫中轉並核對雜湊，下游任務都送出後
+  即刪除。持有檔案的 Worker 30 分鐘內都沒有回應時，下游節點會被拒絕。
+- 上游失敗時，依賴它的節點會取消，不收費。
+
+## 多台 Worker 合跑一個模型
+
+單台放不下模型時，同一帳號的多台 Worker 會自動各載入幾層，合力回答。
+不需要額外設定：各台都把該模型列在 `LLM_HOST_MODELS`，並且連上內網即可。
+Worker UI 會顯示這台負責的層。
+
+- 只限同一帳號，因為中間資料可能洩漏提示內容。
+- 有兩台持有相同層時，任何一台斷線都會由另一台接手，回答不中斷，也不會重複計費。
+  首段 Worker 若是直接斷電或斷網，Nodepool 最多約 20 秒後才能確認它已消失，期間回答會停頓。
+- 每個 token 都要經過所有參與的 Worker，速度受網路延遲影響；放得進單台時會用單台。
+
+Linux 的模型引擎由 `scripts/build-llm-engine.sh <輸出目錄>` 建置。
+請在要支援的最舊發行版上建置正式版。
+
 ## Worker 閒置分享
 
 Worker UI 的分享設定可切換 `always`（預設）及 `idle`，並設定閒置秒數

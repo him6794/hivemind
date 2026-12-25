@@ -286,6 +286,9 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | --- | --- | --- |
 | Nodepool gRPC | 50051 | 可信控制面；不是 browser API |
 | Worker gRPC | 50053 | Task callback／execution endpoint；需可被 Nodepool 路由 |
+| Worker 檔案傳輸 | 50054（僅內網） | Master／Worker 之間點對點傳任務檔案 |
+| Worker 分層推理 | 50055（僅內網） | 同一帳號的 Worker 合跑一個模型時互連 |
+| Worker 模型分享 | 18450（僅內網） | 設定 `LLM_HOST_SEED_LISTEN=0.0.0.0:18450` 後提供模型下載；存取規則只開放這個埠 |
 | Master HTTP | 8082 | Master task gateway |
 | Worker control HTTP | `127.0.0.1:18080` | Standalone 綁定 loopback；Compose host mapping 需限制網路存取 |
 | Rust Website API | 8090 | 獨立 account／VPN API role |
@@ -325,7 +328,11 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | `MASTER_VPN_AUTHKEY`／`WORKER_VPN_AUTHKEY` | Optional unattended startup | Operator credentials；不存普通 browser session |
 | `HEADSCALE_LOGIN_SERVER` | Headscale control origin | 自動加入需搭配 Headscale auth key，不使用 client identity enrollment credential |
 | `VPN_STARTUP_TIMEOUT_SECS` | Default 120；可設定 1–300 秒 | Bounded Nodepool readiness deadline |
-| `WORKER_NODEPOOL_TOKEN` | Operator／已登入 registration flow 使用 | UI-driven registration 可初始為空；不是 public package 內嵌 token |
+| `WORKER_NODEPOOL_TOKEN` | Operator／已登入 registration flow 使用 | UI-driven registration 可初始為空；不是 public package 內嵌 token。沒有畫面的 Worker 設定後會自動加入內網 |
+| `HIVEMIND_MASTER_FILES_DIR`／`HIVEMIND_MASTER_FILES_MAX_GB` | Master 保管待傳檔案的位置與上限 | 任務結束後自動刪除；重啟後繼續提供 |
+| `HIVEMIND_METRICS_ADDR` | 未設定即關閉 | Nodepool 指標；只接受本機或內網位址 |
+| `HIVEMIND_SPOT_CHECK_VERIFIERS` 等 | 未設定即關閉 | 抽樣重算；見 `.env.example` |
+| `LLM_HOST_ISOLATION` | `required` | Windows 用 AppContainer；Linux 需安裝 `runc` 或 `crun`。目前 Linux 隔離不支援 GPU |
 | `HIVEMIND_WORKER_STATE_ROOT` | Durable Worker state directory override | Absolute persistent path；stop-fence state 不應當 temp 刪除 |
 | `EXECUTOR_SANDBOX_DIR` | `./sandbox` | Sandbox working root，不是安全隔離本身 |
 | `EXECUTOR_SANDBOX_MODE` | Normal env-loading route 預設 `production` | `HivemindConfig::default()` 為 `dev`；環境 loader 預設 `production`，依載入路徑判定 |
@@ -386,6 +393,10 @@ Client 會嘗試使用持久化的 libtailscale state。失效／撤銷的 overl
 Operator 可選擇使用 role-scoped `MASTER_VPN_AUTHKEY`／`WORKER_VPN_AUTHKEY` 等 unattended startup 設定。這些是 operator credentials；自動加入需同時提供 login-server address 與 enrollment material。
 
 Readiness 有 bounded timeout；VPN 不可用時應 fail closed，而不是改走另一個未驗證 endpoint。直接 gRPC、port forwarding 或已 enrolled peer 可以診斷部分問題，但不是完整 authenticated external enrollment 證據。
+
+Windows、Linux 與 macOS 的 Master／Worker 內建 overlay client，不需另裝 VPN。
+存取規則在 `deploy/headscale/policy.hujson`。先用 `scripts/apply-headscale-policy.sh`
+幫現有節點上標籤，再設定 Headscale 的 `policy.path` 並重啟；沒有規則時，內網節點彼此全部可連。
 
 ### 6.4 本機 session 與 credential 安全
 
@@ -566,6 +577,12 @@ v0 manifest／metering／billing／canonical evidence 保持 frozen，以便讀�
 `model split` 依量測大小分層、分列，輸出原始碼、權重分片及寫好上限的管線。
 支援 linear、relu、gelu、softmax，輸入與最終輸出以樣本為列。
 完整格式、指令與聯邦訓練範例見 [管線與模型操作指南](PIPELINES_AND_MODELS.zh-TW.md)。
+
+Master 另有 `/api/pipelines`，由 Nodepool 依相依關係排程，送出後不必保持連線。
+見[由 Nodepool 執行的管線](PIPELINES_AND_MODELS.zh-TW.md#由-nodepool-執行的管線)。
+
+任務的 safetensors 檔案預設點對點傳輸：`submit --p2p auto` 在可行時由 Master
+直接傳給 Worker，`required` 不可行就拒絕，`off` 則經 Nodepool 暫存。
 
 Worker 可在本機 UI 切換 always／idle 分享。Windows 看最後輸入時間，
 Linux headless 看 CPU 使用率；不閒置時回報 BUSY 並在本機拒收新工作，既有任務繼續完成。
