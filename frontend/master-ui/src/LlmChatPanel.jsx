@@ -15,6 +15,7 @@ import {
   answerStats,
   buildLlmRoutingHeaders,
   chooseSelectedModel,
+  conversationTurns,
   effectiveMaxTokens,
   formatOpenAiSnippets,
   llmFailure,
@@ -23,10 +24,30 @@ import {
   normalizeApiBaseUrl,
   parseSseChatChunk,
   requiresPublicPrivacyWarning,
+  splitReasoning,
   summarizeOnlineModels,
 } from './llmChatPolicy.mjs';
 
 const SELECT_CLASS = 'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm';
+
+// A model's reasoning is folded away above its answer.
+function MessageText({ msg, active }) {
+  const { t } = useLocale();
+  const { reasoning, answer, thinking } = msg.role === 'assistant'
+    ? splitReasoning(msg.content)
+    : { reasoning: '', answer: msg.content, thinking: false };
+  return (
+    <>
+      {reasoning ? (
+        <details className="llm-reasoning mb-2 text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none">{t(active && thinking ? 'Thinking…' : 'Reasoning')}</summary>
+          <div className="mt-1 whitespace-pre-wrap border-l-2 pl-2">{reasoning}</div>
+        </details>
+      ) : null}
+      <div className="llm-message-text whitespace-pre-wrap">{answer || (active ? '…' : '')}</div>
+    </>
+  );
+}
 
 // `apiBase` is the Master origin the rest of the console calls ('' means this page's own origin).
 export function LlmChatPanel({ token, apiBase = '' }) {
@@ -144,7 +165,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
         },
         body: JSON.stringify({
           model: selectedModel,
-          messages: nextMessages.map(({ role, content: text }) => ({ role, content: text })),
+          messages: conversationTurns(nextMessages),
           stream: true,
           max_tokens: effectiveMaxTokens(maxTokensText, selectedRow),
         }),
@@ -415,7 +436,7 @@ export function LlmChatPanel({ token, apiBase = '' }) {
                   <div className="mb-1 text-xs font-semibold uppercase text-muted-foreground">
                     {t(msg.role === 'user' ? 'You' : 'Assistant')}
                   </div>
-                  <div className="llm-message-text whitespace-pre-wrap">{msg.content || (streaming ? '…' : '')}</div>
+                  <MessageText msg={msg} active={streaming && idx === messages.length - 1} />
                   {msg.cutAtLimit ? (
                     <p className="mt-1 text-xs text-amber-700 dark:text-amber-400" role="status">{t('The answer stopped at the output limit. Raise Max output tokens for a longer one.')}</p>
                   ) : null}

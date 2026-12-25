@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ANSWER_CUT_SHORT,
+  conversationTurns,
+  splitReasoning,
   DEFAULT_LLM_MODEL,
   DEFAULT_MAX_TOKENS,
   answerStats,
@@ -196,4 +198,25 @@ test('example code never carries the signed-in session token', async () => {
   const fs = await import('node:fs');
   const panel = fs.readFileSync(new URL('./LlmChatPanel.jsx', import.meta.url), 'utf8');
   assert.doesNotMatch(panel, /formatOpenAiSnippets\(\{[^}]*apiKey:\s*token/);
+});
+
+test('reasoning is split from the answer, also while it is still being written', () => {
+  assert.deepEqual(splitReasoning('<think>\nhm\n</think>\n\nYes'), { reasoning: 'hm', answer: 'Yes', thinking: false });
+  assert.deepEqual(splitReasoning('<think>\nhm'), { reasoning: 'hm', answer: '', thinking: true });
+  // Tags later in the text are part of the answer.
+  assert.equal(splitReasoning('Use <think> tags').answer, 'Use <think> tags');
+  assert.deepEqual(splitReasoning(''), { reasoning: '', answer: '', thinking: false });
+});
+
+test('past reasoning is not sent back to the model', () => {
+  const turns = conversationTurns([
+    { role: 'user', content: '<think>mine</think>' },
+    { role: 'assistant', content: '<think>hm</think>Yes', stats: {} },
+    { role: 'assistant', content: '<think>cut off' },
+  ]);
+  assert.deepEqual(turns, [
+    { role: 'user', content: '<think>mine</think>' },
+    { role: 'assistant', content: 'Yes' },
+    { role: 'assistant', content: '<think>cut off' },
+  ]);
 });

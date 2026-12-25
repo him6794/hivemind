@@ -383,6 +383,8 @@ export const zh = {
   'Run pipeline': '執行管線',
   'The answer ended before it was complete. Send the message again.': '回答尚未完成就中斷了，請重新傳送訊息。',
   'Your CPT balance is too low for this request.': '你的 CPT 餘額不足以執行這次請求。',
+  'Thinking…': '思考中…',
+  'Reasoning': '思考過程',
   'The answer stopped at the output limit. Raise Max output tokens for a longer one.': '回答已達輸出上限而停止。若要更長的回答，請提高「最大輸出 token 數」。',
   '{count} tokens': '{count} 個 token',
   '{rate} tokens/s': '每秒 {rate} 個 token',

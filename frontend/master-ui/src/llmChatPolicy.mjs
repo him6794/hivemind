@@ -135,6 +135,31 @@ export function answerStats({ usage, timing } = {}) {
   };
 }
 
+/**
+ * Splits the reasoning some models write first, inside <think> tags, from the answer after it.
+ * `thinking` is true while the model has not finished reasoning.
+ */
+export function splitReasoning(text = '') {
+  const opened = /^\s*<think>/.exec(text);
+  if (!opened) return { reasoning: '', answer: text, thinking: false };
+  const rest = text.slice(opened[0].length);
+  const end = rest.indexOf('</think>');
+  if (end < 0) return { reasoning: rest.trim(), answer: '', thinking: true };
+  return {
+    reasoning: rest.slice(0, end).trim(),
+    answer: rest.slice(end + '</think>'.length).trimStart(),
+    thinking: false,
+  };
+}
+
+/** The turns sent to the model. Past reasoning is left out: it is not part of the conversation and costs input tokens. */
+export function conversationTurns(messages = []) {
+  return messages.map(({ role, content }) => ({
+    role,
+    content: role === 'assistant' ? splitReasoning(content).answer || content : content,
+  }));
+}
+
 export function formatOpenAiSnippets({ baseUrl, apiKey, model } = {}) {
   const v1Url = normalizeApiBaseUrl(baseUrl);
   const key = String(apiKey ?? '').trim() || 'hmk_your_api_key_here';
