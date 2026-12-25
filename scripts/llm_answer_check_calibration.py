@@ -9,7 +9,7 @@ builds of it, so the output shows how far the check tells them apart.
 """
 import atexit, json, math, os, pathlib, socket, statistics, subprocess, sys, time, urllib.request
 
-TOKENS, TOP_K, THREADS = 48, 20, os.environ.get("THREADS", "3")
+TOKENS, TOP_K, THREADS = 64, 20, os.environ.get("THREADS", "3")
 TOPICS = ["why the sky is blue", "how a bicycle stays upright", "what a hash table is", "how bread rises",
           "why the sea is salty", "how vaccines work", "what inflation means", "how a rainbow forms",
           "what photosynthesis does", "how a battery stores energy", "why leaves turn red", "what gravity is",
@@ -17,7 +17,10 @@ TOPICS = ["why the sky is blue", "how a bicycle stays upright", "what a hash tab
           "what a black hole is", "how sound travels", "why ice floats", "what DNA is",
           "how a fridge cools", "what an algorithm is", "why we dream", "how planes fly"]
 PROMPTS = [f"<|im_start|>user\nExplain {topic} in three sentences.<|im_end|>\n<|im_start|>assistant\n" for topic in TOPICS]
-SAMPLING = {"temperature_0": {"temperature": 0.0, "top_p": 1.0}, "temperature_0.7": {"temperature": 0.7, "top_p": 0.95}}
+# As Workers run requests: what a request leaves open is the engine's default.
+MIN_P = 0.05
+SAMPLING = {"temperature_0": {"temperature": 0.0, "top_p": 0.95}, "temperature_0.7": {"temperature": 0.7, "top_p": 0.95},
+            "temperature_1": {"temperature": 1.0, "top_p": 0.95}}
 
 
 class Server:
@@ -60,13 +63,14 @@ def score(reference, prompt, answer, temperature, top_p):
         gap = best - known.get(token, top[-1][1])
         expected = variance = 0.0
         if temperature > 0:
-            weights, total, kept = [math.exp((lp - best) / temperature) for _, lp in top], 0.0, []
-            whole = sum(weights)
-            for (_, lp), weight in zip(top, weights):
-                kept.append((best - lp, weight))
-                total += weight
-                if total >= top_p * whole:
+            # As in the engine, top-p and min-p cut the list before the temperature applies.
+            kept, seen = [], 0.0
+            for _, lp in top:
+                if seen >= top_p or math.exp(lp - best) < MIN_P:
                     break
+                seen += math.exp(lp)
+                kept.append((best - lp, math.exp((lp - best) / temperature)))
+            total = sum(weight for _, weight in kept)
             expected = sum(g * w for g, w in kept) / total
             variance = sum((g - expected) ** 2 * w for g, w in kept) / total
         steps.append({"gap": gap, "hit": token in known, "best": token == top[0][0], "expected": expected, "variance": variance})
@@ -84,7 +88,7 @@ def main():
             rows = []
             for seed, prompt in enumerate(PROMPTS):
                 ids = reference.post("/tokenize", {"content": prompt, "parse_special": True})["tokens"]
-                reply = candidate.post("/completion", {"prompt": ids, "n_predict": TOKENS, "seed": seed, "top_k": 0, "min_p": 0,
+                reply = candidate.post("/completion", {"prompt": ids, "n_predict": TOKENS, "seed": seed,
                                                        "return_tokens": True, "cache_prompt": False, **sampling})
                 if len(reply["tokens"]) >= 8:
                     rows.append(score(reference, ids, reply["tokens"], **sampling))

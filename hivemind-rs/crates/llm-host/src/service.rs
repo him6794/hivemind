@@ -6,13 +6,16 @@ use crate::host::{seed_for, HostError, InferInput, LlmHost, SamplingParams, Stre
 use crate::layer_run::{LayerEvent, LayerRequest, LayerRunner};
 use crate::layers::{LayerDialer, LayerSlot};
 use hivemind_auth::worker_execution::{
-    llm_infer_task_id, WorkerExecutionVerifier, WORKER_EXECUTION_ROLE,
+    llm_infer_task_id, llm_score_task_id, WorkerExecutionVerifier, WORKER_EXECUTION_ROLE,
 };
 use hivemind_llm_runtime::{
     ChatMessage, MAX_CHAT_MESSAGES, MAX_NEW_TOKENS, MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_BYTES,
 };
 use hivemind_proto::worker_llm_service_server::WorkerLlmService;
-use hivemind_proto::{WorkerLlmInferChunk, WorkerLlmInferRequest, WorkerLlmInferResponse};
+use hivemind_proto::{
+    LlmChatMessage, LlmScoredToken, LlmTokenLogprob, WorkerLlmInferChunk, WorkerLlmInferRequest,
+    WorkerLlmInferResponse, WorkerLlmScoreRequest, WorkerLlmScoreResponse,
+};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -157,6 +160,10 @@ impl WorkerLlmGrpcService {
 
     /// Accepts only a worker-execution token for this request id and this Worker.
     fn authorize(&self, token: &str, request_id: &str) -> Result<(), Status> {
+        self.authorize_task(token, &llm_infer_task_id(request_id))
+    }
+
+    fn authorize_task(&self, token: &str, task_id: &str) -> Result<(), Status> {
         let claims = self
             .verifier
             .decode(token)
@@ -164,7 +171,7 @@ impl WorkerLlmGrpcService {
         if claims.role.as_deref() != Some(WORKER_EXECUTION_ROLE) {
             return Err(Status::permission_denied("worker execution token required"));
         }
-        if claims.task_id.as_deref() != Some(llm_infer_task_id(request_id).as_str()) {
+        if claims.task_id.as_deref() != Some(task_id) {
             return Err(Status::permission_denied(
                 "token is not bound to this request",
             ));
@@ -220,7 +227,7 @@ impl WorkerLlmGrpcService {
             }
             stop.push(seq.clone());
         }
-        let input = parse_input(req)?;
+        let input = parse_input(&req.messages, &req.prompt)?;
         let sampling = SamplingParams {
             max_new_tokens: req.max_tokens,
             temperature: req.temperature,
@@ -293,6 +300,40 @@ impl WorkerLlmService for WorkerLlmGrpcService {
             quantization,
             backend_id,
             worker_chain: Vec::new(),
+        }))
+    }
+
+    async fn score(
+        &self,
+        request: Request<WorkerLlmScoreRequest>,
+    ) -> Result<Response<WorkerLlmScoreResponse>, Status> {
+        let req = request.into_inner();
+        validate_request_id(&req.check_id)?;
+        self.authorize_task(&req.token, &llm_score_task_id(&req.check_id))?;
+        let input = parse_input(&req.messages, &req.prompt)?;
+        self.admit()?;
+        let scored = self
+            .host()?
+            .score(&req.model_id, input, req.answer, req.max_tokens, req.offset)
+            .await
+            .map_err(host_status)?;
+        Ok(Response::new(WorkerLlmScoreResponse {
+            answer_tokens: count(scored.answer_tokens),
+            tokens: scored
+                .tokens
+                .into_iter()
+                .map(|step| LlmScoredToken {
+                    token: step.token,
+                    top: step
+                        .top
+                        .into_iter()
+                        .map(|entry| LlmTokenLogprob {
+                            token: entry.token,
+                            logprob: entry.logprob,
+                        })
+                        .collect(),
+                })
+                .collect(),
         }))
     }
 
@@ -389,14 +430,14 @@ fn validate_request_id(request_id: &str) -> Result<(), Status> {
     }
 }
 
-fn parse_input(req: &WorkerLlmInferRequest) -> Result<InferInput, Status> {
-    match (req.messages.is_empty(), req.prompt.is_empty()) {
+fn parse_input(messages: &[LlmChatMessage], prompt: &str) -> Result<InferInput, Status> {
+    match (messages.is_empty(), prompt.is_empty()) {
         (false, true) => {
-            if req.messages.len() > MAX_CHAT_MESSAGES {
+            if messages.len() > MAX_CHAT_MESSAGES {
                 return Err(Status::invalid_argument("too many chat messages"));
             }
             Ok(InferInput::Messages(
-                req.messages
+                messages
                     .iter()
                     .map(|message| ChatMessage {
                         role: message.role.clone(),
@@ -405,7 +446,7 @@ fn parse_input(req: &WorkerLlmInferRequest) -> Result<InferInput, Status> {
                     .collect(),
             ))
         }
-        (true, false) => Ok(InferInput::Prompt(req.prompt.clone())),
+        (true, false) => Ok(InferInput::Prompt(prompt.to_owned())),
         _ => Err(Status::invalid_argument(
             "send either chat messages or a prompt, not both and not neither",
         )),
@@ -537,6 +578,27 @@ mod tests {
         assert_eq!(refused.code(), Code::PermissionDenied);
     }
 
+    #[tokio::test]
+    async fn scoring_needs_its_own_token_and_a_hosted_model() {
+        let (private_pem, public_pem) = key_pair(5);
+        let svc = service(&public_pem);
+        let ask = |task: String| WorkerLlmScoreRequest {
+            token: token(&private_pem, WORKER_EXECUTION_ROLE, &task, "worker-1", 60),
+            check_id: "check-1".to_owned(),
+            model_id: "model-a".to_owned(),
+            prompt: "p".to_owned(),
+            answer: "a".to_owned(),
+            max_tokens: 8,
+            ..Default::default()
+        };
+        let inference = ask(llm_infer_task_id("check-1"));
+        let refused = svc.score(Request::new(inference)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied);
+        let allowed = ask(llm_score_task_id("check-1"));
+        let missing = svc.score(Request::new(allowed)).await.unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+    }
+
     #[test]
     fn a_refusing_admission_check_turns_new_work_away() {
         let (_, public_pem) = key_pair(7);
@@ -636,7 +698,7 @@ mod tests {
     #[test]
     fn exactly_one_of_messages_or_prompt_is_accepted() {
         assert!(matches!(
-            parse_input(&request("hello")),
+            parse_input(&[], "hello"),
             Ok(InferInput::Prompt(_))
         ));
         let mut both = request("hello");
@@ -645,12 +707,16 @@ mod tests {
             content: "hi".to_owned(),
         });
         assert_eq!(
-            parse_input(&both).unwrap_err().code(),
+            parse_input(&both.messages, &both.prompt)
+                .unwrap_err()
+                .code(),
             Code::InvalidArgument
         );
         let neither = request("");
         assert_eq!(
-            parse_input(&neither).unwrap_err().code(),
+            parse_input(&neither.messages, &neither.prompt)
+                .unwrap_err()
+                .code(),
             Code::InvalidArgument
         );
     }

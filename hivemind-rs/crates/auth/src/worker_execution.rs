@@ -66,6 +66,12 @@ pub fn llm_infer_task_id(request_id: &str) -> String {
     format!("{LLM_INFER_TASK_ID_PREFIX}{request_id}")
 }
 
+/// Task id that binds a worker-execution token to scoring one answer. An inference token does not allow it.
+#[must_use]
+pub fn llm_score_task_id(check_id: &str) -> String {
+    format!("llm-score:{check_id}")
+}
+
 /// Task id that binds a worker-execution token to one Worker's part in a request whose layers are shared. Naming the
 /// endpoint lets the Worker before it check where it is about to connect.
 #[must_use]

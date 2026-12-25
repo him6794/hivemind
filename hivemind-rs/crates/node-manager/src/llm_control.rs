@@ -8,11 +8,16 @@
 
 #![allow(clippy::result_large_err)]
 
+pub(crate) mod answer_checks;
+
 use crate::grpc::NodepoolState;
 use crate::llm_layers::{self, LayerReport, ReadyLayers};
+pub use answer_checks::AnswerCheckSettings;
+use answer_checks::{AnswerChecks, AnswerSample};
 use hivemind_auth::worker_execution::{
     llm_infer_task_id, llm_layer_task_id, WorkerExecutionSigner, WORKER_EXECUTION_ROLE,
 };
+use hivemind_llm_verifier::answer_check::Sampling;
 use hivemind_llm_verifier::reputation::{NodeReputationTracker, ReputationPolicy};
 use hivemind_model_catalog::{
     parse_public_key_hex, BlockQuota, Catalog, ModelEntry, QuotaError, TOKENS_PER_BLOCK,
@@ -1270,6 +1275,8 @@ pub struct GrpcLlmInferenceService {
     reputation: Arc<Mutex<NodeReputationTracker>>,
     /// Round-trip times and token rates measured on dispatch. Shared by the clones.
     perf: Arc<Mutex<PerfTable>>,
+    /// The check of a share of the public answers, when the operator turned it on.
+    checks: Option<AnswerChecks>,
 }
 
 /// What Nodepool measured about each Worker, in place of what a Worker reports about itself.
@@ -1310,6 +1317,7 @@ impl GrpcLlmInferenceService {
                 ReputationPolicy::default(),
             ))),
             perf: Arc::new(Mutex::new(PerfTable::default())),
+            checks: None,
         }
     }
 
@@ -1347,6 +1355,39 @@ impl GrpcLlmInferenceService {
         }
         if let Ok(mut reputation) = self.reputation.lock() {
             reputation.record_completion(&candidate.worker_id, seconds * 1000.0, tokens_per_sec);
+        }
+    }
+
+    /// Whether the answer `target` is about to give will be checked. Only answers of other accounts' Workers are.
+    fn checks_answer(&self, tier: TrustTier) -> bool {
+        tier == TrustTier::Tier1Public && self.checks.as_ref().is_some_and(AnswerChecks::draws)
+    }
+
+    /// Hands a finished answer over to be checked.
+    fn check_later(
+        &self,
+        request_id: &str,
+        target: &WorkerModelCandidate,
+        req: &LlmInferRequest,
+        answer: String,
+        claimed_tokens: u32,
+    ) {
+        if let Some(checks) = &self.checks {
+            checks.submit(AnswerSample {
+                request_id: request_id.to_owned(),
+                model_id: target.model_id.clone(),
+                worker_id: target.worker_id.clone(),
+                worker_owner: target.owner.clone(),
+                quantization: target.quantization.clone(),
+                messages: req.messages.clone(),
+                prompt: req.prompt.clone(),
+                answer,
+                sampling: Sampling {
+                    temperature: req.temperature,
+                    top_p: req.top_p,
+                },
+                claimed_tokens,
+            });
         }
     }
 
@@ -1725,6 +1766,7 @@ impl GrpcLlmInferenceService {
             let mut resumed = 0;
             let mut sent = Delivered {
                 token_limit: attempt_max as usize,
+                kept: self.checks_answer(tier).then(String::new),
                 ..Default::default()
             };
             let end = loop {
@@ -1775,6 +1817,15 @@ impl GrpcLlmInferenceService {
                         completion_tokens.saturating_sub(resumed),
                         started.elapsed(),
                     );
+                    if let Some(answer) = sent.kept.take() {
+                        self.check_later(
+                            &attempt_id,
+                            &target.candidate,
+                            &req,
+                            answer,
+                            completion_tokens,
+                        );
+                    }
                     if let Err(status) = settle_delivered_request(
                         &self.db_pool,
                         &attempt_id,
@@ -2188,6 +2239,8 @@ struct Delivered {
     token_limit: usize,
     /// Text came without its tokens, so no other Worker can go on after it.
     unnamed: bool,
+    /// The text shown so far, when the answer will be checked.
+    kept: Option<String>,
 }
 
 impl Delivered {
@@ -2247,6 +2300,9 @@ async fn relay_worker_stream(
                 sent.note(&chunk);
                 if !chunk.delta_content.is_empty() {
                     let length = chunk.delta_content.len() as u64;
+                    if let Some(kept) = &mut sent.kept {
+                        kept.push_str(&chunk.delta_content);
+                    }
                     let piece = LlmInferChunk {
                         delta_content: chunk.delta_content,
                         ..template.clone()
@@ -3397,6 +3453,15 @@ impl LlmInferenceService for GrpcLlmInferenceService {
                         reply.completion_tokens,
                         started.elapsed(),
                     );
+                    if self.checks_answer(tier) {
+                        self.check_later(
+                            &attempt_id,
+                            &target.candidate,
+                            &req,
+                            reply.content.clone(),
+                            reply.completion_tokens,
+                        );
+                    }
                     settle_delivered_request(
                         &self.db_pool,
                         &attempt_id,
@@ -3970,6 +4035,13 @@ mod tests {
             Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
                 rx,
             )))
+        }
+
+        async fn score(
+            &self,
+            _: Request<hivemind_proto::WorkerLlmScoreRequest>,
+        ) -> Result<Response<hivemind_proto::WorkerLlmScoreResponse>, Status> {
+            Err(Status::unimplemented("not used"))
         }
     }
 

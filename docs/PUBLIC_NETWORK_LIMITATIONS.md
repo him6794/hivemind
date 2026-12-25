@@ -53,9 +53,10 @@ independence. The trust model is defined in [AGENT.md](../AGENT.md).
   `docs/WINDOWS_LLM_SANDBOX_2026-12-02.md`.
 - **LLM quality verification**: Deterministic `hcode` and bounded `wasm-runtime` tasks can
   use exact output consensus, whereas floating-point LLM inference varies slightly across
-  GPU/CPU backends. `hivemind-llm-verifier` provides teacher-forcing logprob/top-k spot
-  checks and node reputation quarantine, which detect gross tampering or model substitution
-  rather than providing cryptographic proof of honest execution.
+  GPU/CPU backends. When the operator turns it on, Nodepool has its own verifier Workers
+  score a sample of public answers. That finds gross tampering or model substitution; a build
+  of nearly the same quality shows only over many answers. It is not proof of honest
+  execution, and it changes no settlement.
 - **Distributed inference (`hivemind-petals`)**: Layer-sharded multi-hop execution, activation
   compression, and KV-cache replay failover are verified in-process via async multi-node tests;
   public-internet latency and stability depend on participating WAN links.

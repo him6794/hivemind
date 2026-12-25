@@ -1214,13 +1214,19 @@ async fn run_service_inner(
             hivemind_node_manager::spot_checks::GrpcSpotCheckService::new(np_state.clone()),
         );
         let swarm_tracker = hivemind_node_manager::llm_control::SwarmTracker::new();
+        let answer_checks = hivemind_node_manager::llm_control::AnswerCheckSettings::from_env()
+            .unwrap_or_else(|error| {
+                warn!(error = %error, "answer checks are off: their settings are incomplete");
+                None
+            });
         let llm_svc = hivemind_proto::llm_inference_service_server::LlmInferenceServiceServer::new(
             hivemind_node_manager::llm_control::GrpcLlmInferenceService::new(
                 np_state.clone(),
                 db.pool.clone(),
             )
             .with_swarm_tracker(swarm_tracker.clone())
-            .with_catalog_public_key_hex(llm_catalog_public_key_hex()?),
+            .with_catalog_public_key_hex(llm_catalog_public_key_hex()?)
+            .with_answer_checks(answer_checks),
         );
         let swarm_tracker_svc =
             hivemind_proto::model_swarm_tracker_service_server::ModelSwarmTrackerServiceServer::new(

@@ -2166,6 +2166,38 @@ message WorkerLlmInferChunk {
 service WorkerLlmService {
     rpc Infer(WorkerLlmInferRequest) returns (WorkerLlmInferResponse);
     rpc InferStream(WorkerLlmInferRequest) returns (stream WorkerLlmInferChunk);
+    // Reads how likely this Worker's model finds an answer another Worker gave. Nodepool asks only the verifiers its
+    // operator named.
+    rpc Score(WorkerLlmScoreRequest) returns (WorkerLlmScoreResponse);
+}
+
+message WorkerLlmScoreRequest {
+    string token = 1;
+    string check_id = 2;
+    string model_id = 3;
+    // Exactly one of messages or prompt, as in WorkerLlmInferRequest.
+    repeated LlmChatMessage messages = 4;
+    string prompt = 5;
+    string answer = 6;
+    uint32 max_tokens = 7;
+    // Picks where in a longer answer the second half of the scored tokens is taken. The first half is its start.
+    uint32 offset = 8;
+}
+
+message LlmTokenLogprob {
+    int32 token = 1;
+    float logprob = 2;
+}
+
+message LlmScoredToken {
+    int32 token = 1;
+    // Most likely first. Empty where the model would end the answer.
+    repeated LlmTokenLogprob top = 2;
+}
+
+message WorkerLlmScoreResponse {
+    uint32 answer_tokens = 1;
+    repeated LlmScoredToken tokens = 2;
 }
 
 // Between the Workers of one account that share a model's layers. Hidden states go from each Worker to the next one,
@@ -2287,6 +2319,50 @@ service OutputStorageService {
 // Administrator-only view of the re-runs of sampled managed tasks. A verdict changes no settlement.
 service SpotCheckService {
     rpc ListSpotChecks(ListSpotChecksRequest) returns (ListSpotChecksResponse);
+    // Sampled model answers that a verifier Worker scored.
+    rpc ListAnswerChecks(ListAnswerChecksRequest) returns (ListAnswerChecksResponse);
+}
+
+message ListAnswerChecksRequest {
+    string token = 1;
+    uint32 limit = 2;
+}
+
+message AnswerCheckEntry {
+    string request_id = 1;
+    string model_id = 2;
+    string worker_id = 3;
+    // "consistent", "suspicious", or "unverified" with the reason.
+    string verdict = 4;
+    string reason = 5;
+    double mean_excess_gap = 6;
+    uint32 scored_tokens = 7;
+    // Tokens in the answer's text, and the count its Worker reported.
+    uint32 answer_tokens = 8;
+    uint32 claimed_tokens = 9;
+    string verifier = 10;
+    int64 checked_at_unix = 11;
+}
+
+// The last 30 days of one Worker and model. The average separates builds too close to tell apart by one answer.
+message AnswerCheckWorker {
+    string worker_id = 1;
+    string model_id = 2;
+    string quantization = 3;
+    string verifier_quantization = 4;
+    uint32 answers = 5;
+    uint32 suspicious = 6;
+    // Weighted by scored tokens.
+    double mean_excess_gap = 7;
+    uint64 answer_tokens = 8;
+    uint64 claimed_tokens = 9;
+    // The average is above what an honest Worker reaches, over enough answers by a verifier with the same build.
+    bool likely_cheaper_build = 10;
+}
+
+message ListAnswerChecksResponse {
+    repeated AnswerCheckEntry checks = 1;
+    repeated AnswerCheckWorker workers = 2;
 }
 
 message ListSpotChecksRequest {

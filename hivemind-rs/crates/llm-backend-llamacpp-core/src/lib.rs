@@ -15,6 +15,7 @@ use std::time::Duration;
 use hivemind_llm_backend_abi::{
     error_kind, BackendDescription, ChatTurn, DeviceInfo, DeviceReport, GenerateOutcome,
     GenerateRequest, LlmBackend, LoadRequest, LoadedBackend, LoadedInstance, ModuleError,
+    ScoreRequest, ScoredAnswer, ScoredToken, TokenLogprob,
 };
 use hivemind_llm_runtime::{
     ChatMessage, CompletionRequest, GpuBackend, GpuOffloadPolicy, HardwareMemoryBudget,
@@ -293,6 +294,32 @@ impl LoadedInstance for LlamaInstance {
                 error_kind::UNAVAILABLE,
                 "the engine ended the stream without a final chunk",
             ))
+        })
+    }
+
+    fn score(&self, request: &ScoreRequest) -> Result<ScoredAnswer, ModuleError> {
+        let scored = runtime()?
+            .block_on(self.server.score(
+                &request.prompt,
+                &request.answer,
+                request.max_tokens as usize,
+                request.offset as usize,
+            ))
+            .map_err(engine_error)?;
+        Ok(ScoredAnswer {
+            answer_tokens: scored.answer_tokens as u64,
+            tokens: scored
+                .steps
+                .into_iter()
+                .map(|step| ScoredToken {
+                    token: step.token,
+                    top: step
+                        .top
+                        .into_iter()
+                        .map(|(token, logprob)| TokenLogprob { token, logprob })
+                        .collect(),
+                })
+                .collect(),
         })
     }
 }

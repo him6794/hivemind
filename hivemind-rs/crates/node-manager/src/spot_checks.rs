@@ -1,11 +1,15 @@
-//! The administrator's view of spot checks. `hivemind_task_scheduler::spot_checks` runs them.
+//! The administrator's view of spot checks and answer checks. `hivemind_task_scheduler::spot_checks` and
+//! `llm_control::answer_checks` run them.
 
 // The helpers return the gRPC status their callers send, as the other services in this crate do.
 #![allow(clippy::result_large_err)]
 
 use crate::grpc::{is_admin, NodepoolState};
 use hivemind_proto::spot_check_service_server::SpotCheckService;
-use hivemind_proto::{ListSpotChecksRequest, ListSpotChecksResponse, SpotCheckEntry};
+use hivemind_proto::{
+    ListAnswerChecksRequest, ListAnswerChecksResponse, ListSpotChecksRequest,
+    ListSpotChecksResponse, SpotCheckEntry,
+};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -76,5 +80,17 @@ impl SpotCheckService for GrpcSpotCheckService {
         Ok(Response::new(ListSpotChecksResponse {
             checks: list(self.pool(), req.limit).await?,
         }))
+    }
+
+    async fn list_answer_checks(
+        &self,
+        request: Request<ListAnswerChecksRequest>,
+    ) -> Result<Response<ListAnswerChecksResponse>, Status> {
+        let req = request.into_inner();
+        self.admin(&req.token).await?;
+        let (checks, workers) = crate::llm_control::answer_checks::list(self.pool(), req.limit)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ListAnswerChecksResponse { checks, workers }))
     }
 }

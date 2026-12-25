@@ -24,7 +24,7 @@ use crate::hardware::HardwareInventory;
 use crate::package::{install_package, package_path, verified_install, verify_package_file};
 use hivemind_llm_backend_abi::{
     AbiError, BackendModule, ChatTurn, GenerateRequest, LoadRequest, ModuleMemoryBudget,
-    RenderRequest,
+    RenderRequest, ScoreRequest, ScoredAnswer,
 };
 use hivemind_llm_runtime::memory::{
     plan_context, usable_for_model, working_bytes, ContextPlan, PREFERRED_MIN_WINDOW,
@@ -1417,6 +1417,36 @@ impl LlmHost {
                 completion_tokens: outcome.completion_tokens,
                 stop_type: outcome.stop_type,
             })
+        })
+        .await
+        .map_err(|error| HostError::Task(error.to_string()))?
+    }
+
+    /// Scores an answer another Worker gave to `input`, with a hosted model.
+    pub async fn score(
+        &self,
+        model_id: &str,
+        input: InferInput,
+        answer: String,
+        max_tokens: u32,
+        offset: u32,
+    ) -> Result<ScoredAnswer, HostError> {
+        let hosted = self.hosted(model_id)?;
+        let slot = hosted.gate.enter().await?;
+        tokio::task::spawn_blocking(move || {
+            // Held until the engine is done, also when the caller has gone away.
+            let _slot = slot;
+            let prompt = render_prompt(&hosted, input)?;
+            hosted
+                .module
+                .score(&ScoreRequest {
+                    handle: hosted.handle,
+                    prompt,
+                    answer,
+                    max_tokens,
+                    offset,
+                })
+                .map_err(module_error)
         })
         .await
         .map_err(|error| HostError::Task(error.to_string()))?

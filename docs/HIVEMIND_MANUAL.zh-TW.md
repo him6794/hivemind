@@ -332,6 +332,7 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | `HIVEMIND_MASTER_FILES_DIR`／`HIVEMIND_MASTER_FILES_MAX_GB` | Master 保管待傳檔案的位置與上限 | 任務結束後自動刪除；重啟後繼續提供 |
 | `HIVEMIND_METRICS_ADDR` | 未設定即關閉 | Nodepool 指標；只接受本機或內網位址 |
 | `HIVEMIND_SPOT_CHECK_VERIFIERS` 等 | 未設定即關閉 | 抽樣重算；見 `.env.example` |
+| `HIVEMIND_LLM_CHECK_RATE_BPS`／`HIVEMIND_LLM_CHECK_VERIFIERS` | 未設定即關閉 | 抽查其他帳號 Worker 的模型回答；結果用 `hivemind spot-check answers` 查詢。驗證用的 Worker 會看到被抽到的提示與回答，只能用營運者自己的機器 |
 | `LLM_HOST_ISOLATION` | `required` | Windows 用 AppContainer；Linux 需安裝 `runc` 或 `crun`。目前 Linux 隔離不支援 GPU |
 | `HIVEMIND_WORKER_STATE_ROOT` | Durable Worker state directory override | Absolute persistent path；stop-fence state 不應當 temp 刪除 |
 | `EXECUTOR_SANDBOX_DIR` | `./sandbox` | Sandbox working root，不是安全隔離本身 |

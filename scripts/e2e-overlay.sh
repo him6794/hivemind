@@ -11,6 +11,9 @@
 #   scripts/e2e-overlay.sh test-versions
 #                                  a large and a small Worker choose the Q8 and the Q4 build of one model by themselves
 #                                  needs also HIVEMIND_E2E_MODEL_Q4, a Q4_K_M GGUF of the same model
+#   scripts/e2e-overlay.sh test-answer-check
+#                                  a verifier tells an honest Q8_0 model from a Q2_K build passed off as one
+#                                  needs also HIVEMIND_E2E_MODEL_Q2, a Q2_K GGUF of the same model
 #   scripts/e2e-overlay.sh down    remove everything this script started
 # Every role runs in its own container, so ports never clash with a stack on this machine, and
 # clients reach Nodepool and each other only as deploy/headscale/policy.hujson allows.
@@ -162,6 +165,7 @@ YAML
         -e NODEPOOL_OVERLAY_GRPC_ENDPOINT="$nodepool_ip:50051" \
         -e HIVEMIND_ADMIN_USERS=ov91 -e HIVEMIND_SPOT_CHECK_RATE_BPS=10000 -e HIVEMIND_SPOT_CHECK_SEED=e2e-spot-check-seed-0123 \
         -e HIVEMIND_SPOT_CHECK_VERIFIERS=ov-worker-$WORKERS \
+        -e HIVEMIND_LLM_CHECK_RATE_BPS=10000 -e HIVEMIND_LLM_CHECK_VERIFIERS=ov-judge \
         -e TORRENT_TRACKER_LISTEN_ADDR=127.0.0.1:56969 -e TORRENT_SEED_LISTEN_ADDR=127.0.0.1:56881
     # -T would need a second tool in the image; Postgres has bash.
     wait_for 120 Nodepool docker exec "$P-pg" bash -c '</dev/tcp/nodepool/50051'
@@ -295,7 +299,7 @@ make_catalog() { # directory, engine directory, generation, then a model id, qua
         models+=("$1" "$2")
         shift 3
     done
-    python3 -I - "$dir" "$engine/package.json" "$generation" "$MODEL_ID" "${models[@]}" <<'PY'
+    python3 -I - "$dir" "$engine/package.json" "$generation" "${FAMILY-$MODEL_ID}" "${models[@]}" <<'PY'
 import hashlib, json, os, sys
 base, package, generation, family, *models = sys.argv[1:]
 package = json.load(open(package))
@@ -305,7 +309,7 @@ def digest(path):
 def entry(model_id, quantization):
     gguf, model = f"{base}/seed/{model_id}.gguf", json.load(open(f"{base}/{model_id}.json"))
     return {
-        "model_id": model_id, "family": family, "display_name": "Test model", "artifact_format": "gguf",
+        "model_id": model_id, "family": family or model_id, "display_name": "Test model", "artifact_format": "gguf",
         "quantization": quantization, "context_length": 2048 if len(models) == 2 else 8192, "ram_bytes": os.path.getsize(gguf) + (128 << 20),
         "gguf": {"file_name": os.path.basename(gguf), "size_bytes": os.path.getsize(gguf), "sha256": digest(gguf)},
         "swarm": {k: model[k] for k in ("metainfo_sha256", "infohash", "piece_length")},
@@ -356,7 +360,7 @@ PY
 }
 
 publish_catalog() { # directory
-    q "INSERT INTO users (username,password_hash,balance,email,email_verified_at) SELECT 'ov'||n, crypt('$PASS', gen_salt('bf',6)), 1000000, 'ov'||n||'@example.com', NOW() FROM unnest(ARRAY[90,91]) n ON CONFLICT DO NOTHING" >/dev/null
+    q "INSERT INTO users (username,password_hash,balance,email,email_verified_at) SELECT 'ov'||n, crypt('$PASS', gen_salt('bf',6)), 1000000, 'ov'||n||'@example.com', NOW() FROM unnest(ARRAY[90,91,92]) n ON CONFLICT DO NOTHING" >/dev/null
     docker run --rm --label "$NET" --network "$NET" -v "$BIN_DIR:/hm:ro" -v "$1:/llm:ro" -e LLM_HOST_PASSWORD="$PASS" \
         "$RUN_IMAGE" /hm/llm-host publish-catalog --nodepool nodepool:50051 --username ov91 \
         --catalog /llm/catalog.json --signature /llm/catalog.sig --public-key /llm/catalog.public
@@ -472,11 +476,63 @@ test_versions() {
     done
 }
 
+test_answer_check() {
+    local dir=$DIR/answers truth=$DIR/truth topic model stream n=0
+    [ -s "${HIVEMIND_E2E_MODEL_Q2:-}" ] || { echo "set HIVEMIND_E2E_MODEL_Q2 to a Q2_K GGUF of the model" >&2; exit 1; }
+    mkdir -p "$dir" "$truth" "$DIR/helper/models" "$DIR/judge/models"
+    cp "$DIR"/llm/catalog.{secret,public} "$dir/" # the key Nodepool was started with
+    cp "$DIR"/llm/catalog.{secret,public} "$truth/"
+    # A Q2_K file whose header claims Q8_0. The verifier's own catalog names the real Q8_0 file under both ids.
+    python3 -I - "$HIVEMIND_E2E_MODEL_Q2" "$dir/fake.gguf" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], "rb").read())
+at = data.index(b"general.file_type") + len(b"general.file_type")
+assert struct.unpack_from("<I", data, at)[0] == 4, "not a u32"
+struct.pack_into("<I", data, at + 4, 7)
+open(sys.argv[2], "wb").write(data)
+PY
+    FAMILY="" make_catalog "$dir" "$HIVEMIND_E2E_ENGINE" 3 e2e-honest Q8_0 "$HIVEMIND_E2E_MODEL" e2e-cheat Q8_0 "$dir/fake.gguf"
+    FAMILY="" make_catalog "$truth" "$HIVEMIND_E2E_ENGINE" 3 e2e-honest Q8_0 "$HIVEMIND_E2E_MODEL" e2e-cheat Q8_0 "$HIVEMIND_E2E_MODEL"
+    publish_catalog "$dir"
+    isolate
+    echo "== a Worker that shares publicly, and the operator's verifier"
+    cp -r "$dir/seed/." "$DIR/helper/models/"
+    cp -r "$truth/seed/." "$DIR/judge/models/"
+    llm_worker "$dir" helper 92 e2e-honest,e2e-cheat "${isolation[@]}"
+    llm_worker "$truth" judge 91 e2e-honest,e2e-cheat "${isolation[@]}"
+    share() {
+        docker run --rm --label "$NET" --network "container:$P-helper" curlimages/curl:latest -sSf -H "authorization: Bearer $(token 92)" \
+            -H 'content-type: application/json' -d '{"share_public_llm":true}' http://127.0.0.1:18080/api/sharing
+    }
+    wait_for 120 "the Worker to accept its settings" share
+    hosted() { [ "$(q "SELECT count(*) FROM llm_worker_models WHERE state='loaded' AND (worker_id='ov-judge' OR worker_id='ov-helper' AND accepts_public)")" = 4 ]; }
+    wait_for 600 "both Workers to host both models" hosted
+    sleep 5 # each also announces a model it has just loaded
+    for topic in "why the sky is blue" "how a bicycle stays upright" "what a hash table is" "how bread rises"; do
+        for model in e2e-honest e2e-cheat; do
+            n=$((n + 1))
+            stream=$([ $((n % 4)) -lt 2 ] && echo true || echo false)
+            # Half of them are streamed. All are sampled at a usual temperature.
+            net -f --max-time 600 -o /dev/null -H "authorization: Bearer $(token 90)" -H 'content-type: application/json' \
+                -d "{\"model\":\"$model\",\"stream\":$stream,\"temperature\":0.7,\"max_tokens\":160,\"messages\":[{\"role\":\"user\",\"content\":\"Explain $topic.\"}]}" \
+                http://master:8082/v1/chat/completions
+        done
+    done
+    judged() { [ "$(q "SELECT count(*) FROM llm_answer_checks")" = "$n" ]; }
+    wait_for 600 "the answers to be checked" judged
+    check "the honest answers" "consistent 4" "$(q "SELECT verdict||' '||count(*) FROM llm_answer_checks WHERE model_id='e2e-honest' GROUP BY verdict")"
+    # One of its answers can fall into a loop the real model finds likely too.
+    check "the cheaper build's answers are suspicious" t "$(q "SELECT count(*) >= 3 FROM llm_answer_checks WHERE model_id='e2e-cheat' AND verdict='suspicious'")"
+    docker run --rm --label "$NET" --network "$NET" -v "$BIN_DIR:/hm:ro" -e HIVEMIND_ADMIN_TOKEN="$(token 91)" "$RUN_IMAGE" \
+        /hm/hivemind-bin spot-check answers --nodepool http://nodepool:50051
+}
+
 case "${1:-}" in
 up) up ;;
 test) test_all ;;
 test-shared-model) test_shared_model ;;
 test-versions) test_versions ;;
+test-answer-check) test_answer_check ;;
 down) down ;;
-*) echo "usage: $0 up|test|test-shared-model|test-versions|down" >&2; exit 2 ;;
+*) echo "usage: $0 up|test|test-shared-model|test-versions|test-answer-check|down" >&2; exit 2 ;;
 esac

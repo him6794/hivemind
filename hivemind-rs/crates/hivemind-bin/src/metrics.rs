@@ -93,6 +93,12 @@ const GAUGES: &[Gauge] = &[
         label: "status",
         query: "SELECT status::text, COUNT(*)::float8 FROM llm_inference_requests GROUP BY status",
     },
+    Gauge {
+        name: "hivemind_llm_answer_checks",
+        help: "Sampled model answers by verdict.",
+        label: "verdict",
+        query: "SELECT verdict::text, COUNT(*)::float8 FROM llm_answer_checks GROUP BY verdict",
+    },
 ];
 
 /// The whole exposition. A query that fails is reported, not silently left out.

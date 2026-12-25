@@ -428,6 +428,50 @@ struct RawTemplate {
     prompt: String,
 }
 
+/// One token of a scored answer, with the tokens the model finds most likely at its place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerStep {
+    pub token: i32,
+    /// Token and log-probability, most likely first. Empty where the model would end the answer.
+    pub top: Vec<(i32, f32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerSteps {
+    /// Tokens in the whole answer.
+    pub answer_tokens: usize,
+    pub steps: Vec<AnswerStep>,
+}
+
+/// How many of the most likely tokens a scored step names.
+const SCORE_TOP: u32 = 20;
+/// The most tokens one call scores.
+const MAX_SCORED_TOKENS: usize = 256;
+
+#[derive(Deserialize)]
+struct RawTokens {
+    tokens: Vec<i32>,
+}
+
+#[derive(Deserialize)]
+struct RawScore {
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    completion_probabilities: Vec<RawStep>,
+}
+
+#[derive(Deserialize)]
+struct RawStep {
+    top_logprobs: Vec<RawLogprob>,
+}
+
+#[derive(Deserialize)]
+struct RawLogprob {
+    id: i32,
+    logprob: f32,
+}
+
 #[derive(Deserialize)]
 struct RawCompletion {
     content: String,
@@ -1028,6 +1072,105 @@ impl LlamaServer {
             stop_type: raw.stop_type,
             prompt_per_second: timings.prompt_per_second,
             predicted_per_second: timings.predicted_per_second,
+        })
+    }
+
+    /// Posts one JSON request to the engine and reads its JSON reply.
+    async fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T, RuntimeError> {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| RuntimeError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(RuntimeError::Status(status.as_u16()));
+        }
+        let bytes = read_capped(response).await?;
+        serde_json::from_slice(&bytes).map_err(|err| RuntimeError::Response(err.to_string()))
+    }
+
+    /// Walks up to `max_tokens` tokens of an answer this model did not write, and reads at each one what the model
+    /// itself finds most likely there. In a longer answer half of them are its first tokens, which say the most, and
+    /// `offset` picks where the other half starts.
+    pub async fn score(
+        &self,
+        prompt: &str,
+        answer: &str,
+        max_tokens: usize,
+        offset: usize,
+    ) -> Result<AnswerSteps, RuntimeError> {
+        if prompt.is_empty() || answer.is_empty() {
+            return Err(RuntimeError::InvalidRequest("prompt or answer is empty"));
+        }
+        if prompt.len() > MAX_PROMPT_BYTES || answer.len() > MAX_RESPONSE_BYTES {
+            return Err(RuntimeError::InvalidRequest("prompt or answer is too long"));
+        }
+        // The prompt is read as `complete` reads it. The answer is text: a control token spelled out in it is not one.
+        let mut tokens: Vec<i32> = self
+            .post_json::<RawTokens>(
+                "/tokenize",
+                &serde_json::json!({ "content": prompt, "add_special": true, "parse_special": true }),
+            )
+            .await?
+            .tokens;
+        let answer: Vec<i32> = self
+            .post_json::<RawTokens>(
+                "/tokenize",
+                &serde_json::json!({ "content": answer, "add_special": false, "parse_special": false }),
+            )
+            .await?
+            .tokens;
+        let window = max_tokens.min(MAX_SCORED_TOKENS).min(answer.len());
+        let head = window - window / 2;
+        let tail = head + offset % (answer.len() - window + 1);
+        if tokens.len() + tail + window / 2 > self.effective_context_size() as usize {
+            return Err(RuntimeError::InvalidRequest(
+                "the answer is longer than this model's context",
+            ));
+        }
+        let mut steps = Vec::with_capacity(window);
+        for at in (0..head).chain(tail..tail + window / 2) {
+            if at == tail {
+                tokens.extend_from_slice(&answer[head..tail]);
+            }
+            let token = answer[at];
+            let raw: RawScore = self
+                .post_json(
+                    "/completion",
+                    &serde_json::json!({
+                        "prompt": tokens, "n_predict": 1, "temperature": 0,
+                        "n_probs": SCORE_TOP, "cache_prompt": true, "stream": false,
+                    }),
+                )
+                .await?;
+            if raw.truncated {
+                return Err(RuntimeError::PromptTruncated);
+            }
+            let top = raw
+                .completion_probabilities
+                .into_iter()
+                .next()
+                .map(|step| {
+                    step.top_logprobs
+                        .into_iter()
+                        .map(|entry| (entry.id, entry.logprob))
+                        .collect()
+                })
+                .unwrap_or_default();
+            steps.push(AnswerStep { token, top });
+            tokens.push(token);
+        }
+        Ok(AnswerSteps {
+            answer_tokens: answer.len(),
+            steps,
         })
     }
 
@@ -2222,32 +2365,6 @@ mod tests {
         let first = rx.recv().await.expect("error item");
         assert!(matches!(first, Err(RuntimeError::Response(_))));
     }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_container_is_deleted_when_its_guard_goes_away() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runtime = dir.path().join("runc");
-        let log = dir.path().join("log");
-        std::fs::write(
-            &runtime,
-            format!("#!/bin/sh\necho \"$@\" >{}\n", log.display()),
-        )
-        .expect("write");
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let guard = ContainerGuard::new(&runtime, "hm-llm-test").expect("watched");
-        // Ending the watcher's group with the Worker's must not end it early.
-        std::process::Command::new("kill")
-            .arg(guard.watcher.id().to_string())
-            .status()
-            .expect("kill runs");
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!log.exists());
-        drop(guard);
-        let called = std::fs::read_to_string(&log).expect("the container was deleted");
-        assert_eq!(called.trim(), "delete --force hm-llm-test");
-    }
-
     #[tokio::test]
     async fn complete_forwards_top_p_and_stop_to_llama_server() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2293,6 +2410,91 @@ mod tests {
         let top_p = body_json["top_p"].as_f64().expect("top_p must be present");
         assert!((top_p - 0.85).abs() < 1e-5);
         assert_eq!(body_json["stop"], serde_json::json!(["END", "###"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_container_is_deleted_when_its_guard_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = dir.path().join("runc");
+        let log = dir.path().join("log");
+        std::fs::write(
+            &runtime,
+            format!("#!/bin/sh\necho \"$@\" >{}\n", log.display()),
+        )
+        .expect("write");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let guard = ContainerGuard::new(&runtime, "hm-llm-test").expect("watched");
+        // Ending the watcher's group with the Worker's must not end it early.
+        std::process::Command::new("kill")
+            .arg(guard.watcher.id().to_string())
+            .status()
+            .expect("kill runs");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!log.exists());
+        drop(guard);
+        let called = std::fs::read_to_string(&log).expect("the container was deleted");
+        assert_eq!(called.trim(), "delete --force hm-llm-test");
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_scored_token_by_token_after_its_own_prefix() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let engine = tokio::spawn(async move {
+            let mut bodies: Vec<serde_json::Value> = Vec::new();
+            for reply in [
+                r#"{"tokens":[1,2]}"#,
+                r#"{"tokens":[10,11,12]}"#,
+                r#"{"completion_probabilities":[{"top_logprobs":[{"id":11,"logprob":-0.1},{"id":9,"logprob":-3.0}]}]}"#,
+                r#"{"completion_probabilities":[]}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buffer = vec![0u8; 8192];
+                let mut read = 0;
+                // The head and the body may arrive apart.
+                let body = loop {
+                    read += socket.read(&mut buffer[read..]).await.expect("read");
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    if let Some(body) = text
+                        .split_once("\r\n\r\n")
+                        .and_then(|(_, body)| serde_json::from_str(body).ok())
+                    {
+                        break body;
+                    }
+                };
+                bodies.push(body);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                socket.write_all(response.as_bytes()).await.expect("write");
+            }
+            bodies
+        });
+        let server = LlamaServer::connect_existing_for_test(port, "score-test-key".to_owned());
+        // Two of three tokens: the first one, and the last by the offset.
+        let scored = server.score("p", "answer", 2, 3).await.expect("scores");
+        assert_eq!(scored.answer_tokens, 3);
+        assert_eq!(
+            scored.steps,
+            [
+                AnswerStep {
+                    token: 10,
+                    top: vec![(11, -0.1), (9, -3.0)]
+                },
+                AnswerStep {
+                    token: 12,
+                    top: vec![]
+                }
+            ]
+        );
+        let bodies = engine.await.expect("engine");
+        assert_eq!(bodies[1]["parse_special"], false);
+        assert_eq!(bodies[2]["prompt"], serde_json::json!([1, 2]));
+        assert_eq!(bodies[3]["prompt"], serde_json::json!([1, 2, 10, 11]));
+        assert!(server.score("p", "", 2, 0).await.is_err());
     }
 
     #[tokio::test]

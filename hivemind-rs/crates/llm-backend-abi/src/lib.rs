@@ -32,6 +32,8 @@ pub const SYMBOL_PROBE: &str = "hm_llm_backend_probe";
 pub const SYMBOL_LOAD: &str = "hm_llm_backend_load";
 pub const SYMBOL_RENDER: &str = "hm_llm_backend_render";
 pub const SYMBOL_GENERATE: &str = "hm_llm_backend_generate";
+/// Optional: a module built before answer scoring existed still loads.
+pub const SYMBOL_SCORE: &str = "hm_llm_backend_score";
 pub const SYMBOL_UNLOAD: &str = "hm_llm_backend_unload";
 pub const SYMBOL_FREE_STRING: &str = "hm_llm_backend_free_string";
 
@@ -220,6 +222,40 @@ pub struct GenerateOutcome {
     pub stop_type: String,
 }
 
+/// Asks how likely the loaded model finds an answer that something else wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoreRequest {
+    pub handle: u64,
+    pub prompt: String,
+    pub answer: String,
+    /// The most tokens of the answer to score: half from its start, half from further on.
+    pub max_tokens: u32,
+    /// Picks where in a longer answer the second half is taken, so the writer cannot know which part is looked at.
+    pub offset: u32,
+}
+
+/// A token and its log-probability.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: i32,
+    pub logprob: f32,
+}
+
+/// One token of the answer, and the tokens the model finds most likely at its place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoredToken {
+    pub token: i32,
+    /// Most likely first. Empty where the model would end the answer.
+    pub top: Vec<TokenLogprob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoredAnswer {
+    /// Tokens in the whole answer.
+    pub answer_tokens: u64,
+    pub tokens: Vec<ScoredToken>,
+}
+
 /// Reasons the host cannot use a module.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AbiError {
@@ -248,6 +284,7 @@ pub struct Symbols {
     pub load: unsafe extern "C" fn(*const c_char) -> *mut c_char,
     pub render: unsafe extern "C" fn(*const c_char) -> *mut c_char,
     pub generate: unsafe extern "C" fn(*const c_char, PieceCallback, *mut c_void) -> *mut c_char,
+    pub score: Option<unsafe extern "C" fn(*const c_char) -> *mut c_char>,
     pub unload: unsafe extern "C" fn(u64),
     pub free_string: unsafe extern "C" fn(*mut c_char),
 }
@@ -346,6 +383,18 @@ impl BackendModule {
         self.take_reply(reply)
     }
 
+    /// Scores an answer. Refused as `UNAVAILABLE` by a module that cannot.
+    pub fn score(&self, request: &ScoreRequest) -> Result<ScoredAnswer, AbiError> {
+        let score = self.symbols.score.ok_or_else(|| AbiError::Refused {
+            kind: error_kind::UNAVAILABLE.to_owned(),
+            message: "this backend package is too old to score answers".to_owned(),
+        })?;
+        let body = encode(request)?;
+        // SAFETY: as for `load`.
+        let reply = unsafe { score(body.as_ptr()) };
+        self.take_reply(reply)
+    }
+
     /// Frees the model loaded under `handle`.
     pub fn unload(&self, handle: u64) {
         // SAFETY: the module ignores unknown handles.
@@ -393,6 +442,7 @@ unsafe fn read_symbols(library: &libloading::Library) -> Result<Symbols, AbiErro
         load: symbol(library, SYMBOL_LOAD)?,
         render: symbol(library, SYMBOL_RENDER)?,
         generate: symbol(library, SYMBOL_GENERATE)?,
+        score: symbol(library, SYMBOL_SCORE).ok(),
         unload: symbol(library, SYMBOL_UNLOAD)?,
         free_string: symbol(library, SYMBOL_FREE_STRING)?,
     })
@@ -470,6 +520,12 @@ pub trait LoadedInstance: Send + Sync {
         request: &GenerateRequest,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerateOutcome, ModuleError>;
+    fn score(&self, _request: &ScoreRequest) -> Result<ScoredAnswer, ModuleError> {
+        Err(ModuleError::new(
+            error_kind::UNAVAILABLE,
+            "this backend does not score answers",
+        ))
+    }
 }
 
 /// The result of a successful load: the instance and the numbers the host needs.
@@ -647,6 +703,16 @@ macro_rules! export_llm_backend {
         }
 
         #[no_mangle]
+        pub unsafe extern "C" fn hm_llm_backend_score(
+            request: *const ::std::ffi::c_char,
+        ) -> *mut ::std::ffi::c_char {
+            $crate::guarded(|| {
+                let request: $crate::ScoreRequest = $crate::parse_request(request)?;
+                __hm_get(request.handle)?.score(&request)
+            })
+        }
+
+        #[no_mangle]
         pub extern "C" fn hm_llm_backend_unload(handle: u64) {
             __hm_remove(handle);
         }
@@ -738,22 +804,67 @@ mod tests {
                 stop_type: "eos".to_owned(),
             })
         }
+
+        fn score(&self, request: &ScoreRequest) -> Result<ScoredAnswer, ModuleError> {
+            Ok(ScoredAnswer {
+                answer_tokens: request.answer.len() as u64,
+                tokens: vec![ScoredToken {
+                    token: 7,
+                    top: vec![TokenLogprob {
+                        token: 7,
+                        logprob: -0.5,
+                    }],
+                }],
+            })
+        }
     }
 
     export_llm_backend!(EchoBackend);
 
-    fn module() -> BackendModule {
-        BackendModule::from_symbols(Symbols {
+    fn symbols() -> Symbols {
+        Symbols {
             abi_version: hm_llm_backend_abi_version,
             describe: hm_llm_backend_describe,
             probe: hm_llm_backend_probe,
             load: hm_llm_backend_load,
             render: hm_llm_backend_render,
             generate: hm_llm_backend_generate,
+            score: Some(hm_llm_backend_score),
             unload: hm_llm_backend_unload,
             free_string: hm_llm_backend_free_string,
+        }
+    }
+
+    fn module() -> BackendModule {
+        BackendModule::from_symbols(symbols()).expect("the ABI version matches")
+    }
+
+    #[test]
+    fn an_answer_is_scored_and_a_module_without_scoring_still_works() {
+        let request = |handle| ScoreRequest {
+            handle,
+            prompt: "p".to_owned(),
+            answer: "four".to_owned(),
+            max_tokens: 8,
+            offset: 0,
+        };
+        let current = module();
+        let loaded = current
+            .load(&load_request("unsafe-dev-host"))
+            .expect("load");
+        let scored = current.score(&request(loaded.handle)).expect("score");
+        assert_eq!((scored.answer_tokens, scored.tokens[0].token), (4, 7));
+
+        let older = BackendModule::from_symbols(Symbols {
+            score: None,
+            ..symbols()
         })
-        .expect("the ABI version matches")
+        .expect("a module without the export loads");
+        assert_eq!(older.describe().expect("describe").backend_id, "echo-cpu");
+        assert!(matches!(
+            older.score(&request(loaded.handle)),
+            Err(AbiError::Refused { kind, .. }) if kind == error_kind::UNAVAILABLE
+        ));
     }
 
     fn load_request(isolation: &str) -> LoadRequest {
@@ -902,13 +1013,7 @@ mod tests {
         }
         let symbols = Symbols {
             abi_version: other_version,
-            describe: hm_llm_backend_describe,
-            probe: hm_llm_backend_probe,
-            load: hm_llm_backend_load,
-            render: hm_llm_backend_render,
-            generate: hm_llm_backend_generate,
-            unload: hm_llm_backend_unload,
-            free_string: hm_llm_backend_free_string,
+            ..symbols()
         };
         assert!(matches!(
             BackendModule::from_symbols(symbols),

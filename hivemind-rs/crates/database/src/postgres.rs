@@ -2195,7 +2195,7 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     .await?;
 
     // LLM signed model catalog, worker model state, prepaid block quotas, inference ledger,
-    // private compute mesh device metadata, reusable artifacts, and DAG pipeline orchestration.
+    // private compute mesh device metadata.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS llm_model_catalogs (
             generation BIGINT PRIMARY KEY,
@@ -2384,6 +2384,32 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // What a verifier Worker made of sampled answers. The prompts and answers themselves are not kept.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS llm_answer_checks (
+            request_id VARCHAR(160) PRIMARY KEY,
+            model_id VARCHAR(128) NOT NULL,
+            worker_id VARCHAR(255) NOT NULL,
+            quantization VARCHAR(16) NOT NULL DEFAULT '',
+            verifier VARCHAR(255) NOT NULL DEFAULT '',
+            verifier_quantization VARCHAR(16) NOT NULL DEFAULT '',
+            verdict VARCHAR(16) NOT NULL CHECK (verdict IN ('consistent', 'suspicious', 'unverified')),
+            reason TEXT NOT NULL DEFAULT '',
+            mean_excess_gap DOUBLE PRECISION NOT NULL DEFAULT 0,
+            scored_tokens INTEGER NOT NULL DEFAULT 0,
+            answer_tokens INTEGER NOT NULL DEFAULT 0,
+            claimed_tokens INTEGER NOT NULL DEFAULT 0,
+            checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_answer_checks_time_idx
+         ON llm_answer_checks (checked_at DESC);",
+    )
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS worker_device_metadata (
@@ -2404,53 +2430,6 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS worker_device_metadata_owner_idx
          ON worker_device_metadata (owner);",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS reusable_artifacts (
-            artifact_id VARCHAR(128) PRIMARY KEY,
-            owner VARCHAR(255) NOT NULL,
-            sha256 VARCHAR(64) NOT NULL,
-            size_bytes BIGINT NOT NULL,
-            media_type VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS dag_pipelines (
-            pipeline_id VARCHAR(128) PRIMARY KEY,
-            owner VARCHAR(255) NOT NULL,
-            name VARCHAR(128) NOT NULL DEFAULT '',
-            state VARCHAR(32) NOT NULL DEFAULT 'running',
-            budget_cpt BIGINT NOT NULL DEFAULT 0,
-            spent_cpt BIGINT NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS dag_pipeline_nodes (
-            pipeline_id VARCHAR(128) NOT NULL REFERENCES dag_pipelines(pipeline_id) ON DELETE CASCADE,
-            node_id VARCHAR(128) NOT NULL,
-            node_kind VARCHAR(32) NOT NULL DEFAULT 'map',
-            depends_on_json TEXT NOT NULL DEFAULT '[]',
-            input_artifact_id VARCHAR(128),
-            output_artifact_id VARCHAR(128),
-            state VARCHAR(32) NOT NULL DEFAULT 'pending',
-            max_cpt BIGINT NOT NULL DEFAULT 0,
-            billed_cpt BIGINT NOT NULL DEFAULT 0,
-            checkpoint_json TEXT NOT NULL DEFAULT '{}',
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (pipeline_id, node_id)
-        );",
     )
     .execute(&mut *tx)
     .await?;
