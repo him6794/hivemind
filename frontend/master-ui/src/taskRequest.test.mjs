@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { QUOTE_PATH, resourceFields, resourcePriceFromQuote, resourceQuoteRequest } from './taskRequest.mjs';
+import { encodeWasm, QUOTE_PATH, runtimeOf, WASM_MAX_BYTES, resourceFields, resourcePriceFromQuote, resourceQuoteRequest } from './taskRequest.mjs';
 
 test('a resource left at zero is not sent', () => {
   assert.deepEqual(resourceFields({}), {});
@@ -50,4 +50,16 @@ test('only a successful quote with a whole price is trusted', () => {
   ]) {
     assert.equal(resourcePriceFromQuote(answer), null, JSON.stringify(answer));
   }
+});
+
+test('a compiled program is recognised and sent with its own runtime', () => {
+  const wasm = new Uint8Array(70_000);
+  wasm.set([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+  const source = encodeWasm(wasm);
+  assert.deepEqual(new Uint8Array(Buffer.from(source, 'base64')), wasm);
+  assert.equal(runtimeOf(source), 'wasm-wasi-v1');
+  assert.equal(resourceQuoteRequest(source, '{}', {}).runtime, 'wasm-wasi-v1');
+  assert.equal(runtimeOf('return 1;'), 'hcode');
+  assert.equal(encodeWasm(new TextEncoder().encode('return 1;')), null);
+  assert.equal(encodeWasm(new Uint8Array(WASM_MAX_BYTES + 1)), null);
 });

@@ -67,7 +67,7 @@ test('a finished run becomes a quote with the numbers the Master computed', () =
   assert.equal(view.reservedUsageCpt, 75);
   assert.equal(view.platformFeeCpt, 7);
   assert.equal(view.requiredMaxCpt, 82);
-  assert.equal(view.interpreter, '4740939e9ad6');
+  assert.equal(view.interpreter, '0c31a33e7e73');
   assert.equal(view.exceedsConsensusLimit, false);
 });
 

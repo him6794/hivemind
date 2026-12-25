@@ -696,6 +696,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.program-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.875rem;
+}
+
 .form-note {
   max-width: 820px;
   margin: -4px 0 0;

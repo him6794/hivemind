@@ -18,7 +18,6 @@ import {
   Workflow,
 } from 'lucide-react';
 import { LlmChatPanel } from './LlmChatPanel.jsx';
-import { PipelinesPanel } from './PipelinesPanel.jsx';
 import { JobsPanel } from './JobsPanel.jsx';
 import { TokensPanel } from './TokensPanel.jsx';
 import { SavedOutputs } from './SavedOutputs.jsx';
@@ -74,6 +73,9 @@ import {
   resourceFields,
   resourcePriceFromQuote,
   resourceQuoteRequest,
+  encodeWasm,
+  runtimeOf,
+  WASM_MAX_BYTES,
 } from './taskRequest.mjs';
 import { OUTPUT_PREVIEW_CHARS, taskOutputFilename, taskOutputView } from './taskOutputView.mjs';
 import { createBalanceRefreshController, parseCptBalance } from './accountBalance.mjs';
@@ -218,6 +220,8 @@ export default function MasterApp() {
   const [lastRefresh, setLastRefresh] = useState(null);
   const [balance, setBalance] = useState(null);
   const [balanceError, setBalanceError] = useState('');
+  // A compiled program chosen as a file. While there is one, it is the program instead of the text.
+  const [wasmProgram, setWasmProgram] = useState(null);
   const [sourceError, setSourceError] = useState(null);
   const vpnReadyToken = useRef('');
   const tokenRef = useRef('');
@@ -244,7 +248,8 @@ export default function MasterApp() {
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const resourceValues = { cpuScore, gpuScore, memoryGb, gpuMemoryGb, storageGb, hostCount };
   const currentDryRunSignature = useRef('');
-  currentDryRunSignature.current = dryRunSignature(taskSource, taskInput, resourceValues);
+  const program = wasmProgram ? wasmProgram.source : taskSource;
+  currentDryRunSignature.current = dryRunSignature(program, taskInput, resourceValues);
 
   const [tasks, setTasks] = useState([]);
   const [selectedTask, setSelectedTask] = useState('');
@@ -598,7 +603,7 @@ export default function MasterApp() {
   }
 
   async function submitTask() {
-    if (!token || loadedTasksToken !== token || !taskSource.trim()) return;
+    if (!token || loadedTasksToken !== token || !program.trim()) return;
     if (sendBlock) {
       setStatus(failureStatus('Submission failed: {detail}', { detail: sendBlock }));
       return;
@@ -607,7 +612,7 @@ export default function MasterApp() {
     setStatus('Submitting task...');
 
     try {
-      if (!taskSource.trim()) {
+      if (!program.trim()) {
         throw localeError('Function source is required');
       }
       if (!taskInput.trim()) {
@@ -633,8 +638,8 @@ export default function MasterApp() {
 
       const body = {
         task_id: validatedTaskId.taskId,
-        runtime: 'hcode',
-        task_source: taskSource,
+        runtime: runtimeOf(program),
+        task_source: program,
       };
       // hcode tasks carry their JSON input in the `torrent` field.
       if (taskInput.trim()) body.torrent = taskInput;
@@ -648,6 +653,7 @@ export default function MasterApp() {
 
       setTaskId('');
       setTaskSource('');
+      setWasmProgram(null);
       setTaskInput('');
       setSourceError(null);
       setTemplateId('');
@@ -665,11 +671,24 @@ export default function MasterApp() {
     }
   }
 
+  async function chooseProgram(file) {
+    if (!file) return;
+    const source = file.size > WASM_MAX_BYTES ? null : encodeWasm(new Uint8Array(await file.arrayBuffer()));
+    if (!source) {
+      setSourceError('Choose a WebAssembly program (.wasm) of at most 1 MiB.');
+      return;
+    }
+    setWasmProgram({ name: file.name, source });
+    setTemplateId('');
+    setSourceError(null);
+  }
+
   function applyTemplate(id) {
     setTemplateId(id);
     const template = SUBMIT_TEMPLATES.find((entry) => entry.id === id);
     if (!template) return;
     setTaskSource(template.source);
+    setWasmProgram(null);
     setTaskInput(template.input);
     setSourceError(null);
     setDryRun(null);
@@ -678,9 +697,9 @@ export default function MasterApp() {
   // Runs the function once on the Master host and prices the task from its usage.
   async function runDryRun() {
     if (!token || loadedTasksToken !== token) return;
-    const signature = dryRunSignature(taskSource, taskInput, resourceValues);
+    const signature = dryRunSignature(program, taskInput, resourceValues);
     const refuse = (detail) => setDryRun({ signature, view: { kind: 'rejected', detail } });
-    if (!taskSource.trim()) { refuse(message('Function source is required')); return; }
+    if (!program.trim()) { refuse(message('Function source is required')); return; }
     if (!taskInput.trim()) { refuse(message('Input JSON is required')); return; }
     try {
       JSON.parse(taskInput);
@@ -693,7 +712,7 @@ export default function MasterApp() {
       const { ok, status: httpStatus, data } = await api(
         'POST',
         DRY_RUN_PATH,
-        dryRunRequest(taskSource, taskInput),
+        dryRunRequest(program, taskInput),
         token,
         undefined,
         DRY_RUN_REQUEST_TIMEOUT_MS,
@@ -708,7 +727,7 @@ export default function MasterApp() {
           resourcePriceCpt = resourcePriceFromQuote(await api(
             'POST',
             QUOTE_PATH,
-            resourceQuoteRequest(taskSource, taskInput, resourceValues),
+            resourceQuoteRequest(program, taskInput, resourceValues),
           ));
         } catch {
           resourcePriceCpt = null;
@@ -980,7 +999,7 @@ export default function MasterApp() {
 
   const taskSnapshotReady = !!token && loadedTasksToken === token;
   // An answer is shown only for the exact source, input, and resources it was made for.
-  const dryRunView = dryRun && dryRun.signature === dryRunSignature(taskSource, taskInput, resourceValues)
+  const dryRunView = dryRun && dryRun.signature === dryRunSignature(program, taskInput, resourceValues)
     ? dryRun.view
     : null;
   // Send task waits for a quote for this exact task, and for a cap that covers it.
@@ -1392,21 +1411,40 @@ export default function MasterApp() {
                       />
                     </div>
                     <div className="field-stack">
-                      <Label htmlFor="task-source">{t("Function source (hcode)")}</Label>
-                      <Textarea
-                        id="task-source"
-                        value={taskSource}
-                        onChange={(event) => {
-                          setTaskSource(event.target.value);
-                          setSourceError(event.target.value.trim() ? null : 'Function source is required');
-                        }}
-                        placeholder={t("Write an hcode function. It reads its data through the input variable.")}
-                        spellCheck={false}
-                        rows={8}
-                        aria-invalid={!!sourceError}
-                        aria-describedby={sourceError ? 'task-source-error' : undefined}
-                        className={cn(sourceError && 'border-destructive focus-visible:ring-destructive')}
-                      />
+                      <Label htmlFor="task-source">{wasmProgram ? t("Program") : t("Function source (hcode)")}</Label>
+                      {wasmProgram ? (
+                        <div className="program-file">
+                          <span>{wasmProgram.name}</span>
+                          <Button type="button" variant="outline" size="sm" onClick={() => setWasmProgram(null)}>{t("Remove")}</Button>
+                        </div>
+                      ) : (
+                        <Textarea
+                          id="task-source"
+                          value={taskSource}
+                          onChange={(event) => {
+                            setTaskSource(event.target.value);
+                            setSourceError(event.target.value.trim() ? null : 'Function source is required');
+                          }}
+                          placeholder={t("Write an hcode function. It reads its data through the input variable.")}
+                          spellCheck={false}
+                          rows={8}
+                          aria-invalid={!!sourceError}
+                          aria-describedby={sourceError ? 'task-source-error' : undefined}
+                          className={cn(sourceError && 'border-destructive focus-visible:ring-destructive')}
+                        />
+                      )}
+                      {wasmProgram ? null : (
+                        <div className="program-file">
+                          <Label htmlFor="task-program">{t("Or run a compiled program (.wasm)")}</Label>
+                          <input
+                            id="task-program"
+                            type="file"
+                            accept=".wasm,application/wasm"
+                            onChange={(event) => { void chooseProgram(event.target.files?.[0]); event.target.value = ''; }}
+                          />
+                        </div>
+                      )}
+                      <p className="form-note">{t("A compiled program reads the input data from standard input and prints its result. Build it for wasm32-wasip1. It has no files and no network.")}</p>
                       {sourceError ? <p id="task-source-error" className="field-error" role="alert">{t(sourceError)}</p> : null}
                     </div>
                     <div className="field-stack">
@@ -1431,7 +1469,7 @@ export default function MasterApp() {
                           type="button"
                           variant="outline"
                           onClick={() => void runDryRun()}
-                          disabled={dryRunLoading || loadedTasksToken !== token || !taskSource.trim() || !taskInput.trim()}
+                          disabled={dryRunLoading || loadedTasksToken !== token || !program.trim() || !taskInput.trim()}
                         >
                           <Play aria-hidden="true" />{dryRunLoading ? t("Running…") : t("Check and price")}
                         </Button>
@@ -1474,11 +1512,11 @@ export default function MasterApp() {
                       </div>
                     </details>
                     <p className="form-note">{t("Three Worker replicas share this task-wide cap through a deterministic split. It includes the platform fee; automatic paid retries are disabled until a funded platform treasury is available, so retry work is not charged to you.")}</p>
-                    {sendBlock && taskSource.trim() && taskInput.trim() ? (
+                    {sendBlock && program.trim() && taskInput.trim() ? (
                       <p className="form-note" role="status">{t(sendBlock)}</p>
                     ) : null}
                     <div className="submit-actions">
-                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !taskSource.trim() || !!sourceError || !!sendBlock}>
+                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !program.trim() || !!sourceError || !!sendBlock}>
                         <Send aria-hidden="true" />{submitLoading ? t("Sending…") : t("Send task")}
                       </Button>
                     </div>
@@ -1502,7 +1540,6 @@ export default function MasterApp() {
 
             <TabsContent value="pipelines" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
               <PipelineRunCard token={token} api={panelApi} />
-              <PipelinesPanel />
             </TabsContent>
           </Tabs>
         ) : null}

@@ -4,12 +4,13 @@
 // Workers report, so the panel shows these numbers as an estimate and never as a charge.
 
 import { message } from './locale.mjs';
-import { resourceFields } from './taskRequest.mjs';
+import { resourceFields, runtimeOf } from './taskRequest.mjs';
 
 export const DRY_RUN_PATH = '/api/tasks/dry-run';
 
 export function dryRunRequest(source, input) {
-  return { task_source: source, torrent: input };
+  const runtime = runtimeOf(source);
+  return { task_source: source, torrent: input, ...(runtime === 'hcode' ? {} : { runtime }) };
 }
 
 // The answer belongs to one exact source, input, and set of resources. Editing any of them makes it
