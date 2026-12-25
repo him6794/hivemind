@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { HivemindClient, HivemindError, buildRoutingHeaders } from '../index.mjs';
+import { HivemindClient, HivemindError, WaitTimeout, buildRoutingHeaders } from '../index.mjs';
 
 test('buildRoutingHeaders maps private mesh and distributed routing options', () => {
   const headers = buildRoutingHeaders({
@@ -118,4 +118,29 @@ test('HivemindClient handles OpenAI chat, SSE streaming, WASM tasks, and DAG pip
   } finally {
     server.close();
   }
+});
+
+test('a wait outlasts an outage but not a refusal, a wrong address or its time', async () => {
+  const task = (status) => [200, { tasks: [{ task_id: 't1', status }] }];
+  const clientFor = (...answers) => new HivemindClient('http://master.test', 'token', {
+    fetchImpl: async () => {
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      if (answer === 'down') throw new TypeError('fetch failed');
+      return new Response(JSON.stringify(answer[1]), { status: answer[0] });
+    },
+  });
+  const quick = { pollMs: 1 };
+  const done = await clientFor(task('RUNNING'), 'down', [503, {}], [429, {}], task('COMPLETED')).waitForTask('t1', quick);
+  assert.equal(done.status, 'COMPLETED');
+  await assert.rejects(clientFor(task('RUNNING'), [401, {}]).waitForTask('t1', quick), { status: 401 });
+  await assert.rejects(clientFor('down').waitForTask('t1', quick), { status: 0, code: 'unreachable' });
+  await assert.rejects(clientFor([200, { tasks: [] }]).waitForTask('t1', quick), { status: 404 });
+  await assert.rejects(clientFor(task('RUNNING')).waitForTask('t1', { pollMs: 1, timeoutMs: 20 }), WaitTimeout);
+  await assert.rejects(clientFor(task('RUNNING'), 'down').waitForTask('t1', { pollMs: 1, timeoutMs: 20 }), { status: 0 });
+  await assert.rejects(
+    clientFor(task('RUNNING')).waitForTask('t1', { pollMs: 60_000, signal: AbortSignal.timeout(20) }),
+    { name: 'TimeoutError' },
+  );
+  const job = await clientFor([200, { job: { state: 'running' } }], [200, { job: { state: 'completed' } }]).waitForJob('j', quick);
+  assert.equal(job.state, 'completed');
 });

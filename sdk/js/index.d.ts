@@ -15,6 +15,16 @@ export class HivemindError extends Error {
   constructor(status: number, message: string, code?: string | null);
 }
 
+export class WaitTimeout extends HivemindError {
+  constructor(message: string);
+}
+
+export interface WaitOptions {
+  pollMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export class HivemindClient {
   baseUrl: string;
   constructor(baseUrl: string, token: string, opts?: { fetchImpl?: typeof fetch });
@@ -59,6 +69,15 @@ export class HivemindClient {
     /** A last task over every input's output as a JSON array in input order; one more item under the same caps. */
     reduceSource?: string;
   }): Promise<Record<string, unknown>>;
+  getTask(taskId: string): Promise<Record<string, unknown> | null>;
+  cancelTask(taskId: string): Promise<Record<string, unknown>>;
+  /** Waits until the task ends. An outage of the Master does not end the wait. */
+  waitForTask(taskId: string, opts?: WaitOptions): Promise<Record<string, unknown>>;
+  getJob(jobId: string): Promise<Record<string, unknown>>;
+  listJobItems(jobId: string, page?: { offset?: number; limit?: number }): Promise<Record<string, unknown>>;
+  cancelJob(jobId: string): Promise<Record<string, unknown>>;
+  /** Waits until a job, or a pipeline by its id, ends. An outage of the Master does not end the wait. */
+  waitForJob(jobId: string, opts?: WaitOptions): Promise<Record<string, unknown>>;
   createDagPipeline(req: {
     name: string;
     budgetCpt: number;

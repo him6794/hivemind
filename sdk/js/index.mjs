@@ -13,6 +13,32 @@ export class HivemindError extends Error {
   }
 }
 
+/** A wait ended before the item reached a final state. The item itself is unchanged. */
+export class WaitTimeout extends HivemindError {
+  constructor(message) {
+    super(0, message, 'wait_timeout');
+    this.name = 'WaitTimeout';
+  }
+}
+
+const FINAL_TASK_STATES = ['completed', 'failed', 'cancelled', 'timed_out', 'observed'];
+const FINAL_JOB_STATES = ['completed', 'cancelled'];
+
+function pause(milliseconds, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    }, milliseconds);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
 export function buildRoutingHeaders(routing = {}) {
   const headers = {};
   if (!routing || typeof routing !== 'object') return headers;
@@ -85,8 +111,15 @@ export class HivemindClient {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-    const res = await this._fetch(`${this.baseUrl}${path}`, init);
-    const text = await res.text();
+    let res;
+    let text;
+    try {
+      res = await this._fetch(`${this.baseUrl}${path}`, init);
+      text = await res.text();
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      throw new HivemindError(0, `could not reach ${this.baseUrl}`, 'unreachable');
+    }
     let data = {};
     if (text) {
       try {
@@ -109,6 +142,58 @@ export class HivemindClient {
         workerId: res.headers.get('x-hivemind-worker-id'),
       },
     };
+  }
+
+  async _open(url, init) {
+    try {
+      return await this._fetch(url, init);
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      throw new HivemindError(0, `could not reach ${this.baseUrl}`, 'unreachable');
+    }
+  }
+
+  // Calls `read` until the item is in a final state. The item goes on while the Master or Nodepool cannot answer,
+  // so the wait goes on too. The first read has to succeed: a wrong address is reported at once.
+  async _wait(what, read, stateField, finalStates, { pollMs, timeoutMs, signal }) {
+    const deadline = Date.now() + timeoutMs;
+    let item;
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        item = await read();
+        const state = String(item[stateField] ?? '');
+        if (finalStates.includes(state.toLowerCase())) return item;
+        if (Date.now() >= deadline) throw new WaitTimeout(`${what} is still ${state} after ${timeoutMs / 1000} seconds`);
+      } catch (error) {
+        const temporary = error instanceof HivemindError && !(error instanceof WaitTimeout)
+          && (error.status === 0 || error.status === 429 || error.status >= 500);
+        if (!item || !temporary || Date.now() >= deadline) throw error;
+      }
+      await pause(pollMs, signal);
+    }
+  }
+
+  // Tasks
+
+  /** The task's record, or null when the account has no task with that id. */
+  async getTask(taskId) {
+    const { data } = await this._request('GET', `/api/tasks?task_ids=${encodeURIComponent(taskId)}`);
+    return (data.tasks ?? []).find((task) => task.task_id === taskId) ?? null;
+  }
+
+  async cancelTask(taskId) {
+    const { data } = await this._request('POST', `/api/tasks/${encodeURIComponent(taskId)}/stop`);
+    return data;
+  }
+
+  /** Waits until the task ends and returns its record. An outage does not end the wait. */
+  async waitForTask(taskId, { pollMs = 2000, timeoutMs = 3_600_000, signal } = {}) {
+    return this._wait(`task ${taskId}`, async () => {
+      const task = await this.getTask(taskId);
+      if (!task) throw new HivemindError(404, `no task ${taskId}`);
+      return task;
+    }, 'status', FINAL_TASK_STATES, { pollMs, timeoutMs, signal });
   }
 
   // Unified OpenAI-compatible LLM endpoints
@@ -137,7 +222,7 @@ export class HivemindClient {
     if (topP !== undefined) body.top_p = topP;
     if (stop !== undefined) body.stop = stop;
 
-    const res = await this._fetch(`${this.baseUrl}/v1/chat/completions`, {
+    const res = await this._open(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this._token}`,
@@ -206,6 +291,28 @@ export class HivemindClient {
     if (reduceSource !== undefined) body.reduce_source = reduceSource;
     const { data } = await this._request('POST', '/api/jobs', { body });
     return data;
+  }
+
+  async getJob(jobId) {
+    const { data } = await this._request('GET', `/api/jobs/${encodeURIComponent(jobId)}`);
+    if (!data.job) throw new HivemindError(404, data.message || 'Job not found');
+    return data.job;
+  }
+
+  /** One page of a job's items, with the total. */
+  async listJobItems(jobId, { offset = 0, limit = 50 } = {}) {
+    const { data } = await this._request('GET', `/api/jobs/${encodeURIComponent(jobId)}/items?offset=${offset}&limit=${limit}`);
+    return data;
+  }
+
+  async cancelJob(jobId) {
+    const { data } = await this._request('POST', `/api/jobs/${encodeURIComponent(jobId)}/cancel`);
+    return data;
+  }
+
+  /** Waits until a job, or a pipeline by its id, ends and returns it. An outage does not end the wait. */
+  async waitForJob(jobId, { pollMs = 5000, timeoutMs = 3_600_000, signal } = {}) {
+    return this._wait(`job ${jobId}`, () => this.getJob(jobId), 'state', FINAL_JOB_STATES, { pollMs, timeoutMs, signal });
   }
 
   async createDagPipeline({ name, budgetCpt, nodes }) {

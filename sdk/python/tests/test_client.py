@@ -287,6 +287,26 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(task["status"], "COMPLETED")
         self.assertEqual(sleeps, [3])
 
+    def test_a_wait_outlasts_an_outage_but_not_a_refusal(self):
+        running = (200, {"tasks": [{"task_id": "t1", "status": "RUNNING"}]})
+        done = (200, {"tasks": [{"task_id": "t1", "status": "COMPLETED"}]})
+        client = Client(self.master.base, "t", sleep=lambda _s: None)
+        self.master.answer_sequence("GET", "/api/tasks", running, (503, {}), (500, {}), (429, {}), done)
+        self.assertEqual(client.wait_for_task("t1")["status"], "COMPLETED")
+        self.master.answer_sequence("GET", "/api/tasks", running, (401, {}), done)
+        with self.assertRaises(AuthError):
+            client.wait_for_task("t1")
+        # The first read has to succeed.
+        self.master.answer_sequence("GET", "/api/tasks", (503, {}), done)
+        with self.assertRaises(HivemindError):
+            client.wait_for_task("t1")
+        self.master.answer_sequence("GET", "/api/tasks", running, (503, {}))
+        ticks = iter([0.0, 1.0, 100.0])
+        client = Client(self.master.base, "t", sleep=lambda _s: None, clock=lambda: next(ticks))
+        with self.assertRaises(HivemindError) as caught:
+            client.wait_for_task("t1", timeout_seconds=10)
+        self.assertEqual(caught.exception.status, 503)
+
     def test_wait_for_task_times_out_and_reports_a_missing_task(self):
         self.master.answer("GET", "/api/tasks", 200, {"tasks": [{"task_id": "t1", "status": "QUEUED"}]})
         ticks = iter([0.0, 1.0, 100.0])

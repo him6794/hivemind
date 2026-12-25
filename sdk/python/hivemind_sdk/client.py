@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import http.client
 import json
 import os
 import time
@@ -172,8 +173,40 @@ class Client:
                 if not message:
                     message = payload.get("message")
             raise _error_for(error.code, str(message or error.reason or "request failed")) from None
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
+
+    def _wait(
+        self,
+        what: str,
+        read: Callable[[], Dict[str, Any]],
+        state_field: str,
+        final_states: Sequence[str],
+        poll_seconds: float,
+        timeout_seconds: float,
+    ) -> Dict[str, Any]:
+        """Calls `read` until the item is in a final state.
+
+        The item goes on while the Master or Nodepool cannot answer, so the wait goes on too. The first read has to
+        succeed: a wrong address is reported at once.
+        """
+        deadline = self._clock() + timeout_seconds
+        item: Optional[Dict[str, Any]] = None
+        while True:
+            try:
+                item = read()
+            except HivemindError as error:
+                temporary = error.status == 0 or error.status == 429 or error.status >= 500
+                if item is None or not temporary or self._clock() >= deadline:
+                    raise
+            else:
+                if str(item.get(state_field, "")).lower() in {state.lower() for state in final_states}:
+                    return item
+                if self._clock() >= deadline:
+                    raise WaitTimeout(
+                        0, f"{what} is still {item.get(state_field)} after {timeout_seconds:g} seconds"
+                    )
+            self._sleep(poll_seconds)
 
     # Tasks, one function run each.
 
@@ -240,20 +273,19 @@ class Client:
     ) -> Dict[str, Any]:
         """Polls until the task reaches a final state and returns its record.
 
-        Raises `NotFoundError` when the account has no such task, and `WaitTimeout` when the time runs out.
+        Raises `NotFoundError` when the account has no such task, and `WaitTimeout` when the time runs out. A
+        Master that cannot be reached for a while does not end the wait.
         """
-        deadline = self._clock() + timeout_seconds
-        while True:
+
+        def read() -> Dict[str, Any]:
             task = self.task(task_id)
             if task is None:
                 raise NotFoundError(404, f"no task {task_id}")
-            if str(task.get("status", "")).upper() in TERMINAL_TASK_STATES:
-                return task
-            if self._clock() >= deadline:
-                raise WaitTimeout(
-                    0, f"task {task_id} is still {task.get('status')} after {timeout_seconds:g} seconds"
-                )
-            self._sleep(poll_seconds)
+            return task
+
+        return self._wait(
+            f"task {task_id}", read, "status", TERMINAL_TASK_STATES, poll_seconds, timeout_seconds
+        )
 
     def task_log(self, task_id: str) -> str:
         """All of the task's output."""
@@ -338,18 +370,19 @@ class Client:
         poll_seconds: float = 5.0,
         timeout_seconds: float = 3600.0,
     ) -> Dict[str, Any]:
-        """Polls until the job completes or is cancelled, then returns its final state."""
-        deadline = self._clock() + timeout_seconds
-        while True:
-            job = self.job(job_id)
-            if job.get("state") in TERMINAL_JOB_STATES:
-                return job
-            if self._clock() >= deadline:
-                raise WaitTimeout(
-                    0,
-                    f"job {job_id} is still {job.get('state')} after {timeout_seconds:g} seconds",
-                )
-            self._sleep(poll_seconds)
+        """Polls until the job completes or is cancelled, then returns its final state.
+
+        Also waits for a pipeline, by its `pipeline_id`. A Master that cannot be reached for a while does not end
+        the wait.
+        """
+        return self._wait(
+            f"job {job_id}",
+            lambda: self.job(job_id),
+            "state",
+            TERMINAL_JOB_STATES,
+            poll_seconds,
+            timeout_seconds,
+        )
 
     def claim_allowance(self) -> Dict[str, Any]:
         """Claims the daily CPT allowance if the network offers one: once in every 24 hours per account."""
