@@ -2592,6 +2592,50 @@ pub async fn get_balance(
     }
 }
 
+#[derive(Serialize)]
+pub struct LogoutBody {
+    pub success: bool,
+    /// False when the session goes on because this Master is still sending files of the account's tasks with it.
+    pub session_ended: bool,
+}
+
+/// POST /api/logout
+pub async fn logout(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+) -> (StatusCode, Json<LogoutBody>) {
+    if token.starts_with(hivemind_models::API_TOKEN_PREFIX)
+        || state
+            .file_host
+            .as_ref()
+            .is_some_and(|host| host.uses_token(&token))
+    {
+        return (
+            StatusCode::OK,
+            Json(LogoutBody {
+                success: true,
+                session_ended: false,
+            }),
+        );
+    }
+    let mut grpc = state.grpc_client.clone();
+    let ended = grpc
+        .logout(&token)
+        .await
+        .is_ok_and(|response| response.success);
+    (
+        if ended {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_GATEWAY
+        },
+        Json(LogoutBody {
+            success: ended,
+            session_ended: ended,
+        }),
+    )
+}
+
 /// GET /api/workers
 pub async fn list_workers(
     State(state): State<AppState>,

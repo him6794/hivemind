@@ -24,12 +24,13 @@ use hivemind_proto::{
     ListAdminWorkerTrustRequest, ListAdminWorkerTrustResponse, ListApiTokensRequest,
     ListApiTokensResponse, ListJobItemsRequest, ListJobItemsResponse, ListJobsRequest,
     ListJobsResponse, ListWorkersRequest, ListWorkersResponse, LoginRequest, LoginResponse,
-    QuoteTaskRequest, QuoteTaskResponse, RegisterUserRequest, RegisterUserResponse,
-    RegisterWorkerNodeRequest, RemoveWorkerRequest, ResourceSpec as ProtoResourceSpec,
-    RevokeApiTokenRequest, RevokeApiTokenResponse, StatusResponse, StopTaskRequest,
-    StopTaskResponse, TasklogRequest, TasklogResponse, UpdateProviderWorkerSettingsRequest,
-    UpdateProviderWorkerSettingsResponse, UpdateWorkerTrustControlRequest,
-    UpdateWorkerTrustControlResponse, UploadTaskRequest, UploadTaskResponse,
+    LogoutRequest, LogoutResponse, QuoteTaskRequest, QuoteTaskResponse, RegisterUserRequest,
+    RegisterUserResponse, RegisterWorkerNodeRequest, RemoveWorkerRequest,
+    ResourceSpec as ProtoResourceSpec, RevokeApiTokenRequest, RevokeApiTokenResponse,
+    StatusResponse, StopTaskRequest, StopTaskResponse, TasklogRequest, TasklogResponse,
+    UpdateProviderWorkerSettingsRequest, UpdateProviderWorkerSettingsResponse,
+    UpdateWorkerTrustControlRequest, UpdateWorkerTrustControlResponse, UploadTaskRequest,
+    UploadTaskResponse,
 };
 use hivemind_proto::{ClaimDailyAllowanceRequest, ClaimDailyAllowanceResponse};
 use hivemind_proto::{VerifyEmailRequest, VerifyEmailResponse};
@@ -469,6 +470,19 @@ impl GrpcClient {
                     name,
                     expires_in_days,
                 }))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
+    /// Ends the sign-in session of this token everywhere.
+    pub async fn logout(&mut self, token: &str) -> Result<LogoutResponse, tonic::Status> {
+        let token = token.to_string();
+        self.with_clients(|mut clients| async move {
+            clients
+                .user
+                .logout(Request::new(LogoutRequest { token }))
                 .await
                 .map(|r| r.into_inner())
         })

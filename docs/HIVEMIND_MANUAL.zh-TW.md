@@ -404,7 +404,9 @@ Windows、Linux 與 macOS 的 Master／Worker 內建 overlay client，不需另�
 本機 UI 的 bearer session 與 native bridge 有自己的邊界；不要將它誤描述成 WebView 自動具有 Nodepool 權限。
 
 - 官網 token 僅存於 memory；Master／Worker token 存於 tab-scoped `sessionStorage`，可在同一 tab reload restore。三者不把新的 bearer 存入 `localStorage`，也不使用 httpOnly cookie 或 OS credential vault；theme preference 另行持久化。
-- Browser logout 只清 UI session，不是 server-side token revocation，也不會自動停止 Worker 已啟動的 backend loops／執行分享。
+- 在 Master UI 或官網登出，會在 Nodepool 結束該次登入，token 立即失效；同帳號的其他登入不受影響。例外：Master 仍用這次登入傳送任務檔案時，只清除畫面上的登入，token 到期前仍有效。
+- 在 Worker UI 登出只清除畫面上的登入，因為背景分享仍使用它；不會停止已啟動的分享。
+- 同一帳號連續輸錯密碼 10 次後會暫停驗證密碼，之後每 90 秒恢復一次機會；登入、綁定信箱與改密碼共用這個次數。已登入的裝置不受影響。次數只存在記憶體，Nodepool 重啟後歸零。
 - User JWT default TTL 是 24 小時，依 configuration 可變；不是永遠有效。現有 `RefreshToken` RPC 重編相同 claims，沒有延長 `exp`；HTTP surfaces 也沒有一般 refresh route。
 - Master 本機 middleware 會讀 claims／expiry 做 routing／quota，不持平台 signing secret；Worker local status 某些路徑只看 Bearer presence。最終 authorization 仍須 Nodepool 驗證，不能把 local UI accepted state 當簽章已驗證。
 - 不保存 password、reusable Headscale key 或平台私鑰。
@@ -763,6 +765,7 @@ Identity enrollment credential 的 TTL 為 10 分鐘，DB 保存 hash／expiry�
 | --- | --- | --- |
 | GET | `/health` | Public `OK`；handler 不檢查 Nodepool 可達性 |
 | POST | `/api/login` | Account login／適用的 enrollment flow |
+| POST | `/api/logout` | Bearer；在 Nodepool 結束這次登入。`session_ended` 為 `false` 表示 token 未撤銷（API token，或仍在傳送任務檔案） |
 | POST | `/api/register` | **410 Gone**；到官網註冊 |
 | POST | `/api/vpn/bootstrap` | Bearer；本機 bootstrap／readiness |
 | GET | `/api/vpn/status` | Bearer；non-secret local status，不是 Nodepool permission proof |

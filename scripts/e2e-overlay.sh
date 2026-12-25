@@ -321,6 +321,29 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
     }
     wait_for 300 "a verified spot check of an hcode and a WebAssembly task" verified
     check "no spot check disagreed" 0 "$(q "SELECT count(*) FROM managed_spot_checks WHERE verdict='mismatch'")"
+
+    test_sign_in
+}
+
+test_sign_in() {
+    echo "== signing out, and guessing a password"
+    local session other name=guess$RANDOM n
+    session=$(token 0)
+    other=$(token 0)
+    code() { net -o /dev/null -w '%{http_code}' -H "authorization: Bearer $1" http://master:8082/api/balance; }
+    check "a session works before signing out" 200 "$(code "$session")"
+    check "signing out ends the session" True "$(api POST /api/logout "$session" | json session_ended)"
+    check "the ended session is refused" 401 "$(code "$session")"
+    check "another session of the account still works" 200 "$(code "$other")"
+
+    q "INSERT INTO users (username, password_hash, email, email_verified_at)
+        SELECT '$name', password_hash, '$name@example.com', NOW() FROM users WHERE username='ov0'" >/dev/null
+    sign_in() { net -H 'content-type: application/json' -d "{\"username\":\"$name\",\"password\":\"$1\"}" http://website:8090/api/login; }
+    check "the right password signs in" True "$(sign_in "$PASS" | json success)"
+    for n in $(seq 1 11); do sign_in "wrong-$n" >/dev/null; done
+    check "after too many guesses even the right password waits" False "$(sign_in "$PASS" | json success)"
+    sign_in "$PASS" | json message
+    check "other accounts still sign in" 200 "$(code "$(token 0)")"
 }
 
 # One account with its own Workers, each allowed less memory than the model needs.

@@ -149,6 +149,7 @@ use crate::service::{
     dynamic_capability_observation, NodeManagerService as NmSvc, WorkerRegistration,
 };
 use crate::NodeManager;
+use hivemind_auth::passwords::Refused;
 use hivemind_auth::{enrollment, AuthManager};
 use hivemind_client_core::SharedSessionRegistry;
 use hivemind_models::{
@@ -450,7 +451,13 @@ impl UserService for GrpcUserService {
         {
             return rejected("This email address is already in use.");
         }
-        let password_hash = bcrypt::hash(&password, 12).map_err(internal_status)?;
+        let password_hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&password)
+            .await
+            .map_err(internal_status)?;
         let user_id =
             match account::create_unverified_user(pool, username, &password_hash, &email).await {
                 Ok(user_id) => user_id,
@@ -516,9 +523,15 @@ impl UserService for GrpcUserService {
                 status_message: "Invalid credentials".into(),
                 token: String::new(),
             })),
-            Err(e) => Ok(Response::new(LoginResponse {
+            Err(error) => Ok(Response::new(LoginResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: match error.downcast_ref::<Refused>() {
+                    Some(refused) => refused.to_string(),
+                    None => {
+                        tracing::error!(%error, "sign-in failed");
+                        "Sign-in is not available right now. Try again later.".into()
+                    }
+                },
                 token: String::new(),
             })),
         }
@@ -1105,8 +1118,14 @@ impl UserService for GrpcUserService {
             .await
             .map_err(internal_status)?
             .ok_or_else(|| Status::unauthenticated("User is not active"))?;
+        let guess = match self.state.auth.passwords().guess(&claims.sub).await {
+            Ok(guess) => guess,
+            Err(refused) => return rejected(&refused.to_string()),
+        };
         if req.current_password.len() > 72
-            || !bcrypt::verify(&req.current_password, &owner.password_hash).unwrap_or(false)
+            || !guess
+                .check(&req.current_password, Some(&owner.password_hash))
+                .await
         {
             return rejected("Current password is incorrect.");
         }
@@ -1187,7 +1206,14 @@ impl UserService for GrpcUserService {
             .await
             .map_err(internal_status)?
             .ok_or_else(|| Status::not_found("User not found"))?;
-        if !bcrypt::verify(&req.current_password, &account.password_hash).unwrap_or(false) {
+        let guess = match self.state.auth.passwords().guess(&claims.sub).await {
+            Ok(guess) => guess,
+            Err(refused) => return Ok(Response::new(failure(&refused.to_string()))),
+        };
+        if !guess
+            .check(&req.current_password, Some(&account.password_hash))
+            .await
+        {
             return Ok(Response::new(failure("Current password is incorrect.")));
         }
         if let Err(message) = account::validate_password(&req.new_password) {
@@ -1198,7 +1224,13 @@ impl UserService for GrpcUserService {
                 "The new password must be different from the current password.",
             )));
         }
-        let hash = bcrypt::hash(&req.new_password, 12).map_err(internal_status)?;
+        let hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&req.new_password)
+            .await
+            .map_err(internal_status)?;
         // The session that made the change stays signed in. Every other session of the account ends in the
         // same transaction as the new password, so no session survives a commit that changed the password.
         let keep = self
@@ -1300,7 +1332,13 @@ impl UserService for GrpcUserService {
                 "This reset link is invalid or has expired.",
             )));
         };
-        let hash = bcrypt::hash(&req.new_password, 12).map_err(internal_status)?;
+        let hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&req.new_password)
+            .await
+            .map_err(internal_status)?;
         let changed_at = chrono::Utc::now();
         sqlx::query(
             "UPDATE users SET password_hash = $1, password_changed_at = $2, updated_at = NOW() WHERE id = $3",
@@ -9081,6 +9119,56 @@ pub(crate) mod tests {
 
         cleanup(&service.state.scheduler, &task_id, &owner).await;
         std::fs::remove_dir_all(&outbox).ok();
+    }
+
+    #[tokio::test]
+    async fn guessing_a_password_stops_for_sign_in_and_for_a_password_change() {
+        let lock = grpc_db_lock();
+        let _lock_guard = lock.lock().await;
+        let (service, task_id, _other_token, owner) = test_service()
+            .await
+            .expect("isolated test database required");
+        let user_service = GrpcUserService::new(service.state.clone());
+        let pool = service.state.scheduler.database().pool.clone();
+        let username = format!("guessed-{}", uuid::Uuid::new_v4());
+        account::create_unverified_user(
+            &pool,
+            &username,
+            &bcrypt::hash("the-password", 4).unwrap(),
+            &format!("{username}@example.com"),
+        )
+        .await
+        .unwrap();
+        let signed_in = login_response(&user_service, &username, "the-password").await;
+        assert!(signed_in.success, "{}", signed_in.status_message);
+
+        for _ in 0..10 {
+            let wrong = login_response(&user_service, &username, "a-guess").await;
+            assert_eq!(wrong.status_message, "Invalid credentials");
+        }
+        let refused = login_response(&user_service, &username, "the-password").await;
+        assert!(!refused.success);
+        assert!(refused.status_message.contains("Too many wrong passwords"));
+        let change = user_service
+            .change_password(Request::new(ChangePasswordRequest {
+                token: signed_in.token.clone(),
+                current_password: "the-password".into(),
+                new_password: "another-password".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!change.success);
+        assert!(change.status_message.contains("Too many wrong passwords"));
+        // The session that is already open goes on.
+        assert!(service
+            .state
+            .auth
+            .validate_session(&signed_in.token)
+            .await
+            .is_ok());
+
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
     }
 
     #[tokio::test]

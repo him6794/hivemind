@@ -964,6 +964,16 @@ export default function MasterApp() {
     }
   }
 
+  function signOut() {
+    // Nodepool ends the session too, so a copy of the token stops working. This page signs out either way.
+    void fetch(`${apiBase}/api/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenRef.current || token}` },
+      keepalive: true,
+    }).catch(() => {});
+    logout();
+  }
+
   // `notice` says why the session ended; a button click passes no notice.
   function logout(notice = 'Please log in to manage tasks') {
     clearStoredSession(window.sessionStorage, SESSION_KEY);
@@ -1087,7 +1097,7 @@ export default function MasterApp() {
               {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
             </Button>
             {token ? (
-              <Button type="button" variant="outline" onClick={() => logout()}>
+              <Button type="button" variant="outline" onClick={() => signOut()}>
                 <LogOut aria-hidden="true" />{t("Sign out")}</Button>
             ) : null}
           </div>

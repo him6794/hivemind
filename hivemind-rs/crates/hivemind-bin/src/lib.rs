@@ -1253,6 +1253,7 @@ async fn run_service_inner(
         // Returns the reservations of LLM admissions that never settled, for example after a crash.
         let _admission_reconciler =
             hivemind_node_manager::llm_control::spawn_admission_reconciler(db.pool.clone());
+        hivemind_node_manager::expiry::spawn(db.pool.clone());
 
         // Operator metrics are served only when an address is configured.
         if let Some(value) = std::env::var("HIVEMIND_METRICS_ADDR")
@@ -1267,14 +1268,21 @@ async fn run_service_inner(
 
         let np_addr = config.server.nodepool_grpc_addr.clone();
         tokio::spawn(async move {
-            let max_msg = 128 * 1024 * 1024;
+            // A task request carries at most a manifest and what surrounds it. Anyone can send one, so it is read
+            // only up to that size.
+            let max_request = hivemind_proto::MANAGED_GPU_MANIFEST_MAX_BYTES + 1024 * 1024;
+            let max_response = 128 * 1024 * 1024;
+            // Connections of machines that vanished are closed instead of kept until TCP gives up.
+            let keep_alive = Some(std::time::Duration::from_secs(30));
             if let Err(e) = tonic::transport::Server::builder()
+                .http2_keepalive_interval(keep_alive)
+                .http2_keepalive_timeout(keep_alive)
                 .add_service(user_svc)
                 .add_service(node_svc)
                 .add_service(
                     master_svc
-                        .max_decoding_message_size(max_msg)
-                        .max_encoding_message_size(max_msg),
+                        .max_decoding_message_size(max_request)
+                        .max_encoding_message_size(max_response),
                 )
                 .add_service(artifact_svc)
                 .add_service(output_svc)

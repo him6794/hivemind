@@ -342,6 +342,14 @@ impl OwnerHost {
         }
     }
 
+    /// Whether files are being served with this token, which therefore has to keep working.
+    pub fn uses_token(&self, token: &str) -> bool {
+        self.state()
+            .tokens
+            .values()
+            .any(|tokens| tokens.current == token || tokens.next.as_deref() == Some(token))
+    }
+
     /// Why a hosted task is not being served, if it is not.
     pub fn problem(&self, task_id: &str) -> Option<String> {
         self.state()

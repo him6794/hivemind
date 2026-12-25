@@ -3,6 +3,7 @@ pub mod artifact_probe;
 pub mod artifact_read;
 pub mod enrollment;
 pub mod jwt_service;
+pub mod passwords;
 pub mod session_store;
 pub mod user_repository;
 pub mod worker_execution;
@@ -11,6 +12,7 @@ use anyhow::Result;
 use api_tokens::ApiTokenStore;
 use hivemind_database::DatabaseManager;
 use jwt_service::JwtService;
+use passwords::Passwords;
 use session_store::SessionStore;
 use std::sync::Arc;
 use user_repository::UserRepository;
@@ -20,6 +22,7 @@ pub struct AuthManager {
     users: Arc<UserRepository>,
     sessions: Arc<SessionStore>,
     api_tokens: Arc<ApiTokenStore>,
+    passwords: Arc<Passwords>,
 }
 
 impl Clone for AuthManager {
@@ -29,6 +32,7 @@ impl Clone for AuthManager {
             users: self.users.clone(),
             sessions: self.sessions.clone(),
             api_tokens: self.api_tokens.clone(),
+            passwords: self.passwords.clone(),
         }
     }
 }
@@ -40,6 +44,7 @@ impl AuthManager {
             users: Arc::new(UserRepository::new(db.pool.clone())),
             sessions: Arc::new(SessionStore::new(db.pool.clone())),
             api_tokens: Arc::new(ApiTokenStore::new(db.pool.clone())),
+            passwords: Arc::default(),
         }
     }
 
@@ -48,11 +53,19 @@ impl AuthManager {
         &self.api_tokens
     }
 
-    /// Authenticate username/password, return JWT token on success
+    /// Password hashing and checking. A check outside `authenticate` has to count as a guess too.
+    pub fn passwords(&self) -> &Passwords {
+        &self.passwords
+    }
+
+    /// Authenticate username/password, return JWT token on success. The error is a `passwords::Refused` when the
+    /// password was not looked at.
     pub async fn authenticate(&self, username: &str, password: &str) -> Result<Option<String>> {
         if username == hivemind_models::SYSTEM_ACCOUNT_USERNAME {
             return Ok(None);
         }
+        // Taken before the transaction, so that waiting for a processor holds no database connection.
+        let guess = self.passwords.guess(username).await?;
         // The account row is locked (shared) from the password check until the session commits. A password
         // change needs the row lock first, so it cannot end the sessions while a sign-in that checked the old
         // password is still open. Either the change waits for this session, or the sign-in reads the new hash.
@@ -65,11 +78,12 @@ impl AuthManager {
             Some(u) => u,
             None => {
                 tx.rollback().await?;
+                guess.check(password, None).await;
                 return Ok(None);
             }
         };
 
-        let valid = bcrypt::verify(password, &user.password_hash).unwrap_or(false);
+        let valid = guess.check(password, Some(&user.password_hash)).await;
         if !valid || !user.is_active {
             tx.rollback().await?;
             return Ok(None);

@@ -30,6 +30,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/vpn/bootstrap", post(super::handlers::bootstrap_vpn))
         .route("/api/vpn/status", get(super::handlers::vpn_status))
         .route("/api/balance", get(super::handlers::get_balance))
+        .route("/api/logout", post(super::handlers::logout))
         .route(
             "/api/admin/billing/overview",
             get(super::handlers::get_admin_billing_overview),

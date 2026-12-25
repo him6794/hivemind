@@ -15,9 +15,9 @@ sqlx.workspace = true
 sha2.workspace = true
 hex.workspace = true
 rand.workspace = true
+tokio.workspace = true
 hivemind-models = { path = "../models" }
 hivemind-database = { path = "../database" }
 
 [dev-dependencies]
 hivemind-config = { path = "../config" }
-tokio.workspace = true
