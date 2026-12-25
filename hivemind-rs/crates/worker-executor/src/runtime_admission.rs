@@ -19,6 +19,7 @@ pub enum RuntimeRoute {
     Legacy,
     ManagedFunctionV1,
     ProductionSandboxedDsl,
+    Wasm,
     GeneralComputeV1Alpha1(GeneralComputeRequest),
     ManagedFunctionGpuV1(ManagedGpuRequest),
 }
@@ -309,6 +310,14 @@ impl WorkerRuntimeAdmission {
                     return Err(RuntimeAdmissionError::ManifestRuntimeMismatch);
                 }
                 Ok(RuntimeRoute::ProductionSandboxedDsl)
+            }
+            hivemind_wasm_runtime::RUNTIME => {
+                if !general_compute_manifest_json.is_empty()
+                    || !managed_gpu_manifest_json.is_empty()
+                {
+                    return Err(RuntimeAdmissionError::ManifestRuntimeMismatch);
+                }
+                Ok(RuntimeRoute::Wasm)
             }
             GENERAL_COMPUTE_RUNTIME_VERSION => {
                 if general_compute_manifest_json.is_empty() {

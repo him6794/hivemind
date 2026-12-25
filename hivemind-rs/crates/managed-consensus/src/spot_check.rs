@@ -1,9 +1,8 @@
 //! Spot checks: Nodepool re-runs a sample of completed managed tasks on a verifier of its own choosing, and compares
 //! the re-run's output with the output the replicas agreed on.
 //!
-//! This module holds only the pure parts: which tasks are sampled, and how a re-run is classified. Nothing here
-//! dispatches work or changes settlement. Wiring it into dispatch needs two decisions that are not made yet: where the
-//! verifier runs, and who pays for its computation.
+//! This module holds only the pure parts: which tasks are sampled, and how a re-run is classified. The task scheduler
+//! dispatches the re-runs. No verdict changes a settlement.
 //!
 //! Replica agreement is not proof of correctness, and a re-run is one more claim. `Verified` means that one
 //! independent re-run produced the same bytes as the agreed result. It is the only verdict that may be shown as

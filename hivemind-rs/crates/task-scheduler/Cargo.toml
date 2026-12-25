@@ -28,7 +28,7 @@ hivemind-config = { path = "../config" }
 hivemind-auth = { path = "../auth" }
 hivemind-managed-consensus = { path = "../managed-consensus" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
-
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

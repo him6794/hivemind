@@ -1,6 +1,6 @@
 //! The programs a pipeline node can run: every runtime a task can be submitted with.
 //!
-//! A JSON runtime (`hcode`, `production_sandboxed_dsl`) takes the dependency outputs inside its JSON
+//! A JSON runtime (`hcode`, `production_sandboxed_dsl`, `wasm-wasi-v1`) takes the dependency outputs inside its JSON
 //! input. A manifest runtime takes a request manifest as a template: the runner gives each task its
 //! own identifiers, adds the dependency outputs and computes the request digest again.
 
@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 pub const HCODE: &str = "hcode";
 pub const DSL: &str = "production_sandboxed_dsl";
+pub const WASM: &str = hivemind_wasm_runtime::RUNTIME;
 pub const GENERAL_COMPUTE: &str = general_compute_runtime::GENERAL_COMPUTE_RUNTIME_VERSION;
 /// The input artifact that carries the dependency outputs into a general-compute program.
 pub const DEPS_ARTIFACT_ID: &str = "deps";
@@ -30,7 +31,7 @@ pub fn takes_files(runtime: &str) -> bool {
 }
 
 pub fn takes_json_input(runtime: &str) -> bool {
-    matches!(runtime, HCODE | DSL)
+    matches!(runtime, HCODE | DSL | WASM)
 }
 
 /// The manifest template of a node, empty for a JSON runtime.
@@ -65,8 +66,11 @@ pub fn validate_node(node: &JobNode) -> Result<(), String> {
         ));
     }
     match runtime {
-        HCODE | DSL => {
-            if node.source.trim().is_empty()
+        HCODE | DSL | WASM => {
+            if runtime == WASM {
+                hivemind_wasm_runtime::decode_module(&node.source)
+                    .map_err(|error| format!("cannot run: {error}"))?;
+            } else if node.source.trim().is_empty()
                 || node.source.len() > hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES
             {
                 return Err("needs a program within the size limit".into());

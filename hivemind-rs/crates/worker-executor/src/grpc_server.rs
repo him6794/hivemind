@@ -28,9 +28,7 @@ use crate::{
 };
 use general_compute_runtime::artifact::CasChunkStore;
 use general_compute_runtime::managed_gpu::{ManagedGpuRequest, MANAGED_GPU_RUNTIME_VERSION};
-use general_compute_runtime::{
-    GeneralComputeRequest, MANAGED_DSL_V1_RUNTIME_VERSION, MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
-};
+use general_compute_runtime::GeneralComputeRequest;
 use hivemind_config::HivemindConfig;
 use hivemind_managed_consensus::digest_hex;
 use hivemind_models::{Task, TaskStatus};
@@ -1176,6 +1174,25 @@ fn validate_execute_task_contract(request: &ExecuteTaskRequest) -> Result<(), &'
             }
             Ok(())
         }
+        hivemind_wasm_runtime::RUNTIME => {
+            if request.task_source.len() > hivemind_wasm_runtime::MAX_SOURCE_BYTES
+                || request.torrent.trim().is_empty()
+                || request.torrent.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || request.managed_budget_units <= 0
+            {
+                return Err(
+                    "wasm-wasi-v1 needs a program, a JSON input and a budget within the limits",
+                );
+            }
+            if !request.general_compute_manifest_json.is_empty()
+                || !request.managed_gpu_manifest_json.is_empty()
+                || !request.managed_dsl_backend_id.is_empty()
+                || !request.managed_dsl_semantics_manifest_sha256.is_empty()
+            {
+                return Err("wasm-wasi-v1 must not carry another runtime manifest");
+            }
+            Ok(())
+        }
         "production_sandboxed_dsl" => {
             if request.task_source.trim().is_empty() {
                 return Err("production_sandboxed_dsl requires non-empty task_source");
@@ -1315,6 +1332,7 @@ impl WorkerNodeService for GrpcWorkerNodeService {
                 &admitted,
                 crate::runtime_admission::RuntimeRoute::ManagedFunctionV1
                     | crate::runtime_admission::RuntimeRoute::ProductionSandboxedDsl
+                    | crate::runtime_admission::RuntimeRoute::Wasm
             )
         {
             return Err(Status::failed_precondition(
@@ -2263,8 +2281,8 @@ fn validate_managed_consensus_result_config_limit(
 }
 
 fn managed_consensus_backend_id(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_RUNTIME_VERSION.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.0.to_owned();
     }
     task.managed_dsl_backend_id
         .as_deref()
@@ -2282,8 +2300,8 @@ fn managed_consensus_backend_id(task: &Task) -> String {
 }
 
 fn managed_consensus_semantics_digest(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.1.to_owned();
     }
     task.managed_dsl_semantics_manifest_sha256
         .as_deref()

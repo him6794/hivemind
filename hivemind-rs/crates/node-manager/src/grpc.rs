@@ -201,14 +201,21 @@ pub(crate) fn parse_worker_capability_report(
     let report_bytes = report
         .capabilities_json
         .len()
+        .saturating_add(report.newer_capabilities_json.len())
         .saturating_add(report.readiness_reason.len());
     if report_bytes > WORKER_CAPABILITY_REPORT_MAX_BYTES {
         return Err(format!(
             "worker capability report exceeds {WORKER_CAPABILITY_REPORT_MAX_BYTES} byte limit"
         ));
     }
-    let capabilities = serde_json::from_str(&report.capabilities_json)
-        .map_err(|error| format!("worker capability list is invalid JSON: {error}"))?;
+    let parse = |json: &str| {
+        serde_json::from_str::<Vec<hivemind_models::WorkerRuntimeCapability>>(json)
+            .map_err(|error| format!("worker capability list is invalid JSON: {error}"))
+    };
+    let mut capabilities = parse(&report.capabilities_json)?;
+    if !report.newer_capabilities_json.is_empty() {
+        capabilities.extend(parse(&report.newer_capabilities_json)?);
+    }
     let model = ModelWorkerCapabilityReport {
         protocol_version: report.protocol_version,
         capabilities,
@@ -216,8 +223,8 @@ pub(crate) fn parse_worker_capability_report(
         readiness_reason: report.readiness_reason,
     };
     model.validate_public_dynamic()?;
-    let canonical = model.capabilities_json()?;
-    if canonical != report.capabilities_json {
+    let canonical = model.split_capabilities_json()?;
+    if canonical != (report.capabilities_json, report.newer_capabilities_json) {
         return Err("worker capability list must use canonical JSON".into());
     }
     Ok(Some(model))
@@ -1702,6 +1709,20 @@ fn validate_runtime_contract_with_manifest(
             }
             Ok(())
         }
+        hivemind_wasm_runtime::RUNTIME => {
+            hivemind_wasm_runtime::decode_module(task_source).map_err(|_| {
+                "wasm-wasi-v1 needs a WebAssembly program of at most 1 MiB, in base64"
+            })?;
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                return Err("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if budget <= 0 {
+                return Err("wasm-wasi-v1 budget must be positive");
+            }
+            Ok(())
+        }
         "production_sandboxed_dsl" => {
             if task_source.trim().is_empty() {
                 return Err("production_sandboxed_dsl requires non-empty task_source");
@@ -2860,14 +2881,14 @@ impl GrpcMasterNodeService {
             }));
         }
         let expected_btih = None;
-        let managed_v1_runtime = runtime == "hcode";
-        let managed_runtime = matches!(runtime.as_str(), "hcode" | "production_sandboxed_dsl");
+        let managed_v1_runtime = hivemind_models::is_usage_settled(Some(&runtime));
+        let managed_runtime = managed_v1_runtime || runtime == "production_sandboxed_dsl";
         if managed_v1_runtime
             && self.state.managed_consensus_rollout_mode == ManagedConsensusRolloutMode::Disabled
         {
             return Ok(Response::new(UploadTaskResponse {
                 success: false,
-                status_message: "hcode requires managed consensus".into(),
+                status_message: format!("{runtime} requires managed consensus"),
             }));
         }
         if req.p2p_artifacts {
@@ -6187,10 +6208,11 @@ pub(crate) mod tests {
     #[test]
     fn public_capability_report_parser_requires_bounded_canonical_reports() {
         let model = hivemind_models::WorkerCapabilityReport::public_managed_dsl();
-        let canonical = model.capabilities_json().unwrap();
+        let (canonical, newer) = model.split_capabilities_json().unwrap();
         let proto = WorkerCapabilityReport {
             protocol_version: model.protocol_version,
             capabilities_json: canonical.clone(),
+            newer_capabilities_json: newer,
             ready: model.ready,
             readiness_reason: model.readiness_reason.clone(),
         };
@@ -6206,6 +6228,7 @@ pub(crate) mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "not-json".into(),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -6217,6 +6240,7 @@ pub(crate) mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: format!(" {canonical}"),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -6228,6 +6252,7 @@ pub(crate) mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version + 1,
                 capabilities_json: canonical.clone(),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -6239,6 +6264,7 @@ pub(crate) mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "[]".into(),
+                newer_capabilities_json: String::new(),
                 ready: false,
                 readiness_reason: "initializing".into(),
             }),
@@ -6250,6 +6276,7 @@ pub(crate) mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "[]".into(),
+                newer_capabilities_json: String::new(),
                 ready: false,
                 readiness_reason: String::new(),
             }),
@@ -6262,6 +6289,7 @@ pub(crate) mod tests {
                 protocol_version: model.protocol_version,
                 capabilities_json: "x"
                     .repeat(hivemind_models::WORKER_CAPABILITY_REPORT_MAX_BYTES + 1),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -10049,13 +10077,15 @@ pub(crate) mod tests {
         let node_service = GrpcNodeManagerService::new(master_service.state.clone());
         let owner_token = token_for(&master_service.state.auth, &owner);
         let report = hivemind_models::WorkerCapabilityReport::public_managed_dsl();
-        let capabilities_json = report.capabilities_json().unwrap();
+        let (capabilities_json, newer_capabilities_json) =
+            report.split_capabilities_json().unwrap();
 
         let response = node_service
             .register_worker_node(Request::new(RegisterWorkerNodeRequest {
                 capability_report: Some(WorkerCapabilityReport {
                     protocol_version: report.protocol_version,
                     capabilities_json: capabilities_json.clone(),
+                    newer_capabilities_json,
                     ready: report.ready,
                     readiness_reason: report.readiness_reason.clone(),
                 }),
@@ -10102,7 +10132,7 @@ pub(crate) mod tests {
         assert!(stored.managed_dsl_capabilities_json.is_none());
         assert_eq!(
             stored.dynamic_capabilities_json.as_deref(),
-            Some(capabilities_json.as_str())
+            Some(report.capabilities_json().unwrap().as_str())
         );
         assert!(stored.dynamic_capabilities_digest.is_some());
         assert!(stored.dynamic_admission_ready);

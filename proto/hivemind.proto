@@ -300,6 +300,8 @@ message WorkerCapabilityReport {
     string capabilities_json = 2;
     bool ready = 3;
     string readiness_reason = 4;
+    // Capabilities that a Nodepool older than them would refuse the whole report for. They follow those above.
+    string newer_capabilities_json = 5;
 }
 
 // ============================================================

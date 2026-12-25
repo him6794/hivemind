@@ -351,9 +351,18 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(req["headers"]["X-Hivemind-Trust-Tier"], "tier0_private")
 
         self.master.answer("POST", "/api/tasks", 201, {"success": True, "task_id": "wasm-job-1"})
-        wasm = self.client.submit_wasm_task("wasm-job-1", "AGFzbQEAAAA=", max_fuel=1000)
+        wasm = self.client.submit_wasm_task("wasm-job-1", b"\0asm\1\0\0\0", input_json="[1]", max_cpt=9)
         self.assertEqual(wasm["task_id"], "wasm-job-1")
-        self.assertEqual(self.master.requests[-1]["body"]["runtime"], "wasm-wasi-v1")
+        self.assertEqual(
+            self.master.requests[-1]["body"],
+            {
+                "task_id": "wasm-job-1",
+                "runtime": "wasm-wasi-v1",
+                "task_source": "AGFzbQEAAAA=",
+                "torrent": "[1]",
+                "max_cpt": 9,
+            },
+        )
 
         self.master.answer("POST", "/api/pipelines", 201, {"success": True, "pipeline_id": "dag-42"})
         dag = self.client.create_dag_pipeline("demo", [{"id": "a", "depends_on": []}], budget_cpt=100)

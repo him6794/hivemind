@@ -451,7 +451,7 @@ fn submit_quote_body(
     source: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
-    body.insert("runtime".into(), "hcode".into());
+    body.insert("runtime".into(), check::runtime_of(source).into());
     body.insert("task_source".into(), source.into());
     body.insert("torrent".into(), submit.input.clone().into());
     if let Some(v) = submit.cpu_score {
@@ -477,11 +477,16 @@ fn submit_quote_body(
 }
 
 pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
-    let task_source = tokio::fs::read_to_string(&submit.source_path)
-        .await
-        .map_err(|e| anyhow!("failed to read {}: {}", submit.source_path, e))?;
-    if task_source.trim().is_empty() {
-        return Err(anyhow!("{} is empty", submit.source_path));
+    let task_source = check::read_program(std::path::Path::new(&submit.source_path))?;
+    if check::runtime_of(&task_source) != "hcode"
+        && (!submit.artifacts.is_empty()
+            || !submit.from_outputs.is_empty()
+            || submit.output_key.is_some()
+            || submit.p2p == Some(true))
+    {
+        return Err(anyhow!(
+            "a WebAssembly program takes its data in --input and returns text; the tensor file options are for hcode"
+        ));
     }
     // `--max-cpt auto` prices the task from a run on this machine. A function that fails
     // there is stopped before anything is sent.
@@ -532,7 +537,7 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
     };
     let mut body = serde_json::json!({
         "task_id": submit.task_id,
-        "runtime": "hcode",
+        "runtime": check::runtime_of(&task_source),
         "task_source": task_source,
     });
     if let Some(input) = input {
@@ -1475,7 +1480,7 @@ fn batch_request_body(
     input: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
-    body.insert("runtime".into(), "hcode".into());
+    body.insert("runtime".into(), check::runtime_of(source).into());
     body.insert("task_source".into(), source.into());
     body.insert("torrent".into(), input.into());
     if let Some(v) = command.cpu_score {
@@ -1745,14 +1750,9 @@ fn apply_batch_snapshots(
     }
 }
 
-/// Runs one hcode function over every input line. The total budget is checked before anything is submitted.
+/// Runs one program over every input line. The total budget is checked before anything is submitted.
 pub async fn run_batch(command: BatchCommand) -> Result<()> {
-    let source = tokio::fs::read_to_string(&command.source_path)
-        .await
-        .map_err(|e| anyhow!("failed to read {}: {}", command.source_path, e))?;
-    if source.trim().is_empty() {
-        return Err(anyhow!("{} is empty", command.source_path));
-    }
+    let source = check::read_program(std::path::Path::new(&command.source_path))?;
     let inputs_text = tokio::fs::read_to_string(&command.inputs_path)
         .await
         .map_err(|e| anyhow!("failed to read {}: {}", command.inputs_path, e))?;

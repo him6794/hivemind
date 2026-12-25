@@ -153,7 +153,7 @@ hivemind-bin pipeline check examples/hcode/federated-training/pipeline.json
 - 有相依的節點收到 `{"input": 自己的輸入, "deps": {"make": 上游的輸出}}`。
 - 上游用 `save_tensor("weights", …)` 存的張量，下游以
   `load_tensor("make.weights", "weights")` 讀取。`hcode` 與 general compute
-  節點可讀；GPU 與 DSL 節點只收到文字輸出。
+  節點可讀；GPU、DSL 與 WebAssembly（`wasm-wasi-v1`）節點只收到文字輸出。
 - 張量由算出它的 Worker 傳來，經 Nodepool 短暫中轉並核對雜湊，下游任務都送出後
   即刪除。持有檔案的 Worker 30 分鐘內都沒有回應時，下游節點會被拒絕。
 - 上游失敗時，依賴它的節點會取消，不收費。

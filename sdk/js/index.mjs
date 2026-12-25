@@ -174,27 +174,19 @@ export class HivemindClient {
     });
   }
 
-  // WASM / WASI general-purpose tasks
+  // A WebAssembly program built for wasm32-wasip1. It reads inputJson from standard input and prints its result.
 
   async submitWasmTask({
     taskId,
     wasmBase64,
-    entrypoint = '_start',
     inputJson = '{}',
-    maxFuel = 10_000_000,
-    maxMemoryPages = 256,
     maxCpt = 50,
   }) {
     const payload = {
       task_id: taskId,
       runtime: 'wasm-wasi-v1',
       task_source: wasmBase64,
-      torrent: JSON.stringify({
-        entrypoint,
-        input: inputJson,
-        max_fuel: maxFuel,
-        max_memory_pages: maxMemoryPages,
-      }),
+      torrent: inputJson,
       max_cpt: maxCpt,
     };
     const { data } = await this._request('POST', '/api/tasks', { body: payload });

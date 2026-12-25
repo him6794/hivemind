@@ -47,10 +47,7 @@ export class HivemindClient {
   submitWasmTask(req: {
     taskId: string;
     wasmBase64: string;
-    entrypoint?: string;
     inputJson?: string;
-    maxFuel?: number;
-    maxMemoryPages?: number;
     maxCpt?: number;
   }): Promise<Record<string, unknown>>;
   createJob(req: {

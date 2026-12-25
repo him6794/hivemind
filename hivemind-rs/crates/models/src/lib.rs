@@ -232,6 +232,26 @@ pub struct WorkerCapabilityReport {
     pub readiness_reason: String,
 }
 
+/// The backend and the digest of the rules of a runtime that is billed by what each replica used. Nodepool and
+/// Workers fill these in themselves; a task does not carry them.
+pub fn usage_settled_identity(runtime: Option<&str>) -> Option<(&'static str, &'static str)> {
+    match runtime.map(str::trim)? {
+        MANAGED_DSL_V1_RUNTIME_VERSION => Some((
+            MANAGED_DSL_V1_RUNTIME_VERSION,
+            MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
+        )),
+        hivemind_wasm_runtime::RUNTIME => Some((
+            hivemind_wasm_runtime::RUNTIME,
+            hivemind_wasm_runtime::semantics_digest(),
+        )),
+        _ => None,
+    }
+}
+
+pub fn is_usage_settled(runtime: Option<&str>) -> bool {
+    usage_settled_identity(runtime).is_some()
+}
+
 impl WorkerCapabilityReport {
     pub fn validate(&self) -> Result<(), String> {
         if self.protocol_version != WORKER_CAPABILITY_REPORT_VERSION {
@@ -254,6 +274,7 @@ impl WorkerCapabilityReport {
             if capability.runtime != "managed-function-v0"
                 && capability.runtime != MANAGED_DSL_V1_RUNTIME_VERSION
                 && capability.runtime != "production_sandboxed_dsl"
+                && capability.runtime != hivemind_wasm_runtime::RUNTIME
             {
                 return Err("worker capability report contains an unsupported runtime".into());
             }
@@ -270,13 +291,20 @@ impl WorkerCapabilityReport {
             {
                 return Err("hcode capability identity is invalid".into());
             }
+            // Another version of the rules is fine to report. The Worker is only not given these tasks.
+            if capability.runtime == hivemind_wasm_runtime::RUNTIME
+                && (capability.backend_id != hivemind_wasm_runtime::RUNTIME
+                    || capability.semantics_manifest_sha256.is_empty())
+            {
+                return Err("wasm-wasi-v1 capability identity is invalid".into());
+            }
             if capability.runtime == "production_sandboxed_dsl"
                 && (capability.backend_id.trim().is_empty()
                     || capability.semantics_manifest_sha256.trim().is_empty())
             {
                 return Err("production DSL capability identity is incomplete".into());
             }
-            let max_usage_units = if capability.runtime == MANAGED_DSL_V1_RUNTIME_VERSION {
+            let max_usage_units = if is_usage_settled(Some(&capability.runtime)) {
                 WORKER_CAPABILITY_MAX_V1_USAGE_UNITS
             } else {
                 WORKER_CAPABILITY_MAX_USAGE_UNITS
@@ -306,14 +334,34 @@ impl WorkerCapabilityReport {
         self.validate()?;
         if self.capabilities.iter().any(|capability| {
             capability.runtime != "managed-function-v0"
-                && capability.runtime != MANAGED_DSL_V1_RUNTIME_VERSION
+                && !is_usage_settled(Some(&capability.runtime))
         }) {
             return Err(
-                "public dynamic admission supports only managed-function-v0/hcode capabilities"
+                "public dynamic admission supports only managed-function-v0, hcode and wasm-wasi-v1 capabilities"
                     .into(),
             );
         }
         Ok(())
+    }
+
+    /// The capabilities as the two lists a Worker sends: those every Nodepool knows, and those an older Nodepool would
+    /// refuse the whole report for.
+    pub fn split_capabilities_json(&self) -> Result<(String, String), String> {
+        self.validate()?;
+        let (newer, known): (Vec<_>, Vec<_>) = self
+            .capabilities
+            .iter()
+            .partition(|capability| capability.runtime == hivemind_wasm_runtime::RUNTIME);
+        let json = |list: &[&WorkerRuntimeCapability]| {
+            serde_json::to_string(list)
+                .map_err(|error| format!("serialize worker capabilities: {error}"))
+        };
+        let newer = if newer.is_empty() {
+            String::new()
+        } else {
+            json(&newer)?
+        };
+        Ok((json(&known)?, newer))
     }
 
     pub fn capabilities_json(&self) -> Result<String, String> {
@@ -322,19 +370,28 @@ impl WorkerCapabilityReport {
             .map_err(|error| format!("serialize worker capabilities: {error}"))
     }
 
-    /// The default public closed-DSL claim. It expresses only interpreter
+    /// The default public claim. It expresses only interpreter
     /// capability; Nodepool still controls task budget, liveness, reputation,
     /// and per-attempt execution authorization.
     pub fn public_managed_dsl() -> Self {
         Self {
             protocol_version: WORKER_CAPABILITY_REPORT_VERSION,
-            capabilities: vec![WorkerRuntimeCapability {
-                runtime: MANAGED_DSL_V1_RUNTIME_VERSION.into(),
-                backend_id: MANAGED_DSL_V1_RUNTIME_VERSION.into(),
-                semantics_manifest_sha256: MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.into(),
-                max_usage_units: WORKER_CAPABILITY_MAX_V1_USAGE_UNITS,
-                max_output_bytes: WORKER_CAPABILITY_MAX_OUTPUT_BYTES,
-            }],
+            capabilities: vec![
+                WorkerRuntimeCapability {
+                    runtime: MANAGED_DSL_V1_RUNTIME_VERSION.into(),
+                    backend_id: MANAGED_DSL_V1_RUNTIME_VERSION.into(),
+                    semantics_manifest_sha256: MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.into(),
+                    max_usage_units: WORKER_CAPABILITY_MAX_V1_USAGE_UNITS,
+                    max_output_bytes: WORKER_CAPABILITY_MAX_OUTPUT_BYTES,
+                },
+                WorkerRuntimeCapability {
+                    runtime: hivemind_wasm_runtime::RUNTIME.into(),
+                    backend_id: hivemind_wasm_runtime::RUNTIME.into(),
+                    semantics_manifest_sha256: hivemind_wasm_runtime::semantics_digest().into(),
+                    max_usage_units: WORKER_CAPABILITY_MAX_V1_USAGE_UNITS,
+                    max_output_bytes: hivemind_wasm_runtime::MAX_OUTPUT_BYTES as u64,
+                },
+            ],
             ready: true,
             readiness_reason: String::new(),
         }
@@ -862,11 +919,16 @@ mod tests {
     }
 
     #[test]
-    fn new_public_capability_report_advertises_hcode_only() {
+    fn new_public_capability_report_advertises_hcode_and_wasm() {
         let report = WorkerCapabilityReport::public_managed_dsl();
 
         assert_eq!(report.validate_public_dynamic(), Ok(()));
-        assert_eq!(report.capabilities.len(), 1);
+        assert_eq!(report.capabilities.len(), 2);
+        assert_eq!(report.capabilities[1].runtime, "wasm-wasi-v1");
+        // A Nodepool from before WebAssembly tasks sees the list it always saw.
+        let (known, newer) = report.split_capabilities_json().unwrap();
+        assert!(known.contains("hcode") && !known.contains("wasm"));
+        assert!(newer.contains("wasm") && !newer.contains("hcode"));
         assert_eq!(report.capabilities[0].runtime, "hcode");
         assert_eq!(report.capabilities[0].backend_id, "hcode");
     }

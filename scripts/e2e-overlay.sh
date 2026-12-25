@@ -260,6 +260,46 @@ HC
     wait_for 180 "pipeline $pipeline" finished
     check "the last node used both results" 11 "$(json items.2.output_preview <"$DIR/cli/items.json")"
 
+    echo "== a compiled WebAssembly program, alone and in a pipeline"
+    # Counts the words of its input and fails on an empty one.
+    cat >"$DIR/cli/words.rs" <<'RS'
+use std::{collections::BTreeMap, io::Read};
+fn main() {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).unwrap();
+    let mut words = BTreeMap::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        *words.entry(word).or_insert(0) += 1;
+    }
+    if words.is_empty() {
+        eprintln!("nothing to count");
+        std::process::exit(3);
+    }
+    println!("{words:?}");
+}
+RS
+    rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols -o "$DIR/cli/words.wasm" "$DIR/cli/words.rs"
+    id=w$RANDOM
+    cli submit words.wasm "${LOGIN[@]}" --task-id "$id" --max-cpt 100000 --input '["to be or not to be"]'
+    wait_for 180 "task $id" task_done "$id"
+    check "the program counted the words" '{"be": 2, "not": 1, "or": 1, "to": 2}' "$(q "SELECT output FROM tasks WHERE task_id='$id'")"
+    check "its use was measured and paid" t \
+        "$(q "SELECT count(*) = 1 AND bool_and(state = 'settled' AND actual_usage_cpt > 0 AND charged_amount_cpt < 100000) FROM managed_consensus_usage_holds WHERE task_id='$id'")"
+    id=x$RANDOM
+    cli submit words.wasm "${LOGIN[@]}" --task-id "$id" --max-cpt 100000 --input '[]'
+    failed() { [ "$(q "SELECT status FROM tasks WHERE task_id='$id'")" = FAILED ]; }
+    wait_for 180 "task $id to fail" failed
+    q "SELECT status_message FROM tasks WHERE task_id='$id'"
+    pipeline=$(python3 -I -c 'import base64, json, sys
+program = base64.b64encode(open(sys.argv[1], "rb").read()).decode()
+print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
+    {"node_id": "a", "source": "return \"x y x\";", "max_cpt": 1000},
+    {"node_id": "count", "runtime": "wasm-wasi-v1", "source": program, "depends_on": ["a"], "max_cpt": 100000}]}))' "$DIR/cli/words.wasm" >"$DIR/cli/wasm-pipeline.json"
+        api POST /api/pipelines "$(token 0)" "$(cat "$DIR/cli/wasm-pipeline.json")" | json pipeline_id)
+    finished() { api GET "/api/jobs/$pipeline/items" "$(token 0)" >"$DIR/cli/items.json" && [ "$(json items.1.state <"$DIR/cli/items.json")" = completed ]; }
+    wait_for 180 "pipeline $pipeline" finished
+    json items.1.output_preview <"$DIR/cli/items.json"
+
     echo "== a pipeline node reads the tensor the node before it saved"
     pipeline=$(api POST /api/pipelines "$(token 0)" '{"name":"files","replica_count":3,"nodes":[
         {"node_id":"make","source":"save_tensor(\"weights\", tensor([1.5, 2.5, 4.0])); return 3;","max_cpt":1000},
@@ -272,12 +312,14 @@ HC
     echo "== the verifier Worker re-runs sampled tasks"
     # It never checks a task it helped compute, so submit until one was left to the others.
     verified() {
-        [ "$(q "SELECT count(*) > 0 FROM managed_spot_checks WHERE verdict='verified'")" = t ] && return
+        [ "$(q "SELECT count(DISTINCT t.runtime) FROM managed_spot_checks c JOIN tasks t USING (task_id)
+            WHERE c.verdict='verified' AND t.runtime IN ('hcode', 'wasm-wasi-v1')")" = 2 ] && return
+        api POST /api/pipelines "$(token 0)" "$(cat "$DIR/cli/wasm-pipeline.json")" >/dev/null
         api POST /api/pipelines "$(token 0)" '{"name":"more","replica_count":3,"nodes":[{"node_id":"a","source":"return 1 + 1;","max_cpt":1000}]}' >/dev/null
         sleep 8
         return 1
     }
-    wait_for 240 "a verified spot check" verified
+    wait_for 300 "a verified spot check of an hcode and a WebAssembly task" verified
     check "no spot check disagreed" 0 "$(q "SELECT count(*) FROM managed_spot_checks WHERE verdict='mismatch'")"
 }
 

@@ -321,7 +321,12 @@ pub(crate) fn validate_runtime_contract(body: &CreateTaskBody) -> Result<(), &'s
     let consensus_requested = body.managed_consensus_version.is_some()
         || body.managed_replica_count.is_some()
         || body.managed_quorum.is_some();
-    if consensus_requested && !matches!(runtime, "hcode" | "production_sandboxed_dsl") {
+    if consensus_requested
+        && !matches!(
+            runtime,
+            "hcode" | "production_sandboxed_dsl" | hivemind_wasm_runtime::RUNTIME
+        )
+    {
         return Err("managed consensus policy requires a managed DSL runtime");
     }
     if body
@@ -379,6 +384,35 @@ pub(crate) fn validate_runtime_contract(body: &CreateTaskBody) -> Result<(), &'s
             }
             if body.max_cpt.unwrap_or(0) <= 0 {
                 return Err("hcode budget must be positive");
+            }
+            Ok(())
+        }
+        hivemind_wasm_runtime::RUNTIME => {
+            use hivemind_wasm_runtime::ModuleError;
+            // The Master checks the whole program, so that a wrong build is refused before it costs anything.
+            hivemind_wasm_runtime::decode_module(body.task_source.as_deref().unwrap_or_default())
+                .and_then(|module| hivemind_wasm_runtime::check_module(&module))
+                .map_err(|error| match error {
+                    ModuleError::Encoding => "wasm-wasi-v1 task_source must be base64",
+                    ModuleError::TooLarge => "wasm-wasi-v1 programs may be at most 1 MiB",
+                    ModuleError::NotWasm | ModuleError::Invalid(_) => {
+                        "task_source is not a valid WebAssembly program"
+                    }
+                    ModuleError::Import(_) => {
+                        "the program uses functions tasks do not have; build it for wasm32-wasip1"
+                    }
+                    ModuleError::NoStart => {
+                        "the program has no _start function; build it as a command, not as a library"
+                    }
+                })?;
+            let input = body.torrent.as_deref().unwrap_or_default();
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                return Err("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if body.max_cpt.unwrap_or(0) <= 0 {
+                return Err("wasm-wasi-v1 budget must be positive");
             }
             Ok(())
         }

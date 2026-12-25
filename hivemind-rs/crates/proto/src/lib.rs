@@ -139,7 +139,7 @@ pub fn validate_managed_consensus_request(
     }
     if !matches!(
         request.runtime.as_str(),
-        "managed-function-v0" | "hcode" | "production_sandboxed_dsl"
+        "managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1"
     ) {
         return Err("managed consensus is only supported for managed DSL runtimes");
     }
@@ -1412,6 +1412,7 @@ mod tests {
             capability_report: Some(WorkerCapabilityReport {
                 protocol_version: 1,
                 capabilities_json: "{}".into(),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -1487,6 +1488,7 @@ mod tests {
                     capability_report: Some(WorkerCapabilityReport {
                         protocol_version: 1,
                         capabilities_json: "x".repeat(super::WORKER_SESSION_FRAME_MAX_BYTES),
+                        newer_capabilities_json: String::new(),
                         ready: false,
                         readiness_reason: String::new(),
                     }),

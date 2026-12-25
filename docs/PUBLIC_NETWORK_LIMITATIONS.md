@@ -65,9 +65,11 @@ independence. The trust model is defined in [AGENT.md](../AGENT.md).
 
 - New CPU managed work uses `hcode`, a closed Rust-owned interpreter
   with no file, network, import, subprocess, DLL, or arbitrary native API access.
-- `hivemind-wasm-runtime` provides a pure-Rust bounded WebAssembly / WASI-subset sandbox
-  enforcing fuel budgets, linear memory page caps, wall-clock timeouts, output byte caps,
-  and an explicit import allowlist (rejecting filesystem and network syscalls at load time).
+- `wasm-wasi-v1` runs programs compiled for `wasm32-wasip1` in the `wasmi` interpreter
+  (`hivemind-wasm-runtime`) with limits on work, memory and output. Programs get no files,
+  network, environment or threads, and a fixed clock and random source, so that independent
+  Workers agree on the result. It is an interpreter: expect it to be much slower than native
+  code. Every Worker that takes such a task must run the same interpreter version.
 - `managed-function-v0` is retained for historical reads. New v0 submissions are
   rejected and unfinished historical work is retired.
 - Default enforced consensus dispatches three Workers from distinct owners. It

@@ -479,7 +479,7 @@ choose(input);
 
 ### 7.3 型別、builtins 與語言限制
 
-CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed dict 和 `null`。CPU JSON input 的 numeric 欄位只接受可表示為 `i64` 的整數；共用 `Value` enum 的 `Float` 不用於此 runtime。
+CPU hcode 支援 signed `i64` integer、float、boolean、string、list、string-keyed dict、tensor 和 `null`。JSON input 的整數與小數都可使用。
 
 | 形式／builtin | 行為／限制 |
 | --- | --- |
@@ -491,7 +491,8 @@ CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed d
 | `// 註解` | CPU hcode；註解到行尾；字串內的 `//` 是文字 |
 | `for item in values { ... }` | 只迭代 list；沒有 range／dict／string iterator |
 | `and`／`or`／`not` | Boolean expressions；不是 JavaScript `&&`／`||` 語法 |
-| `+ - * /` 與比較 | Signed integer arithmetic；checked overflow，division by zero 失敗 |
+| `+ - * / %` 與比較 | 整數與 float；整數相除捨去小數，checked overflow，division by zero 失敗；混用時轉成 float |
+| `abs`／`min`／`max`／`sqrt`／`floor`／`ceil`／`round`／`exp`／`ln`／`pow`／`int`／`float` | CPU hcode；數值運算與轉換 |
 | `target[index]` | List／string 可用負 index 從尾端算，越界失敗；dict 用 string key |
 | `list_or_dict[index] = value;` | 可對 simple variable target 賦值；不能假定 arbitrary nested target 都可改 |
 | `len(value)` | String **UTF-8 byte length**、list item count、dict entry count |
@@ -510,10 +511,9 @@ CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed d
 
 以下不在 CPU hcode 語法／host capability surface：
 
-- `while`、`break`、`continue`、`%`、member-dot access。
-- Comment syntax：lexer 只略過 whitespace；範例不要加入 `//`、`#` 或 `/* ... */`。
+- Member-dot access（`input.a`）；請用 `get(input, "a")`。
+- `#` 與 `/* ... */` 註解；只支援 `//`。
 - Import、filesystem、network、environment variables、subprocess、eval、reflection、DLL／native API。
-- CPU math builtins `abs`、`min`、`max`、`sqrt`、`floor`、`ceil`、`round`、`exp`、`ln`、`pow`；相關 float-enabled 實作屬於另一個 explicit context，不能直接列成 CPU hcode API。
 - GPU kernels／task-provided executable。
 
 可核對的 tracked source example：[examples/managed-add.hdsl](../examples/managed-add.hdsl)：
@@ -584,6 +584,28 @@ Master 另有 `/api/pipelines`，由 Nodepool 依相依關係排程，送出後�
 
 任務的 safetensors 檔案預設點對點傳輸：`submit --p2p auto` 在可行時由 Master
 直接傳給 Worker，`required` 不可行就拒絕，`off` 則經 Nodepool 暫存。
+
+### 7.8 編譯好的 WebAssembly 程式（`wasm-wasi-v1`）
+
+任何能編譯成 `wasm32-wasip1` 的語言都可以寫任務。程式從標準輸入讀取 JSON，並把結果印到標準輸出：
+
+```bash
+rustup target add wasm32-wasip1
+rustc --target wasm32-wasip1 -O -C strip=symbols -o words.wasm words.rs
+hivemind-bin check words.wasm --input '["a b a"]'       # 在本機試跑，不收費
+hivemind-bin submit words.wasm --input '["a b a"]' --max-cpt 100000
+```
+
+Master UI 的提交表單可直接選擇 `.wasm` 檔。HTTP payload 的 `runtime` 寫 `wasm-wasi-v1`，
+`task_source` 放 base64 編碼的程式，其餘欄位與 hcode 相同；管線節點也可使用這個 runtime。
+
+- 任務在網路上失敗時只會顯示錯誤代碼（例如 `program_failed`），完整的錯誤文字請用 `check` 或 Master UI 的試跑查看。
+- 程式最大 1 MiB、記憶體 128 MiB、輸出 240 KiB，輸出必須是 UTF-8 文字。
+- 沒有檔案、網路、環境變數與執行緒。時鐘和亂數是固定的，每台 Worker 才會算出相同結果。
+- 結束碼不是 0 或程式中途出錯，任務就算失敗；試跑時會顯示標準錯誤輸出的最後 2 KB。
+- 每 100 個指令單位計 1 個用量，和 hcode 一樣依實際用量結算，並受 `max_cpt` 限制。
+- 任務結束 10 分鐘後，Nodepool 只留程式的 SHA-256，不留程式本身；被抽中重算的任務會等重算完。
+- Worker 要更新到支援的版本才會接這類任務。請先更新 Nodepool，再更新 Worker。
 
 Worker 可在本機 UI 切換 always／idle 分享。Windows 看最後輸入時間，
 Linux headless 看 CPU 使用率；不閒置時回報 BUSY 並在本機拒收新工作，既有任務繼續完成。

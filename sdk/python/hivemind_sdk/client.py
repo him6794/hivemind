@@ -7,6 +7,7 @@ printed by this module.
 
 from __future__ import annotations
 
+import base64
 import csv
 import json
 import os
@@ -14,7 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 TOKEN_ENV = "HIVEMIND_TOKEN"
 TERMINAL_JOB_STATES = ("completed", "cancelled")
@@ -479,25 +480,22 @@ class Client:
     def submit_wasm_task(
         self,
         task_id: str,
-        wasm_base64: str,
+        program: Union[bytes, str],
         *,
-        entrypoint: str = "_start",
         input_json: str = "{}",
-        max_fuel: int = 10_000_000,
-        max_memory_pages: int = 256,
         max_cpt: int = 50,
     ) -> Dict[str, Any]:
-        """Submits a bounded WASM/WASI general-compute task."""
+        """Submits a WebAssembly program built for wasm32-wasip1, as bytes or as base64 text.
+
+        The program reads `input_json` from standard input and prints its result. `max_cpt` bounds what it may use.
+        """
+        if not isinstance(program, str):
+            program = base64.b64encode(program).decode("ascii")
         body = {
             "task_id": task_id,
             "runtime": "wasm-wasi-v1",
-            "task_source": wasm_base64,
-            "torrent": json.dumps({
-                "entrypoint": entrypoint,
-                "input": input_json,
-                "max_fuel": max_fuel,
-                "max_memory_pages": max_memory_pages,
-            }),
+            "task_source": program,
+            "torrent": input_json,
             "max_cpt": max_cpt,
         }
         return self._request("POST", "/api/tasks", body)

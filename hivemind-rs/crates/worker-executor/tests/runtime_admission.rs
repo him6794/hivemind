@@ -180,12 +180,12 @@ fn retired_runtime_names_are_rejected_instead_of_aliased() {
 fn public_managed_dsl_capability_advertises_v1_without_v0() {
     let report = WorkerRuntimeAdmission::default().public_capability_report();
 
-    assert_eq!(report.capabilities.len(), 1);
-    assert_eq!(report.capabilities[0].runtime, "hcode");
-    assert!(report
+    let runtimes: Vec<_> = report
         .capabilities
         .iter()
-        .all(|capability| capability.runtime != "managed-function-v0"));
+        .map(|capability| capability.runtime.as_str())
+        .collect();
+    assert_eq!(runtimes, ["hcode", "wasm-wasi-v1"]);
 }
 
 #[test]

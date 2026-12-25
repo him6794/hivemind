@@ -1014,7 +1014,8 @@ fn classify_managed_v1_replica_evidence(
             || result.output_bytes != result.output.len() as u64
             || replica.output_bytes != i64::try_from(result.output_bytes).ok()
             || replica.result_digest.as_deref() != Some(result_digest.as_str())
-            || result.runtime != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+            || !hivemind_models::is_usage_settled(Some(&result.runtime))
+            || Some(result.runtime.as_str()) != task.runtime.as_deref().map(str::trim)
             || result.backend_id != expected_backend
             || result.semantics_manifest_sha256 != expected_semantics
             || result.source_sha256 != expected_source_digest
@@ -1262,9 +1263,7 @@ async fn settle_managed_v1_hold_without_certificate(
     let Some(task) = task else {
         return Ok(false);
     };
-    if task.runtime.as_deref().map(str::trim)
-        != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-    {
+    if !hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         return Ok(false);
     }
     let attempt = sqlx::query_as::<_, ManagedConsensusAttempt>(
@@ -1391,8 +1390,8 @@ async fn settle_managed_v1_hold_without_certificate(
 }
 
 fn managed_consensus_backend_id(task_runtime: Option<&str>, backend_id: Option<&str>) -> String {
-    if task_runtime.map(str::trim) == Some("hcode") {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task_runtime) {
+        return identity.0.to_owned();
     }
     backend_id
         .filter(|backend_id| !backend_id.trim().is_empty())
@@ -1412,8 +1411,8 @@ fn managed_consensus_semantics_digest(
     task_runtime: Option<&str>,
     semantics_digest: Option<&str>,
 ) -> String {
-    if task_runtime.map(str::trim) == Some("hcode") {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_SEMANTICS_DIGEST.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task_runtime) {
+        return identity.1.to_owned();
     }
     semantics_digest
         .filter(|digest| !digest.trim().is_empty())
@@ -1549,7 +1548,7 @@ impl TaskRepository {
         };
         if !matches!(
             runtime.as_deref().map(str::trim),
-            Some("hcode") | Some("production_sandboxed_dsl")
+            Some("hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             anyhow::bail!("managed consensus policy requires an active managed DSL runtime");
         }
@@ -1865,9 +1864,7 @@ impl TaskRepository {
         if certificate.binding.task_id != task_id {
             anyhow::bail!("managed consensus certificate task binding is invalid");
         }
-        let marked = if certificate.binding.runtime
-            == general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
-        {
+        let marked = if hivemind_models::is_usage_settled(Some(&certificate.binding.runtime)) {
             self.complete_managed_consensus_v1(certificate, output, false, true, Some(attempt_id))
                 .await?
         } else {
@@ -2156,9 +2153,7 @@ impl TaskRepository {
             }
             if attempt_state == "quorum_stop_pending" && try_quorum_certificate {
                 tx.commit().await?;
-                if runtime.as_deref()
-                    == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-                {
+                if hivemind_models::is_usage_settled(runtime.as_deref()) {
                     if let Some((certificate, output)) = self
                         .load_managed_consensus_pending_certificate(task_id, attempt_id)
                         .await?
@@ -2199,8 +2194,7 @@ impl TaskRepository {
                 "cancelled"
             } else if attempt_state == "quorum_stop_pending"
                 && task_status == "COMPLETED"
-                && runtime.as_deref()
-                    != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
+                && !hivemind_models::is_usage_settled(runtime.as_deref())
             {
                 "quorum_reached"
             } else if attempt_state == "quorum_stop_pending" {
@@ -2342,7 +2336,7 @@ impl TaskRepository {
              WHERE h.attempt_id = $1 AND h.state = 'held'
                AND h.replica_count = a.replica_count AND a.mode = 'enforce'
                AND a.state IN ('dispatching', 'running')
-               AND t.runtime = 'hcode'
+               AND t.runtime IN ('hcode', 'wasm-wasi-v1')
                AND t.managed_consensus_attempt_id = a.id
                AND t.status IN ('ASSIGNED', 'RUNNING')",
         )
@@ -2379,9 +2373,8 @@ impl TaskRepository {
             .map_err(|error| anyhow::anyhow!("invalid managed consensus policy: {error}"))?;
         // Enforce-mode hcode dispatches a quorum up front and adds replicas on demand.
         // Every other managed attempt dispatches its full replica set.
-        let lazy_v1 = mode == "enforce"
-            && task.runtime.as_deref().map(str::trim)
-                == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let lazy_v1 =
+            mode == "enforce" && hivemind_models::is_usage_settled(task.runtime.as_deref());
         let minimum = if lazy_v1 {
             usize::from(policy.required_quorum)
         } else {
@@ -2397,7 +2390,7 @@ impl TaskRepository {
         }
         if !matches!(
             task.runtime.as_deref().map(str::trim),
-            Some("hcode") | Some("production_sandboxed_dsl")
+            Some("hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             anyhow::bail!("managed consensus requires an active managed DSL runtime");
         }
@@ -2451,8 +2444,7 @@ impl TaskRepository {
             tx.commit().await?;
             return Ok(None);
         }
-        let managed_v1_task = persisted_runtime.as_deref().map(str::trim)
-            == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let managed_v1_task = hivemind_models::is_usage_settled(persisted_runtime.as_deref());
         if task.owner != persisted_owner
             || task.max_cpt != persisted_max_cpt
             || task.runtime != persisted_runtime
@@ -2462,7 +2454,7 @@ impl TaskRepository {
         let managed_v1_enforce = managed_v1_task && mode == "enforce";
         let v1_hold = if managed_v1_enforce {
             if persisted_max_cpt <= 0 {
-                anyhow::bail!("hcode requires a positive max_cpt");
+                anyhow::bail!("the task requires a positive max_cpt");
             }
             let prior_enforce_attempt_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
@@ -2710,8 +2702,7 @@ impl TaskRepository {
             return Ok(None);
         };
         if !matches!(status.as_str(), "ASSIGNED" | "RUNNING")
-            || runtime.as_deref().map(str::trim)
-                != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
+            || !hivemind_models::is_usage_settled(runtime.as_deref())
             || current_attempt_id != Some(attempt_id)
         {
             tx.commit().await?;
@@ -2921,7 +2912,7 @@ impl TaskRepository {
             anyhow::bail!("managed consensus observation belongs to a stale task attempt");
         }
         let expected_runtime = task_runtime.as_deref().unwrap_or_default();
-        if expected_runtime == "hcode" {
+        if hivemind_models::is_usage_settled(Some(expected_runtime)) {
             if result.runtime != expected_runtime {
                 anyhow::bail!("managed consensus result runtime does not match the task");
             }
@@ -3266,8 +3257,7 @@ impl TaskRepository {
             tx.commit().await?;
             return Ok(None);
         };
-        let managed_v1_retry_disabled = task_runtime.as_deref().map(str::trim)
-            == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let managed_v1_retry_disabled = hivemind_models::is_usage_settled(task_runtime.as_deref());
         let effective_retry_limit = if managed_v1_retry_disabled {
             0
         } else {
@@ -3754,10 +3744,8 @@ impl TaskRepository {
                 "managed v1 consensus settlement replay does not match the terminal task"
             );
         }
-        if task.runtime.as_deref().map(str::trim)
-            != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-        {
-            anyhow::bail!("managed v1 settlement requires a hcode task");
+        if !hivemind_models::is_usage_settled(task.runtime.as_deref()) {
+            anyhow::bail!("managed v1 settlement requires a task settled by usage");
         }
         let attempt = sqlx::query_as::<_, ManagedConsensusAttempt>(
             "SELECT id, task_id, execution_id, round_id, request_digest,
@@ -3824,8 +3812,7 @@ impl TaskRepository {
                 .as_bytes(),
         );
         if certificate.binding.idempotency_key != expected_idempotency_key
-            || certificate.binding.runtime
-                != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+            || Some(certificate.binding.runtime.as_str()) != task.runtime.as_deref().map(str::trim)
             || certificate.binding.backend_id
                 != managed_consensus_backend_id(
                     task.runtime.as_deref(),
@@ -3985,7 +3972,7 @@ impl TaskRepository {
                     || replica.output_bytes != i64::try_from(result.output_bytes).ok()
                     || replica.result_digest.as_deref() != Some(result_digest.as_str())
                     || result.result_digest != output_digest
-                    || result.runtime != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+                    || result.runtime != certificate.binding.runtime
                     || result.backend_id != certificate.binding.backend_id
                     || result.semantics_manifest_sha256 != certificate.binding.semantics_digest
                     || result.source_sha256 != certificate.binding.source_digest
@@ -4420,7 +4407,7 @@ impl TaskRepository {
                 "managed consensus certificate protocol, digest, or output binding is invalid"
             );
         }
-        if certificate.binding.runtime == general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION {
+        if hivemind_models::is_usage_settled(Some(&certificate.binding.runtime)) {
             if !stops_confirmed {
                 anyhow::bail!("managed v1 cannot settle before all Worker stops are confirmed");
             }
@@ -5014,6 +5001,24 @@ impl TaskRepository {
                 anyhow::bail!(
                     "managed GPU tasks cannot carry managed DSL or legacy receipt fields"
                 );
+            }
+        }
+        if runtime == Some(hivemind_wasm_runtime::RUNTIME) {
+            let source = task.task_source.as_deref().unwrap_or_default();
+            hivemind_wasm_runtime::decode_module(source)?;
+            let input = task.torrent_source.as_deref().unwrap_or_default();
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                anyhow::bail!("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if task.max_cpt <= 0
+                || task.general_compute_manifest_json.is_some()
+                || task.managed_gpu_manifest_json.is_some()
+                || task.managed_dsl_backend_id.is_some()
+                || task.managed_dsl_semantics_manifest_sha256.is_some()
+            {
+                anyhow::bail!("wasm-wasi-v1 needs a budget and takes no manifest");
             }
         }
         if runtime == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION) {
@@ -6188,7 +6193,7 @@ impl TaskRepository {
     /// A general-compute manifest can carry files inline, so those leave it at the same time. That waits ten
     /// minutes after the task ended, because a Worker repeating its last result is matched by the manifest.
     pub async fn purge_staged_inputs(&self) -> Result<u64> {
-        let mut removed = self.strip_inline_manifests().await?;
+        let mut removed = self.strip_inline_manifests().await? + self.strip_programs().await?;
         for table in [
             "general_compute_artifact_chunks",
             "general_compute_artifact_sources",
@@ -6262,6 +6267,43 @@ impl TaskRepository {
             .rows_affected();
             tx.commit().await?;
         }
+    }
+
+    /// Replaces the compiled programs of ended tasks by their digests. The program is a file, unlike the source of an
+    /// `hcode` task, and nothing runs it again once its replicas have stopped and its spot check is over.
+    async fn strip_programs(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let digest = "'sha256:' || encode(sha256(convert_to(PROGRAM, 'UTF8')), 'hex')";
+        let tasks = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "UPDATE tasks t SET task_source = {}
+             WHERE t.runtime = 'wasm-wasi-v1' AND t.task_source NOT LIKE 'sha256:%'
+               AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+               AND COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+               AND NOT EXISTS (SELECT 1 FROM managed_consensus_attempts a
+                               WHERE a.task_id = t.task_id AND a.completed_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s
+                               WHERE s.task_id = t.task_id AND s.sampled AND s.verdict IS NULL
+                                 AND s.created_at > NOW() - INTERVAL '7 days')
+             RETURNING t.task_id",
+            digest.replace("PROGRAM", "t.task_source")
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        // A pipeline recognises its task by the program, so both change together. A step that never ran has no task.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE job_items i SET node_source = {}
+             WHERE i.node_runtime = 'wasm-wasi-v1' AND i.node_source NOT LIKE 'sha256:%'
+               AND (i.task_id = ANY($1)
+                    OR (NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = i.task_id)
+                        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = i.job_id
+                                    AND j.state NOT IN ('running', 'cancelling'))))",
+            digest.replace("PROGRAM", "i.node_source")
+        )))
+        .bind(&tasks)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(tasks.len() as u64)
     }
 
     pub async fn find_by_task_id(&self, task_id: &str) -> Result<Option<Task>> {
@@ -8496,7 +8538,7 @@ impl TaskRepository {
                 .await?;
         let managed_runtime = matches!(
             runtime.as_deref().map(str::trim),
-            Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+            Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         );
         let consensus_required: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -18872,6 +18914,140 @@ mod tests {
                 .unwrap();
         assert_eq!(sources, 0);
         assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wasm_attempt_gives_each_worker_its_share_of_the_held_budget() {
+        let Some((p, fixture)) = pool("wasm_allowance").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        let mut workers = Vec::new();
+        for index in 0..4 {
+            let user = format!("wasm-user-{index}");
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 1000)",
+            )
+            .bind(&user)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+            if index > 0 {
+                let id = format!("wasm-worker-{index}");
+                insert_worker(&repo.pool, &id, &user).await;
+                let mut worker = make_worker_node(&id, &format!("10.0.7.{index}"));
+                worker.username = user;
+                workers.push(worker);
+            }
+        }
+        let mut task = make_task("wasm-allowance", "wasm-user-0");
+        task.runtime = Some(hivemind_wasm_runtime::RUNTIME.into());
+        task.task_source = Some("AGFzbQEAAAA=".into());
+        task.torrent_source = Some("{}".into());
+        task.deterministic = true;
+        task.max_cpt = 330;
+        let task = repo.create(&task).await.unwrap();
+        let (attempt, _) = repo
+            .create_managed_consensus_attempt(&task, &workers, 3, 2, 120, "enforce")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            repo.managed_v1_replica_allowance_for_attempt(attempt.id)
+                .await
+                .unwrap(),
+            100
+        );
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_wasm_task_keeps_the_digest_of_its_program_only() {
+        const PROGRAM: &str = "AGFzbQEAAAA=";
+        let Some((p, fixture)) = pool("wasm_strip").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ('wasm-owner', 'hash', 1000)")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let task = |id: &str, source: &str| {
+            let mut task = make_task(id, "wasm-owner");
+            task.runtime = Some(hivemind_wasm_runtime::RUNTIME.into());
+            task.task_source = Some(source.into());
+            task.torrent_source = Some("[1]".into());
+            task.max_cpt = 100;
+            task
+        };
+        assert!(repo.create(&task("text", "return 1;")).await.is_err());
+        let mut bad_input = task("input", PROGRAM);
+        bad_input.torrent_source = Some("not json".into());
+        assert!(repo.create(&bad_input).await.is_err());
+        for id in ["ended", "running", "sampled"] {
+            repo.create(&task(id, PROGRAM)).await.unwrap();
+        }
+        // The step after it never ran, so it has a program and no task.
+        sqlx::query(
+            "WITH j AS (INSERT INTO jobs (owner, name, source, state, item_count, per_item_max_cpt,
+                                          replica_count, job_max_cpt)
+                        VALUES ('wasm-owner', 'n', '', 'failed', 2, 1, 3, 2) RETURNING id)
+             INSERT INTO job_items (job_id, item_index, task_id, input_json, state, node_runtime, node_source)
+             SELECT id, item, task, 'null', 'failed', 'wasm-wasi-v1', $1
+             FROM j, (VALUES (0, 'ended'), (1, 'never-made')) AS items (item, task)",
+        )
+        .bind(PROGRAM)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO managed_spot_checks (task_id, sampled) VALUES ('sampled', TRUE)")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() - INTERVAL '11 minutes'
+             WHERE task_id <> 'running'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let source = |id: &'static str| {
+            let repo = &repo;
+            async move {
+                let task = repo.find_by_task_id(id).await.unwrap().unwrap();
+                task.task_source.unwrap()
+            }
+        };
+
+        let digest = format!(
+            "sha256:{}",
+            hivemind_managed_consensus::digest_hex(PROGRAM.as_bytes())
+                .trim_start_matches("sha256:")
+        );
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(source("ended").await, digest);
+        assert_eq!(source("running").await, PROGRAM);
+        assert_eq!(source("sampled").await, PROGRAM, "its check still needs it");
+        let steps: Vec<String> =
+            sqlx::query_scalar("SELECT node_source FROM job_items ORDER BY item_index")
+                .fetch_all(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(steps, [digest.clone(), digest.clone()]);
+
+        sqlx::query("UPDATE managed_spot_checks SET verdict = 'verified', checked_at = NOW()")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(source("sampled").await, digest);
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(
+            source("ended").await,
+            digest,
+            "a digest is not hashed again"
+        );
         fixture.cleanup().await.unwrap();
     }
 

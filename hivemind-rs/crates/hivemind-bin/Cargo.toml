@@ -82,6 +82,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 hivemind-models = { path = "../models" }
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 hivemind-common = { path = "../common" }
 hivemind-proto = { path = "../proto" }

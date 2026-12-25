@@ -39,7 +39,7 @@ hivemind-auth = { path = "../auth" }
 hivemind-output-storage = { path = "../output-storage" }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
-
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

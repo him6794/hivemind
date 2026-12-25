@@ -480,6 +480,76 @@ fn execute_managed_function_task_with_artifacts(
     })
 }
 
+fn execute_wasm_task(
+    task: &Task,
+    start: Instant,
+    cancelled: &AtomicBool,
+) -> Result<super::TaskResult> {
+    use hivemind_wasm_runtime as wasm;
+    let budget = u64::try_from(task.max_cpt).unwrap_or(0);
+    let input = task.torrent_source.as_deref().unwrap_or("null");
+    let receipt = |usage_units, output_bytes| ExecutionReceipt {
+        executed_ops: usage_units,
+        usage_units,
+        output_bytes,
+        ..ExecutionReceipt::default()
+    };
+    let metadata = ManagedReceiptMetadata {
+        runtime: wasm::RUNTIME,
+        execution_mode: None,
+        backend_id: Some(wasm::RUNTIME),
+        semantics_digest: Some(wasm::semantics_digest()),
+    };
+    let ran = wasm::decode_module(task.task_source.as_deref().unwrap_or_default())
+        .map_err(|error| wasm::Failed {
+            code: "invalid_program",
+            message: error.to_string(),
+            usage_units: 0,
+        })
+        .and_then(|module| wasm::run(&module, input, budget, cancelled));
+    let finished = match ran {
+        Ok(finished) => finished,
+        Err(failed) => {
+            let message = match failed.code {
+                "cancelled" => "Task execution stopped".to_owned(),
+                _ => failed.message,
+            };
+            return failed_managed_task_result(
+                task,
+                start,
+                failed.code,
+                message,
+                Some(&receipt(failed.usage_units, 0)),
+                metadata,
+            );
+        }
+    };
+    let output_bytes = finished.output.len();
+    Ok(super::TaskResult {
+        saved_outputs: Vec::new(),
+        task_id: task.task_id.clone(),
+        success: true,
+        managed_receipt_json: Some(managed_receipt_json(
+            &receipt(finished.usage_units, output_bytes),
+            "completed",
+            output_bytes,
+            None,
+            None,
+            metadata,
+        )),
+        output: Some(finished.output),
+        error: None,
+        exit_code: 0,
+        cpu_time_ms: None,
+        wall_time_ms: Some(start.elapsed().as_millis() as i64),
+        peak_memory_mb: None,
+        managed_executed_ops: checked_managed_i64(finished.usage_units, "usage units")?,
+        managed_output_bytes: output_bytes as i64,
+        general_compute_result_json: None,
+        managed_gpu_result_json: None,
+    })
+}
+
 fn execute_managed_dsl_task(
     task: &Task,
     start: Instant,
@@ -760,6 +830,22 @@ pub(crate) async fn run_task_with_cancel_and_backends_and_trusted_registration_a
         let execution_cancelled = cancelled.clone();
         let mut execution = tokio::task::spawn_blocking(move || {
             execute_managed_dsl_task(&task, start, &execution_cancelled, &registry)
+        });
+        return tokio::select! {
+            result = &mut execution => result.map_err(anyhow::Error::from)?,
+            _ = wait_for_cancellation(&mut cancel_rx) => {
+                cancelled.store(true, Ordering::Release);
+                execution.await.map_err(anyhow::Error::from)?
+            }
+        };
+    }
+
+    if task.runtime.as_deref() == Some(hivemind_wasm_runtime::RUNTIME) {
+        let task = task.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let execution_cancelled = cancelled.clone();
+        let mut execution = tokio::task::spawn_blocking(move || {
+            execute_wasm_task(&task, start, &execution_cancelled)
         });
         return tokio::select! {
             result = &mut execution => result.map_err(anyhow::Error::from)?,

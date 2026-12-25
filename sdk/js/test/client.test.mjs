@@ -100,7 +100,7 @@ test('HivemindClient handles OpenAI chat, SSE streaming, WASM tasks, and DAG pip
     const wasm = await client.submitWasmTask({
       taskId: 'wasm-1',
       wasmBase64: 'AGFzbQEAAAA=',
-      maxFuel: 50000,
+      inputJson: '[1]',
     });
     assert.equal(wasm.task_id, 'wasm-1');
 

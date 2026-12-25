@@ -560,7 +560,7 @@ const ITEM_TASK_IS_WORK: &str = "t.owner = j.owner
      AND NOT t.side_effects
      AND t.managed_dsl_backend_id IS NOT DISTINCT FROM i.node_dsl_backend
      AND t.managed_dsl_semantics_manifest_sha256 IS NOT DISTINCT FROM i.node_dsl_semantics
-     AND CASE WHEN COALESCE(i.node_runtime, 'hcode') IN ('hcode', 'production_sandboxed_dsl') THEN
+     AND CASE WHEN COALESCE(i.node_runtime, 'hcode') IN ('hcode', 'production_sandboxed_dsl', 'wasm-wasi-v1') THEN
              t.task_source = COALESCE(i.node_source,
                  CASE WHEN j.reduce_source IS NOT NULL AND i.item_index = j.item_count - 1
                       THEN j.reduce_source ELSE j.source END)

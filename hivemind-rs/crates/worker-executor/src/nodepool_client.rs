@@ -428,11 +428,13 @@ pub async fn resolve_nodepool_token(
 pub fn capability_report_to_proto(
     report: &ModelWorkerCapabilityReport,
 ) -> anyhow::Result<ProtoWorkerCapabilityReport> {
+    let (capabilities_json, newer_capabilities_json) = report
+        .split_capabilities_json()
+        .map_err(|error| anyhow::anyhow!(error))?;
     Ok(ProtoWorkerCapabilityReport {
         protocol_version: report.protocol_version,
-        capabilities_json: report
-            .capabilities_json()
-            .map_err(|error| anyhow::anyhow!(error))?,
+        capabilities_json,
+        newer_capabilities_json,
         ready: report.ready,
         readiness_reason: report.readiness_reason.clone(),
     })

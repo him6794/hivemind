@@ -5,9 +5,6 @@ use general_compute_runtime::managed_gpu::{
     ManagedGpuCapability, ManagedGpuRequest, ManagedGpuResult, ManagedGpuStatus,
     MANAGED_GPU_RUNTIME_VERSION,
 };
-use general_compute_runtime::{
-    MANAGED_DSL_V1_RUNTIME_VERSION, MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
-};
 use hivemind_auth::worker_execution::{WorkerExecutionIdentity, WorkerExecutionSigner};
 use hivemind_client_core::{SessionError, SessionTask, SharedSessionRegistry};
 use hivemind_config::{ManagedConsensusConfig, ManagedConsensusRolloutMode};
@@ -180,7 +177,7 @@ fn eligible_managed_consensus_workers(workers: &[WorkerNode]) -> Vec<WorkerNode>
 
 fn managed_consensus_selection_task(task: &Task, replica_count: u16) -> Result<Task> {
     let mut selection_task = task.clone();
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         selection_task.max_cpt = managed_v1_total_budget_hold(task.max_cpt, replica_count)?.0;
     }
     Ok(selection_task)
@@ -1562,7 +1559,7 @@ fn build_execute_task_request_with_credentials(task: &Task, token: String) -> Ex
         token,
         managed_budget_units: if matches!(
             runtime,
-            Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+            Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             task.max_cpt.max(0)
         } else {
@@ -1760,7 +1757,7 @@ fn managed_gpu_manifest_is_valid(manifest: &[u8]) -> bool {
 /// negative task limit is treated as zero so it can only fail closed, never
 /// grant an unbounded retry budget.
 fn effective_retry_limit(task: &Task, dispatcher_limit: i32) -> i32 {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         // There is no funded platform account for retries. Never create a
         // second owner-paid managed-function attempt after a no-quorum result.
         return 0;
@@ -2048,7 +2045,7 @@ fn worker_session_execution_token_with_lifetime(
 fn is_managed_runtime(runtime: Option<&str>) -> bool {
     matches!(
         runtime,
-        Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+        Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
     )
 }
 
@@ -2761,7 +2758,7 @@ fn initial_replica_count(
     quorum: u16,
     initial_replicas: Option<u16>,
 ) -> u16 {
-    if mode == "enforce" && runtime.map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if mode == "enforce" && hivemind_models::is_usage_settled(runtime) {
         initial_replicas
             .unwrap_or(replica_count)
             .max(quorum)
@@ -3412,7 +3409,7 @@ async fn execute_managed_consensus_replica(
         .max_encoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES)
         .max_decoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES);
     let mut request = build_execute_task_request_with_credentials(&task, token);
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         // Enforce-mode Workers receive the persisted escrow allowance. Observe
         // mode creates no hold, but still uses an equal share of the task cap.
         request.managed_budget_units = if execution_options.enforce {
@@ -3618,8 +3615,8 @@ async fn stop_and_record_managed_consensus_replica(
 }
 
 fn managed_consensus_backend_id(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.0.to_owned();
     }
     task.managed_dsl_backend_id
         .as_deref()
@@ -3637,8 +3634,8 @@ fn managed_consensus_backend_id(task: &Task) -> String {
 }
 
 fn managed_consensus_semantics_digest(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.1.to_owned();
     }
     task.managed_dsl_semantics_manifest_sha256
         .as_deref()
@@ -4951,6 +4948,7 @@ mod tests {
     use super::*;
     use crate::task_repository::MANAGED_CONSENSUS_POLICY_PENDING_MESSAGE;
     use chrono::Utc;
+    use general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION;
 
     #[test]
     fn no_quorum_reason_names_a_failure_only_when_every_answer_shares_one_plain_code() {
