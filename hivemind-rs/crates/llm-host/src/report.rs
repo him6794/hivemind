@@ -10,14 +10,24 @@ use hivemind_model_catalog::DeviceClass;
 use hivemind_proto::llm_inference_service_client::LlmInferenceServiceClient;
 use hivemind_proto::ReportWorkerModelStatusRequest;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// How often a Worker re-reports its models. Nodepool stops routing to a model whose status is older than
 /// 90 seconds.
 pub const STATUS_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How often a Worker looks for a change worth reporting at once.
+const CHANGE_POLL: Duration = Duration::from_secs(2);
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a report is due: the interval has passed, or what was last reported is no longer so.
+fn report_due<T: PartialEq>(last: Option<&(Instant, T)>, now: Instant, state: &T) -> bool {
+    last.is_none_or(|(at, reported)| {
+        now.duration_since(*at) >= STATUS_REPORT_INTERVAL || reported != state
+    })
+}
 
 /// Reports every hosted model as `loaded` until the returned sender is set to `true` or dropped.
 ///
@@ -32,16 +42,23 @@ pub fn spawn_status_reporter(
 ) -> watch::Sender<bool> {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(STATUS_REPORT_INTERVAL);
+        let mut ticker = tokio::time::interval(CHANGE_POLL);
+        let mut last = None;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
                     if let Some((token, worker_id)) = identity() {
+                        let public = accepts_public();
+                        let state = (worker_id.clone(), host.model_ids(), public);
+                        if !report_due(last.as_ref(), Instant::now(), &state) {
+                            continue;
+                        }
+                        last = Some((Instant::now(), state));
                         let addr = nodepool_addr
                             .lock()
                             .map(|addr| addr.clone())
                             .unwrap_or_default();
-                        if let Err(error) = report_once(&host, &addr, &token, &worker_id, accepts_public()).await {
+                        if let Err(error) = report_once(&host, &addr, &token, &worker_id, public).await {
                             tracing::warn!(%error, "could not report hosted models to Nodepool");
                         }
                     }
@@ -130,6 +147,20 @@ pub(crate) fn nodepool_url(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_reported_at_once_and_an_unchanged_state_only_each_interval() {
+        let start = Instant::now();
+        let last = (start, "a");
+        assert!(report_due(None, start, &"a"));
+        assert!(!report_due(Some(&last), start + CHANGE_POLL, &"a"));
+        assert!(report_due(Some(&last), start + CHANGE_POLL, &"b"));
+        assert!(report_due(
+            Some(&last),
+            start + STATUS_REPORT_INTERVAL,
+            &"a"
+        ));
+    }
 
     #[test]
     fn nodepool_addresses_become_urls_once() {

@@ -284,6 +284,7 @@ pub struct Offer {
     advertise: SeedAddress,
     upload_limit: Mutex<Option<u64>>,
     held: Mutex<BTreeMap<[u8; 20], Held>>,
+    added: tokio::sync::Notify,
 }
 
 impl Offer {
@@ -295,6 +296,7 @@ impl Offer {
             advertise,
             upload_limit: Mutex::new(upload_limit),
             held: Mutex::new(BTreeMap::new()),
+            added: tokio::sync::Notify::new(),
         }
     }
 
@@ -330,6 +332,7 @@ impl Offer {
                     file,
                 },
             );
+        self.added.notify_one();
         Ok(())
     }
 
@@ -393,13 +396,17 @@ fn seed_for(
     )
 }
 
-/// Announces every file the offer holds now, and again every `ANNOUNCE_INTERVAL`, until the task is aborted.
+/// Announces every file the offer holds now, again every `ANNOUNCE_INTERVAL`, and at once when a file is added: a model
+/// takes requests only after its announce. Runs until the task is aborted.
 /// A failed announce is logged and tried again next round.
 pub fn spawn_announcer(client: Arc<SwarmClient>, offer: Arc<Offer>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(ANNOUNCE_INTERVAL);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = offer.added.notified() => {}
+            }
             // The address is known soon after sign-in; waiting a whole interval for it would hide the files.
             let address = loop {
                 match offer.advertise() {
