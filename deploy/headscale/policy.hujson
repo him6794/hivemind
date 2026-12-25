@@ -1,0 +1,17 @@
+// Overlay access rules. Headscale allows everything when no policy is loaded, so load this one.
+// Anything not listed here is refused.
+{
+  "tagOwners": {
+    "tag:hm-nodepool": ["nodepool@"],
+    "tag:hm-client": ["nodepool@"],
+  },
+  "acls": [
+    // Masters and Workers reach the Nodepool gRPC port and nothing else on that host.
+    { "action": "accept", "src": ["tag:hm-client"], "dst": ["tag:hm-nodepool:50051"] },
+    // Nodepool dispatches to Workers (50053) and checks owner-hosted files (50054).
+    { "action": "accept", "src": ["tag:hm-nodepool"], "dst": ["tag:hm-client:50053,50054"] },
+    // Between clients: Worker execution (50053), artifact peer (50054), layers of a shared model (50055),
+    // model seeding (18450).
+    { "action": "accept", "src": ["tag:hm-client"], "dst": ["tag:hm-client:50053,50054,50055,18450"] },
+  ],
+}

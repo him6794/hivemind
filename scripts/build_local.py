@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -22,6 +23,12 @@ def run(command: list[str], cwd: Path, env: dict[str, str]) -> None:
 
 def build_backend(repo_root: Path, env: dict[str, str], release: bool) -> None:
     cargo_dir = repo_root / "hivemind-rs"
+    # Linux and macOS Masters and Workers link the overlay client, which is built once from source.
+    system = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
+    machine = platform.machine().replace("arm64", "aarch64")
+    archive = repo_root / "vendor" / "libtailscale" / f"{system}-{machine}" / "libtailscale.a"
+    if system and not archive.is_file():
+        run(["bash", str(repo_root / "scripts" / "fetch_libtailscale_unix.sh")], repo_root, env)
     cargo = ["cargo", "build", "--workspace"]
     if release:
         cargo.append("--release")

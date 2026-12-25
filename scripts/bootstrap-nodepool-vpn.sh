@@ -72,7 +72,7 @@ if [ -z "$existing_key" ]; then
   echo "Creating reusable nodepool pre-auth key..."
   raw_key=$("${compose_with_placeholder[@]}" exec -T headscale \
     /ko-app/headscale --config /etc/headscale/config.yaml --output json \
-    preauthkeys create --user nodepool --reusable --expiration 8760h)
+    preauthkeys create --user nodepool --reusable --expiration 8760h --tags tag:hm-nodepool)
   nodepool_key=$(printf '%s' "$raw_key" | sed -nE 's/.*"key"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
   [ -n "$nodepool_key" ] || die "could not parse pre-auth key output: $raw_key"
   set_env NODEPOOL_VPN_AUTHKEY "$nodepool_key"

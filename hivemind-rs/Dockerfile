@@ -3,8 +3,23 @@ FROM rust:1.96-bookworm AS builder
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends protobuf-compiler pkg-config ca-certificates \
+    && apt-get install -y --no-install-recommends protobuf-compiler pkg-config ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
+
+ARG HIVEMIND_FEATURES=master,nodepool,worker,website,cli
+
+# Masters and Workers carry the overlay client, built from pinned libtailscale source. Other roles skip it.
+COPY scripts ./scripts
+RUN case ",${HIVEMIND_FEATURES}," in *,master,*|*,worker,*) ;; *) exit 0 ;; esac \
+    && case "$(uname -m)" in \
+         x86_64) arch=amd64 sum=9e9b755d63b36acf30c12a9a3fc379243714c1c6d3dd72861da637f336ebb35b ;; \
+         aarch64) arch=arm64 sum=b00b694903d126c588c378e72d3545549935d3982635ba3f7a964c9fa23fe3b9 ;; \
+         *) echo "no overlay client for $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSLo /tmp/go.tar.gz "https://go.dev/dl/go1.25.5.linux-${arch}.tar.gz" \
+    && echo "${sum}  /tmp/go.tar.gz" | sha256sum -c - \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz \
+    && PATH="/usr/local/go/bin:${PATH}" bash scripts/fetch_libtailscale_unix.sh
 
 COPY proto ./proto
 COPY hivemind-rs ./hivemind-rs
@@ -14,7 +29,6 @@ COPY executor-rs/crates/general-compute-runtime ./executor-rs/crates/general-com
 
 WORKDIR /app/hivemind-rs
 ARG HIVEMIND_BIN=hivemind-bin
-ARG HIVEMIND_FEATURES=master,nodepool,worker,website,cli
 ARG CARGO_BUILD_JOBS=2
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
