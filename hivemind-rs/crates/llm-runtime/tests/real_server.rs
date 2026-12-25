@@ -32,8 +32,22 @@ async fn a_real_server_gives_stable_greedy_output_and_exact_counts() {
         eprintln!("the sandbox was not tried: {error}");
         return;
     }
+    let before = engines();
     let sandboxed = greedy_twice(&config, IsolationPolicy::Required).await;
+    assert_eq!(engines(), before, "no engine outlives its server");
     assert_eq!(sandboxed, host, "the sandbox changes nothing");
+}
+
+/// Engines that run in a sandbox on this computer.
+fn engines() -> usize {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    processes
+        .flatten()
+        .filter_map(|process| std::fs::read(process.path().join("cmdline")).ok())
+        .filter(|command| command.starts_with(b"/opt/hivemind/runtime/"))
+        .count()
 }
 
 async fn greedy_twice(config: &ServerConfig, policy: IsolationPolicy) -> String {

@@ -704,7 +704,7 @@ pub struct LlamaServer {
     base_url: String,
     api_key: String,
     _api_key_file: Option<ApiKeyFile>,
-    _oci_bundle_dir: Option<tempfile::TempDir>,
+    _container: Option<Container>,
     _proxy: Option<MuxTask>,
     _process_guard: ProcessGuard,
     gpu_layers: u32,
@@ -738,7 +738,7 @@ impl LlamaServer {
         let api_key = random_key();
         let api_key_file = ApiKeyFile::create(&api_key)?;
 
-        let (mut command, oci_bundle_dir) = if let Some(sandbox) = oci_config.as_ref() {
+        let (mut command, container) = if let Some(sandbox) = oci_config.as_ref() {
             prepare_oci_command(
                 sandbox,
                 config,
@@ -796,9 +796,9 @@ impl LlamaServer {
             .map_err(|err| RuntimeError::Startup(err.to_string()))?;
 
         // The container has no network, so its server listens on a socket file that is forwarded here.
-        let (port, proxy) = match &oci_bundle_dir {
-            Some(bundle) => {
-                let (port, proxy) = forward_to_socket(oci_socket(bundle.path())).await?;
+        let (port, proxy) = match &container {
+            Some(container) => {
+                let (port, proxy) = forward_to_socket(oci_socket(container.bundle.path())).await?;
                 (port, Some(proxy))
             }
             None => (port, None),
@@ -810,7 +810,7 @@ impl LlamaServer {
             base_url: format!("http://127.0.0.1:{port}"),
             api_key,
             _api_key_file: Some(api_key_file),
-            _oci_bundle_dir: oci_bundle_dir,
+            _container: container,
             _proxy: proxy,
             _process_guard: process_guard,
             gpu_layers,
@@ -918,7 +918,7 @@ impl LlamaServer {
             base_url: format!("http://127.0.0.1:{proxy_port}"),
             api_key,
             _api_key_file: Some(api_key_file),
-            _oci_bundle_dir: None,
+            _container: None,
             _proxy: None,
             _process_guard: None,
             gpu_layers,
@@ -961,7 +961,7 @@ impl LlamaServer {
             base_url: format!("http://127.0.0.1:{port}"),
             api_key,
             _api_key_file: None,
-            _oci_bundle_dir: None,
+            _container: None,
             _proxy: None,
             _process_guard: ProcessGuard::default(),
             gpu_layers: 0,
@@ -1185,7 +1185,7 @@ fn prepare_oci_command(
     context_size: u32,
     gpu_layers: u32,
     api_key_file: &Path,
-) -> Result<(Command, Option<tempfile::TempDir>), RuntimeError> {
+) -> Result<(Command, Option<Container>), RuntimeError> {
     let runtime_dir = config.binary.parent().ok_or(RuntimeError::InvalidConfig(
         "binary path has no parent directory",
     ))?;
@@ -1227,8 +1227,8 @@ fn prepare_oci_command(
         socket_dir,
     };
     let spec = build_oci_spec(sandbox, &mounts, &container_args)?;
-    let command = oci_run_command(sandbox, &spec, bundle_dir.path())?;
-    Ok((command, Some(bundle_dir)))
+    let (command, container) = oci_run_command(sandbox, &spec, bundle_dir)?;
+    Ok((command, Some(container)))
 }
 
 /// The command that runs `spec`, and the bundle folder it needs while it runs.
@@ -1271,18 +1271,69 @@ async fn forward_to_socket(_socket: PathBuf) -> Result<(u16, MuxTask), RuntimeEr
     ))
 }
 
+/// Ends a container when it is dropped, and when this process ends in any way. Ending `runc run` alone leaves the
+/// container running.
+///
+/// A small shell holds the other end of a pipe and deletes the container once the pipe closes, which the system does
+/// for a process that crashed or was killed too.
+pub(crate) struct ContainerGuard {
+    watcher: std::process::Child,
+}
+
+/// How long a dropped guard waits for the container to be gone, so that its memory counts as free afterwards.
+const CONTAINER_STOP_WAIT: Duration = Duration::from_secs(5);
+
+impl ContainerGuard {
+    fn new(runtime: &Path, container_id: &str) -> Result<Self, RuntimeError> {
+        let watcher = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            // A signal to the whole group must not end the watcher before the Worker it watches.
+            .arg(r#"trap "" HUP INT TERM; read -r _; exec "$0" delete --force "$1""#)
+            .arg(runtime)
+            .arg(container_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                RuntimeError::Startup(format!("the container could not be watched: {error}"))
+            })?;
+        Ok(Self { watcher })
+    }
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        drop(self.watcher.stdin.take());
+        let deadline = Instant::now() + CONTAINER_STOP_WAIT;
+        while let Ok(None) = self.watcher.try_wait() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A container's command, and what must live as long as it runs. Dropped in this order: the container, then its files.
+pub(crate) struct Container {
+    _guard: ContainerGuard,
+    bundle: tempfile::TempDir,
+}
+
 /// Writes the bundle for `spec` into `bundle` and returns the command that runs it.
 pub(crate) fn oci_run_command(
     sandbox: &OciSandboxConfig,
     spec: &serde_json::Value,
-    bundle: &Path,
-) -> Result<Command, RuntimeError> {
+    bundle: tempfile::TempDir,
+) -> Result<(Command, Container), RuntimeError> {
+    let folder = bundle.path();
     if sandbox.rootfs_dir.is_none() {
-        std::fs::create_dir_all(bundle.join(crate::isolation::BUNDLE_ROOTFS))?;
+        std::fs::create_dir_all(folder.join(crate::isolation::BUNDLE_ROOTFS))?;
     }
     let spec_bytes =
         serde_json::to_vec_pretty(spec).map_err(|err| RuntimeError::Startup(err.to_string()))?;
-    std::fs::write(bundle.join("config.json"), spec_bytes)?;
+    std::fs::write(folder.join("config.json"), spec_bytes)?;
 
     let mut id_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut id_bytes);
@@ -1291,9 +1342,16 @@ pub(crate) fn oci_run_command(
     let mut cmd = Command::new(&sandbox.runtime_binary);
     cmd.arg("run")
         .arg("--bundle")
-        .arg(bundle)
+        .arg(folder)
         .arg(&container_id);
-    Ok(cmd)
+    let guard = ContainerGuard::new(&sandbox.runtime_binary, &container_id)?;
+    Ok((
+        cmd,
+        Container {
+            _guard: guard,
+            bundle,
+        },
+    ))
 }
 
 /// Parses one `data: ...` SSE line from `llama-server`.
@@ -2164,6 +2222,32 @@ mod tests {
         let first = rx.recv().await.expect("error item");
         assert!(matches!(first, Err(RuntimeError::Response(_))));
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_container_is_deleted_when_its_guard_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = dir.path().join("runc");
+        let log = dir.path().join("log");
+        std::fs::write(
+            &runtime,
+            format!("#!/bin/sh\necho \"$@\" >{}\n", log.display()),
+        )
+        .expect("write");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let guard = ContainerGuard::new(&runtime, "hm-llm-test").expect("watched");
+        // Ending the watcher's group with the Worker's must not end it early.
+        std::process::Command::new("kill")
+            .arg(guard.watcher.id().to_string())
+            .status()
+            .expect("kill runs");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!log.exists());
+        drop(guard);
+        let called = std::fs::read_to_string(&log).expect("the container was deleted");
+        assert_eq!(called.trim(), "delete --force hm-llm-test");
+    }
+
     #[tokio::test]
     async fn complete_forwards_top_p_and_stop_to_llama_server() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

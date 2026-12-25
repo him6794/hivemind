@@ -15,7 +15,7 @@ use crate::isolation::{
     CONTAINER_RUNTIME_DIR,
 };
 use crate::server::{
-    bind_process_to_parent, oci_run_command, spawn_drain, ProcessGuard, RuntimeError,
+    bind_process_to_parent, oci_run_command, spawn_drain, Container, ProcessGuard, RuntimeError,
 };
 
 const CONTAINER_HEAD_FILE: &str = "/opt/hivemind/model/head.gguf";
@@ -77,7 +77,7 @@ enum Process {
     Child {
         _child: Box<tokio::process::Child>,
         _guard: ProcessGuard,
-        _bundle: Option<tempfile::TempDir>,
+        _container: Option<Container>,
     },
     #[cfg(windows)]
     Sandboxed {
@@ -107,8 +107,8 @@ impl LayerEngine {
             }
             ExecutionBackend::Oci(sandbox) => {
                 let sandbox = sandbox.sized_for(config.memory_bytes, config.threads);
-                let (command, bundle) = oci_command(config, &sandbox)?;
-                spawn(command, Some(bundle), &log)?
+                let (command, container) = oci_command(config, &sandbox)?;
+                spawn(command, Some(container), &log)?
             }
             ExecutionBackend::WindowsAppContainer => start_in_appcontainer(config, &log)?,
         };
@@ -141,7 +141,7 @@ impl LayerEngine {
 
 fn spawn(
     mut command: Command,
-    bundle: Option<tempfile::TempDir>,
+    container: Option<Container>,
     log: &Arc<Mutex<VecDeque<u8>>>,
 ) -> Result<(EngineClient, Process), RuntimeError> {
     let mut child = command
@@ -167,7 +167,7 @@ fn spawn(
         Process::Child {
             _child: Box::new(child),
             _guard: guard,
-            _bundle: bundle,
+            _container: container,
         },
     ))
 }
@@ -175,7 +175,7 @@ fn spawn(
 fn oci_command(
     config: &LayerEngineConfig,
     sandbox: &OciSandboxConfig,
-) -> Result<(Command, tempfile::TempDir), RuntimeError> {
+) -> Result<(Command, Container), RuntimeError> {
     let runtime_dir = config.runtime_dir()?;
     let name = config
         .binary
@@ -205,7 +205,7 @@ fn oci_command(
     );
     let bundle = tempfile::tempdir()?;
     let spec = build_pipe_oci_spec(sandbox, runtime_dir, &files, &args)?;
-    Ok((oci_run_command(sandbox, &spec, bundle.path())?, bundle))
+    oci_run_command(sandbox, &spec, bundle)
 }
 
 #[cfg(windows)]
