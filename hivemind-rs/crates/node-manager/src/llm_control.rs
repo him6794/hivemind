@@ -9,6 +9,7 @@
 #![allow(clippy::result_large_err)]
 
 pub(crate) mod answer_checks;
+mod uploads;
 
 use crate::grpc::NodepoolState;
 use crate::llm_layers::{self, LayerReport, ReadyLayers};
@@ -34,10 +35,10 @@ use hivemind_proto::{
     ListAccountDevicesResponse, ListOnlineModelsRequest, ListOnlineModelsResponse, LlmInferChunk,
     LlmInferRequest, LlmInferResponse, LlmLayerHop, LlmRoutingOptions, OnlineModelInfo,
     PublicModelStatus, PublishModelCatalogRequest, PublishModelCatalogResponse,
-    ReportWorkerModelStatusRequest, ReportWorkerModelStatusResponse, SwarmPeerInfo,
-    SyncLlmLayersRequest, SyncLlmLayersResponse, UpdateDeviceMetadataRequest,
-    UpdateDeviceMetadataResponse, WorkerLlmInferChunk, WorkerLlmInferRequest,
-    WorkerLlmInferResponse,
+    ReportModelDownloadRequest, ReportModelDownloadResponse, ReportWorkerModelStatusRequest,
+    ReportWorkerModelStatusResponse, SwarmPeerInfo, SyncLlmLayersRequest, SyncLlmLayersResponse,
+    UpdateDeviceMetadataRequest, UpdateDeviceMetadataResponse, WorkerLlmInferChunk,
+    WorkerLlmInferRequest, WorkerLlmInferResponse,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +73,8 @@ const MAX_DISPATCH_ATTEMPTS: usize = 3;
 const BUSY_WAIT: Duration = Duration::from_secs(20);
 /// How often a waiting request checks again for a free worker.
 const BUSY_POLL: Duration = Duration::from_millis(250);
+/// Peers one download report may name. No Worker is given more.
+const MAX_DOWNLOAD_SOURCES: usize = 64;
 /// How long a seed announce stays live without a new announce. Workers announce every minute.
 const SWARM_ANNOUNCE_TTL: Duration = Duration::from_secs(180);
 /// Round-trip time assumed for a Worker until one has been measured, in milliseconds.
@@ -709,6 +712,8 @@ pub struct WorkerModelCandidate {
     pub tokens_per_sec: f64,
     pub cost_cpt_per_million: i64,
     pub reputation_weight: f64,
+    /// How much of the preference for uploading model files to other accounts it has, from 0 to 1.
+    pub upload_share: f64,
     pub paused: bool,
     /// The backend module the Worker runs the model with, and the GGUF quantization of the model file.
     pub backend_id: String,
@@ -864,7 +869,8 @@ pub fn rank_inference_candidates(
                 + speed_term
                 + load_term
                 + cost_term
-                + rep_penalty;
+                + rep_penalty
+                - c.upload_share.clamp(0.0, 1.0) * uploads::UPLOAD_BONUS;
             (c.clone(), lan_direct, score)
         })
         .collect();
@@ -1094,7 +1100,11 @@ impl GrpcModelSwarmTrackerService {
         Ok(())
     }
 
-    async fn authenticate_worker(&self, token: &str, worker_id: &str) -> Result<String, Status> {
+    async fn authenticate_worker(
+        &self,
+        token: &str,
+        worker_id: &str,
+    ) -> Result<(String, WorkerNode), Status> {
         let claims = self
             .state
             .auth
@@ -1113,7 +1123,7 @@ impl GrpcModelSwarmTrackerService {
                 "worker_id does not belong to authenticated account",
             ));
         }
-        Ok(claims.sub)
+        Ok((claims.sub, worker))
     }
 }
 
@@ -1133,8 +1143,19 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
         request: Request<AnnounceModelPeerRequest>,
     ) -> Result<Response<AnnounceModelPeerResponse>, Status> {
         let req = request.into_inner();
-        let owner = self.authenticate_worker(&req.token, &req.worker_id).await?;
+        let (owner, worker) = self.authenticate_worker(&req.token, &req.worker_id).await?;
         let infohash = parse_infohash_hex(&req.infohash)?;
+        // Other Workers will connect to this address, so it must be the machine Nodepool knows as this Worker.
+        if !same_host(&req.peer_addr, &worker.ip) {
+            return Err(Status::invalid_argument(
+                "peer_addr is not at this Worker's registered address",
+            ));
+        }
+        self.state
+            .node_manager
+            .worker_address_policy()
+            .check(&req.peer_addr)
+            .map_err(Status::invalid_argument)?;
         let peer_addr: SocketAddr = req
             .peer_addr
             .parse()
@@ -1177,7 +1198,7 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
         request: Request<GetModelPeersRequest>,
     ) -> Result<Response<GetModelPeersResponse>, Status> {
         let req = request.into_inner();
-        let owner = self.authenticate_worker(&req.token, &req.worker_id).await?;
+        let (owner, _) = self.authenticate_worker(&req.token, &req.worker_id).await?;
         let infohash = parse_infohash_hex(&req.infohash)?;
         self.ensure_catalog().await?;
         let limit = (req.limit as usize).clamp(1, 64);
@@ -1194,6 +1215,33 @@ impl ModelSwarmTrackerService for GrpcModelSwarmTrackerService {
             success: true,
             status_message: "ok".into(),
             peers,
+        }))
+    }
+
+    async fn report_model_download(
+        &self,
+        request: Request<ReportModelDownloadRequest>,
+    ) -> Result<Response<ReportModelDownloadResponse>, Status> {
+        let req = request.into_inner();
+        let (owner, _) = self.authenticate_worker(&req.token, &req.worker_id).await?;
+        let infohash = parse_infohash_hex(&req.infohash)?;
+        if req.sources.len() > MAX_DOWNLOAD_SOURCES {
+            return Err(Status::invalid_argument("too many sources"));
+        }
+        let (_, _, _, catalog) = load_latest_catalog_from(&self.db_pool)
+            .await?
+            .ok_or_else(|| Status::failed_precondition("no model catalog published"))?;
+        let name = hex::encode(infohash);
+        let size = uploads::file_size(&catalog, &name)
+            .ok_or_else(|| Status::not_found("the catalog does not name this file"))?;
+        let uploaders = self
+            .tracker
+            .uploaders(&infohash, &req.sources, Instant::now());
+        let credited_bytes = uploads::record(&self.db_pool, &name, size, &owner, &uploaders)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(ReportModelDownloadResponse {
+            credited_bytes,
         }))
     }
 }
@@ -1995,6 +2043,10 @@ impl GrpcLlmInferenceService {
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
 
+        let workers: Vec<String> = rows.iter().map(|row| row.get("worker_id")).collect();
+        let upload_shares = uploads::shares(&self.db_pool, &workers)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         let infohash = parse_infohash_hex(&model.swarm.infohash).ok();
         let now = Instant::now();
         let perf = self
@@ -2046,6 +2098,7 @@ impl GrpcLlmInferenceService {
                     tokens_per_sec,
                     cost_cpt_per_million: model.prices.output_cpt_per_million_tokens,
                     reputation_weight: reputation.routing_weight(&worker_id),
+                    upload_share: upload_shares.get(&worker_id).copied().unwrap_or(0.0),
                     paused: r.get("paused"),
                     backend_id: r.get("backend_id"),
                     quantization: r.get("quantization"),
@@ -2201,6 +2254,7 @@ fn shared_candidate(
         tokens_per_sec: DEFAULT_TOKENS_PER_SEC,
         cost_cpt_per_million: model.prices.output_cpt_per_million_tokens,
         reputation_weight: 1.0,
+        upload_share: 0.0,
         paused: false,
         backend_id: "layer-engine".to_owned(),
         quantization: model.quantization.clone(),
@@ -3794,6 +3848,7 @@ mod tests {
             tokens_per_sec: 40.0,
             cost_cpt_per_million: 50,
             reputation_weight: 0.95,
+            upload_share: 0.0,
             paused: false,
             backend_id: "llamacpp-cpu".into(),
             quantization: "Q4_K_M".into(),
@@ -4120,6 +4175,30 @@ mod tests {
         assert!(!allowed(
             |c| c.requested_trust_tier = Some(TrustTier::Tier2ConfidentialTee)
         ));
+    }
+
+    #[test]
+    fn uploading_to_others_decides_only_between_similar_workers() {
+        let criteria = routing_criteria("user", LlmRoutingOptions::default());
+        let first = |a: &WorkerModelCandidate, b: &WorkerModelCandidate| {
+            let ranked = rank_inference_candidates(&[a.clone(), b.clone()], &criteria);
+            ranked[0].0.worker_id.clone()
+        };
+        let plain = candidate(
+            "plain",
+            "alice",
+            "cpu",
+            TrustTier::Tier1Public,
+            "",
+            10.0,
+            &[],
+        );
+        let mut uploader = plain.clone();
+        uploader.worker_id = "uploader".into();
+        uploader.upload_share = 1.0;
+        assert_eq!(first(&plain, &uploader), "uploader");
+        uploader.rtt_ms = plain.rtt_ms + 30.0;
+        assert_eq!(first(&plain, &uploader), "plain");
     }
 
     #[test]

@@ -89,6 +89,8 @@ pub struct DownloadReport {
     pub peers_connected: usize,
     /// First failures per peer, for diagnosis. Capped at 16 entries.
     pub peer_errors: Vec<String>,
+    /// Bytes of verified pieces that each peer sent.
+    pub sources: Vec<(SocketAddr, u64)>,
 }
 
 /// Reasons a download does not finish.
@@ -113,6 +115,7 @@ struct State {
     rejected: usize,
     connected: usize,
     peer_errors: Vec<String>,
+    sources: HashMap<SocketAddr, u64>,
 }
 
 struct Shared {
@@ -285,6 +288,7 @@ async fn fetch_into(
             rejected_pieces: 0,
             peers_connected: 0,
             peer_errors: Vec::new(),
+            sources: Vec::new(),
         });
     }
 
@@ -300,6 +304,7 @@ async fn fetch_into(
             rejected: 0,
             connected: 0,
             peer_errors: Vec::new(),
+            sources: HashMap::new(),
         }),
         file: tokio::sync::Mutex::new(file),
     });
@@ -331,6 +336,7 @@ async fn fetch_into(
         rejected_pieces: state.rejected,
         peers_connected: state.connected,
         peer_errors: state.peer_errors,
+        sources: state.sources.into_iter().collect(),
     })
 }
 
@@ -505,7 +511,9 @@ async fn peer_session(shared: &Shared, addr: SocketAddr) -> Result<(), WireError
                     if finished {
                         let completed = active.remove(&piece_idx).ok_or(WireError::Malformed)?;
                         order.retain(|&idx| idx != piece_idx);
-                        if let Err(error) = store_piece(shared, piece_idx, completed.data).await {
+                        if let Err(error) =
+                            store_piece(shared, addr, piece_idx, completed.data).await
+                        {
                             shared.lock().claimed[piece_idx] = false;
                             return Err(error);
                         }
@@ -602,7 +610,12 @@ fn claim_piece(shared: &Shared, have: &[bool]) -> Option<usize> {
     Some(index)
 }
 
-async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(), WireError> {
+async fn store_piece(
+    shared: &Shared,
+    from: SocketAddr,
+    index: usize,
+    data: Vec<u8>,
+) -> Result<(), WireError> {
     let expected = shared
         .metainfo
         .piece_hash(index)
@@ -624,6 +637,7 @@ async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(),
     state.done[index] = true;
     state.claimed[index] = false;
     state.remaining -= 1;
+    *state.sources.entry(from).or_default() += data.len() as u64;
     Ok(())
 }
 

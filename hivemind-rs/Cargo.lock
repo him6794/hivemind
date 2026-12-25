@@ -2262,12 +2262,7 @@ dependencies = [
 name = "hivemind-llm-verifier"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "ed25519-dalek",
- "hex",
  "serde",
- "serde_json",
- "sha2 0.10.9",
  "thiserror 1.0.69",
 ]
 

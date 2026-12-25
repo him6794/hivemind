@@ -2384,6 +2384,31 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    // Which Workers sent model files to other accounts.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS llm_model_uploads (
+            id BIGSERIAL PRIMARY KEY,
+            infohash VARCHAR(40) NOT NULL,
+            uploader_worker VARCHAR(255) NOT NULL,
+            downloader_owner VARCHAR(255) NOT NULL,
+            bytes BIGINT NOT NULL CHECK (bytes > 0),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_model_uploads_uploader_idx
+         ON llm_model_uploads (uploader_worker, created_at);",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS llm_model_uploads_downloader_idx
+         ON llm_model_uploads (downloader_owner, infohash);",
+    )
+    .execute(&mut *tx)
+    .await?;
     // What a verifier Worker made of sampled answers. The prompts and answers themselves are not kept.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS llm_answer_checks (

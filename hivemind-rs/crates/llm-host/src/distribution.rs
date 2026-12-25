@@ -17,7 +17,9 @@ use hivemind_model_swarm::{
     download, DownloadOptions, Metainfo, SeedHub, SeedServer, DEFAULT_MAX_CONNECTIONS,
 };
 use hivemind_proto::model_swarm_tracker_service_client::ModelSwarmTrackerServiceClient;
-use hivemind_proto::{AnnounceModelPeerRequest, GetModelPeersRequest};
+use hivemind_proto::{
+    AnnounceModelPeerRequest, GetModelPeersRequest, ModelDownloadSource, ReportModelDownloadRequest,
+};
 use rand::RngCore;
 
 /// The suffix of a metainfo file. The file is named by the infohash it describes.
@@ -105,6 +107,9 @@ pub fn file_matches(path: &Path, size: u64, sha256: &str) -> bool {
     }
 }
 
+/// Who sent how much of a file.
+pub type Sources = Vec<(SocketAddr, u64)>;
+
 /// Downloads the file for `artifact` from `peers` into `destination`, then checks the whole file against the
 /// catalog. A file already at `destination` that matches is kept. A partial download resumes where it stopped.
 pub async fn fetch(
@@ -113,10 +118,10 @@ pub async fn fetch(
     destination: &Path,
     peers: &[SocketAddr],
     download_limit: Option<u64>,
-) -> Result<(), DistributionError> {
+) -> Result<Sources, DistributionError> {
     if destination.is_file() {
         if file_matches(destination, artifact.size_bytes, &artifact.sha256) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         std::fs::remove_file(destination).map_err(io_error)?;
     }
@@ -131,14 +136,14 @@ pub async fn fetch(
         max_bytes_per_sec: download_limit,
         ..DownloadOptions::default()
     };
-    download(metainfo, peers, destination, options)
+    let report = download(metainfo, peers, destination, options)
         .await
         .map_err(|error| DistributionError::Download(artifact.label.clone(), error.to_string()))?;
     if !file_matches(destination, artifact.size_bytes, &artifact.sha256) {
         let _ = std::fs::remove_file(destination);
         return Err(DistributionError::DigestMismatch(artifact.label.clone()));
     }
-    Ok(())
+    Ok(report.sources)
 }
 
 /// This Worker's connection to Nodepool's swarm tracker. Each call dials Nodepool, as the status reporter does.
@@ -146,6 +151,8 @@ pub struct SwarmClient {
     endpoint: Arc<Mutex<String>>,
     identity: IdentitySource,
     dialer: Option<crate::layers::LayerDialer>,
+    /// The address Nodepool listed, for each address the dialer gave for it.
+    listed: Mutex<BTreeMap<SocketAddr, SocketAddr>>,
 }
 
 impl SwarmClient {
@@ -161,6 +168,7 @@ impl SwarmClient {
             endpoint,
             identity,
             dialer,
+            listed: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -232,11 +240,51 @@ impl SwarmClient {
         let mut peers = Vec::new();
         for peer in listed {
             match dialer(peer.to_string()).await {
-                Ok(address) => peers.extend(address.parse::<SocketAddr>()),
+                Ok(address) => {
+                    if let Ok(address) = address.parse::<SocketAddr>() {
+                        self.listed
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(address, peer);
+                        peers.push(address);
+                    }
+                }
                 Err(error) => tracing::debug!(%peer, %error, "a peer cannot be reached"),
             }
         }
         Ok(peers)
+    }
+
+    /// Tells Nodepool which peers sent a file. Only the uploaders gain from it, so a failure is just logged.
+    pub async fn credit(&self, infohash: &str, sources: Sources) {
+        if sources.is_empty() {
+            return;
+        }
+        let sources = {
+            let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+            sources
+                .into_iter()
+                .map(|(address, bytes)| ModelDownloadSource {
+                    peer_addr: listed.get(&address).unwrap_or(&address).to_string(),
+                    bytes,
+                })
+                .collect()
+        };
+        let reported = async {
+            let (mut client, token, worker_id) = self.connect().await?;
+            client
+                .report_model_download(ReportModelDownloadRequest {
+                    token,
+                    worker_id,
+                    infohash: infohash.to_owned(),
+                    sources,
+                })
+                .await
+                .map_err(|status| DistributionError::Nodepool(status.message().to_owned()))
+        };
+        if let Err(error) = reported.await {
+            tracing::debug!(%error, "the peers a file came from could not be reported");
+        }
     }
 
     /// Tells Nodepool this Worker holds `infohash` and serves it at `peer_addr`. `bytes_left` is zero for a
@@ -416,7 +464,7 @@ pub fn spawn_announcer(client: Arc<SwarmClient>, offer: Arc<Offer>) -> tokio::ta
             };
             for infohash in offer.offered() {
                 if let Err(error) = client.announce(&infohash, address, 0).await {
-                    tracing::debug!(%error, %infohash, "a file could not be announced to Nodepool");
+                    tracing::warn!(%error, %infohash, "a file could not be announced to Nodepool; until it is, its model gets no requests");
                 }
             }
         }
@@ -468,9 +516,10 @@ mod tests {
 
         let target_dir = tempfile::tempdir().expect("tempdir");
         let destination = target_dir.path().join("not/yet/there/model.gguf");
-        fetch(&artifact, &metainfo, &destination, &[peer], None)
+        let sources = fetch(&artifact, &metainfo, &destination, &[peer], None)
             .await
             .expect("fetched");
+        assert_eq!(sources, [(peer, 400_000)]);
         assert_eq!(std::fs::read(&destination).expect("read"), bytes);
         assert!(file_matches(
             &destination,

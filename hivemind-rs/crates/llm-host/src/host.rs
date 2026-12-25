@@ -18,7 +18,7 @@ use crate::backends::{candidate_backends, device_for};
 use crate::config::HostConfig;
 use crate::distribution::{
     fetch, file_matches, load_metainfo, spawn_announcer, Artifact, DistributionError,
-    IdentitySource, Offer, SeedAddress, SwarmClient,
+    IdentitySource, Offer, SeedAddress, Sources, SwarmClient,
 };
 use crate::hardware::HardwareInventory;
 use crate::package::{install_package, package_path, verified_install, verify_package_file};
@@ -719,15 +719,23 @@ impl LlmHost {
             max_bytes_per_sec: self.limits().download_bytes_per_sec,
             ..Default::default()
         };
-        hivemind_model_swarm::download_ranges(&metainfo, &peers, path, ranges, options)
-            .await
-            .map(drop)
-            .map_err(|error| {
-                distribution_error(DistributionError::Download(
-                    artifact.label.clone(),
-                    error.to_string(),
-                ))
-            })
+        let report =
+            hivemind_model_swarm::download_ranges(&metainfo, &peers, path, ranges, options)
+                .await
+                .map_err(|error| {
+                    distribution_error(DistributionError::Download(
+                        artifact.label.clone(),
+                        error.to_string(),
+                    ))
+                })?;
+        self.credit(artifact, report.sources).await;
+        Ok(())
+    }
+
+    async fn credit(&self, artifact: &Artifact, sources: Sources) {
+        if let Some(swarm) = &self.swarm {
+            swarm.credit(&artifact.infohash, sources).await;
+        }
     }
 
     /// The peers that offer a file, at addresses this process can connect to.
@@ -1361,9 +1369,11 @@ impl LlmHost {
     ) -> Result<(), HostError> {
         let metainfo = load_metainfo(&self.metainfo_dir, artifact).map_err(distribution_error)?;
         let peers = self.peers(artifact).await?;
-        fetch(artifact, &metainfo, destination, &peers, download_limit)
+        let sources = fetch(artifact, &metainfo, destination, &peers, download_limit)
             .await
-            .map_err(distribution_error)
+            .map_err(distribution_error)?;
+        self.credit(artifact, sources).await;
+        Ok(())
     }
 
     /// Offers a complete model file to peers. A file that cannot be offered is logged, not fatal.
@@ -1509,9 +1519,10 @@ async fn prepare_backend(
                     .peers(&artifact.infohash)
                     .await
                     .map_err(distribution_error)?;
-                fetch(&artifact, &metainfo, &zip_path, &peers, None)
+                let sources = fetch(&artifact, &metainfo, &zip_path, &peers, None)
                     .await
                     .map_err(distribution_error)?;
+                swarm.credit(&artifact.infohash, sources).await;
             }
             install_package(store, candidate, &zip_path).map_err(|error| {
                 HostError::BackendUnavailable {

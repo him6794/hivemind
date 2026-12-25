@@ -2097,6 +2097,26 @@ message GetModelPeersResponse {
 service ModelSwarmTrackerService {
     rpc AnnounceModelPeer(AnnounceModelPeerRequest) returns (AnnounceModelPeerResponse);
     rpc GetModelPeers(GetModelPeersRequest) returns (GetModelPeersResponse);
+    // Names the peers that sent the pieces of a file, after each piece passed its hash.
+    rpc ReportModelDownload(ReportModelDownloadRequest) returns (ReportModelDownloadResponse);
+}
+
+message ModelDownloadSource {
+    // As GetModelPeers listed it.
+    string peer_addr = 1;
+    uint64 bytes = 2;
+}
+
+message ReportModelDownloadRequest {
+    string token = 1;
+    string worker_id = 2;
+    string infohash = 3;
+    repeated ModelDownloadSource sources = 4;
+}
+
+message ReportModelDownloadResponse {
+    // The part of the report that counts for the uploaders.
+    uint64 credited_bytes = 1;
 }
 
 // Nodepool -> Worker: one inference call on a model the Worker hosts. The token

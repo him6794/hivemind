@@ -410,6 +410,10 @@ test_shared_model() {
     }
     wait_for 600 "the layers to load" ready
     q "SELECT worker_id, ready_start, ready_end, total_layers FROM llm_layer_workers ORDER BY 2, 1"
+    check "the Worker that sent the files is credited, and only by the other account" "ov-seed|ov90" \
+        "$(q "SELECT DISTINCT uploader_worker, downloader_owner FROM llm_model_uploads")"
+    check "no more is credited than the size of each file" t \
+        "$(q "SELECT bool_and(sum <= $(stat -c %s "$HIVEMIND_E2E_MODEL")) FROM (SELECT SUM(bytes) FROM llm_model_uploads GROUP BY downloader_owner, infohash) x")"
     # The account owns no Worker with the whole model, and the seeding account shares nothing, so only the chain can answer.
     ask 120 >"$DIR/llm/whole.sse"
     answer "$DIR/llm/whole.sse" >"$DIR/llm/whole.txt"
