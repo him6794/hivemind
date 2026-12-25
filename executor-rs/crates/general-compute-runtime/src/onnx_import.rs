@@ -82,8 +82,12 @@ impl fmt::Display for OnnxImportError {
             }
             Self::UnsupportedDType(t) => write!(f, "element type {t} is not supported"),
             Self::DynamicShape(name) => write!(f, "tensor {name} does not have a static shape"),
-            Self::RankTooLarge(name) => write!(f, "tensor {name} has more than {MAX_RANK} dimensions"),
-            Self::TensorTooLarge(name) => write!(f, "tensor {name} is larger than {MAX_TENSOR_BYTES} bytes"),
+            Self::RankTooLarge(name) => {
+                write!(f, "tensor {name} has more than {MAX_RANK} dimensions")
+            }
+            Self::TensorTooLarge(name) => {
+                write!(f, "tensor {name} is larger than {MAX_TENSOR_BYTES} bytes")
+            }
             Self::ModelTooComplex(why) => write!(f, "model is too complex: {why}"),
             Self::DuplicateName(n) => write!(f, "name {n:?} is defined twice"),
             Self::UndefinedValue(n) => write!(f, "value {n:?} is used before it is defined"),
@@ -217,7 +221,8 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         let tag = self.varint()?;
-        let field = u32::try_from(tag >> 3).map_err(|_| OnnxImportError::Malformed("field number"))?;
+        let field =
+            u32::try_from(tag >> 3).map_err(|_| OnnxImportError::Malformed("field number"))?;
         if field == 0 {
             return Err(OnnxImportError::Malformed("field number zero"));
         }
@@ -232,7 +237,9 @@ impl<'a> Reader<'a> {
                     .map_err(|_| OnnxImportError::Malformed("length"))?;
                 Wire::Len(self.take(len)?)
             }
-            5 => Wire::Fixed32(u32::from_le_bytes(self.take(4)?.try_into().unwrap_or_default())),
+            5 => Wire::Fixed32(u32::from_le_bytes(
+                self.take(4)?.try_into().unwrap_or_default(),
+            )),
             _ => return Err(OnnxImportError::Malformed("unsupported wire type")),
         };
         Ok(Some((field, wire)))
@@ -340,7 +347,9 @@ fn parse_tensor(bytes: &[u8]) -> Result<RawTensor> {
                 // Packed int64: varints, re-encoded as little-endian elements.
                 let mut inner = Reader::new(b);
                 while inner.pos < b.len() {
-                    tensor.int64s.extend_from_slice(&inner.varint()?.to_le_bytes());
+                    tensor
+                        .int64s
+                        .extend_from_slice(&inner.varint()?.to_le_bytes());
                     if tensor.int64s.len() as u64 > MAX_TENSOR_BYTES {
                         return Err(OnnxImportError::TensorTooLarge(String::from("initializer")));
                     }
@@ -394,20 +403,26 @@ fn parse_node(bytes: &[u8]) -> Result<RawNode> {
             (1, Wire::Len(b)) => {
                 node.inputs.push(name(b)?);
                 if node.inputs.len() > MAX_NODE_IO {
-                    return Err(OnnxImportError::ModelTooComplex("a node has too many inputs"));
+                    return Err(OnnxImportError::ModelTooComplex(
+                        "a node has too many inputs",
+                    ));
                 }
             }
             (2, Wire::Len(b)) => {
                 node.outputs.push(name(b)?);
                 if node.outputs.len() > MAX_NODE_IO {
-                    return Err(OnnxImportError::ModelTooComplex("a node has too many outputs"));
+                    return Err(OnnxImportError::ModelTooComplex(
+                        "a node has too many outputs",
+                    ));
                 }
             }
             (4, Wire::Len(b)) => node.op = name(b)?,
             (5, Wire::Len(b)) => {
                 node.attrs.push(parse_attr(b)?);
                 if node.attrs.len() > 16 {
-                    return Err(OnnxImportError::ModelTooComplex("a node has too many attributes"));
+                    return Err(OnnxImportError::ModelTooComplex(
+                        "a node has too many attributes",
+                    ));
                 }
             }
             (7, Wire::Len(b)) => node.domain = name(b)?,
@@ -418,7 +433,11 @@ fn parse_node(bytes: &[u8]) -> Result<RawNode> {
 }
 
 fn parse_value_info(bytes: &[u8]) -> Result<RawValueInfo> {
-    let mut info = RawValueInfo { name: String::new(), elem_type: 0, dims: Vec::new() };
+    let mut info = RawValueInfo {
+        name: String::new(),
+        elem_type: 0,
+        dims: Vec::new(),
+    };
     let mut reader = Reader::new(bytes);
     while let Some((field, wire)) = reader.next()? {
         match (field, wire) {
@@ -430,13 +449,17 @@ fn parse_value_info(bytes: &[u8]) -> Result<RawValueInfo> {
                         let mut tensor = Reader::new(tensor_type);
                         while let Some((f, w)) = tensor.next()? {
                             match (f, w) {
-                                (1, Wire::Varint(v)) => info.elem_type = i32::try_from(v).unwrap_or(-1),
+                                (1, Wire::Varint(v)) => {
+                                    info.elem_type = i32::try_from(v).unwrap_or(-1);
+                                }
                                 (2, Wire::Len(shape)) => {
                                     let mut shape = Reader::new(shape);
                                     while let Some((sf, sw)) = shape.next()? {
                                         if let (1, Wire::Len(dim)) = (sf, sw) {
                                             if info.dims.len() > MAX_RANK {
-                                                return Err(OnnxImportError::RankTooLarge(info.name.clone()));
+                                                return Err(OnnxImportError::RankTooLarge(
+                                                    info.name.clone(),
+                                                ));
                                             }
                                             info.dims.push(parse_dim(dim)?);
                                         }
@@ -445,7 +468,12 @@ fn parse_value_info(bytes: &[u8]) -> Result<RawValueInfo> {
                                 _ => {}
                             }
                         }
-                    } else if tfield == 4 || tfield == 5 || tfield == 6 || tfield == 8 || tfield == 9 {
+                    } else if tfield == 4
+                        || tfield == 5
+                        || tfield == 6
+                        || tfield == 8
+                        || tfield == 9
+                    {
                         // sequence, map, optional, sparse tensor: not tensors.
                         info.elem_type = -2;
                     }
@@ -467,7 +495,7 @@ fn parse_dim(bytes: &[u8]) -> Result<Option<u64>> {
             if v < 0 {
                 return Err(OnnxImportError::Malformed("negative dimension"));
             }
-            value = Some(v as u64);
+            value = Some(v.cast_unsigned());
         }
     }
     Ok(value)
@@ -480,7 +508,11 @@ struct RawModel {
 }
 
 fn parse_model(bytes: &[u8]) -> Result<RawModel> {
-    let mut model = RawModel { opsets: Vec::new(), graph: RawGraph::default(), has_functions: false };
+    let mut model = RawModel {
+        opsets: Vec::new(),
+        graph: RawGraph::default(),
+        has_functions: false,
+    };
     let mut saw_graph = false;
     let mut reader = Reader::new(bytes);
     while let Some((field, wire)) = reader.next()? {
@@ -492,7 +524,7 @@ fn parse_model(bytes: &[u8]) -> Result<RawModel> {
                 while let Some((f, w)) = inner.next()? {
                     match (f, w) {
                         (1, Wire::Len(d)) => domain = name(d)?,
-                        (2, Wire::Varint(v)) => version = v as i64,
+                        (2, Wire::Varint(v)) => version = v.cast_signed(),
                         _ => {}
                     }
                 }
@@ -538,7 +570,9 @@ fn parse_graph(bytes: &[u8]) -> Result<RawGraph> {
             _ => {}
         }
         if graph.inputs.len() > 256 || graph.outputs.len() > 256 {
-            return Err(OnnxImportError::ModelTooComplex("too many graph inputs or outputs"));
+            return Err(OnnxImportError::ModelTooComplex(
+                "too many graph inputs or outputs",
+            ));
         }
     }
     Ok(graph)
@@ -557,7 +591,9 @@ fn dtype_of(code: i32) -> Result<DType> {
 }
 
 fn elements(shape: &[u64]) -> Option<u64> {
-    shape.iter().try_fold(1_u64, |acc, dim| acc.checked_mul(*dim))
+    shape
+        .iter()
+        .try_fold(1_u64, |acc, dim| acc.checked_mul(*dim))
 }
 
 fn tensor_bytes(name: &str, dtype: DType, shape: &[u64]) -> Result<u64> {
@@ -583,7 +619,10 @@ fn static_shape(info: &RawValueInfo) -> Result<Vec<u64>> {
 }
 
 fn convert_initializer(raw: RawTensor) -> Result<Initializer> {
-    let bad = |reason| OnnxImportError::BadInitializer { name: raw.name.clone(), reason };
+    let bad = |reason| OnnxImportError::BadInitializer {
+        name: raw.name.clone(),
+        reason,
+    };
     if raw.name.is_empty() {
         return Err(bad("it has no name"));
     }
@@ -597,7 +636,11 @@ fn convert_initializer(raw: RawTensor) -> Result<Initializer> {
     if raw.dims.len() > MAX_RANK {
         return Err(OnnxImportError::RankTooLarge(raw.name.clone()));
     }
-    if raw.dims.iter().any(|dim| *dim == 0 || i64::try_from(*dim).is_err()) {
+    if raw
+        .dims
+        .iter()
+        .any(|dim| *dim == 0 || i64::try_from(*dim).is_err())
+    {
         return Err(bad("a dimension is zero or negative"));
     }
     let expected = tensor_bytes(&raw.name, dtype, &raw.dims)?;
@@ -611,15 +654,28 @@ fn convert_initializer(raw: RawTensor) -> Result<Initializer> {
     if data.len() as u64 != expected {
         return Err(bad("its data length does not match its shape"));
     }
-    Ok(Initializer { name: raw.name, dtype, shape: raw.dims, data })
+    Ok(Initializer {
+        name: raw.name,
+        dtype,
+        shape: raw.dims,
+        data,
+    })
 }
 
 fn broadcast(a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
     let rank = a.len().max(b.len());
     let mut out = vec![0; rank];
     for i in 0..rank {
-        let x = if i < rank - a.len() { 1 } else { a[i - (rank - a.len())] };
-        let y = if i < rank - b.len() { 1 } else { b[i - (rank - b.len())] };
+        let x = if i < rank - a.len() {
+            1
+        } else {
+            a[i - (rank - a.len())]
+        };
+        let y = if i < rank - b.len() {
+            1
+        } else {
+            b[i - (rank - b.len())]
+        };
         out[i] = match (x, y) {
             (x, y) if x == y => x,
             (1, y) => y,
@@ -653,7 +709,10 @@ impl Attrs {
 fn convert_attrs(op: &str, raw: Vec<RawAttr>, allowed: &[&str]) -> Result<BTreeMap<String, Attr>> {
     let mut map = BTreeMap::new();
     for attr in raw {
-        let refuse = || OnnxImportError::UnsupportedAttribute { op: op.to_owned(), attribute: attr.name.clone() };
+        let refuse = || OnnxImportError::UnsupportedAttribute {
+            op: op.to_owned(),
+            attribute: attr.name.clone(),
+        };
         if attr.forbidden.is_some() || !allowed.contains(&attr.name.as_str()) {
             return Err(refuse());
         }
@@ -661,7 +720,7 @@ fn convert_attrs(op: &str, raw: Vec<RawAttr>, allowed: &[&str]) -> Result<BTreeM
             1 => Attr::Float(attr.f.ok_or_else(refuse)?),
             2 => Attr::Int(attr.i.ok_or_else(refuse)?),
             3 => Attr::Str(text(&attr.s.ok_or_else(refuse)?)?),
-            7 => Attr::Ints(attr.ints.iter().map(|v| *v as i64).collect()),
+            7 => Attr::Ints(attr.ints.iter().map(|v| v.cast_signed()).collect()),
             _ => return Err(refuse()),
         };
         if map.insert(attr.name.clone(), value).is_some() {
@@ -672,17 +731,19 @@ fn convert_attrs(op: &str, raw: Vec<RawAttr>, allowed: &[&str]) -> Result<BTreeM
 }
 
 fn mismatch(node: &str, reason: &'static str) -> OnnxImportError {
-    OnnxImportError::ShapeMismatch { node: node.to_owned(), reason }
+    OnnxImportError::ShapeMismatch {
+        node: node.to_owned(),
+        reason,
+    }
 }
 
 fn axis(node: &str, value: i64, rank: usize) -> Result<usize> {
     let rank_i = i64::try_from(rank).unwrap_or(i64::MAX);
     let normalized = if value < 0 { value + rank_i } else { value };
-    if (0..rank_i).contains(&normalized) {
-        Ok(normalized as usize)
-    } else {
-        Err(mismatch(node, "axis is out of range"))
-    }
+    usize::try_from(normalized)
+        .ok()
+        .filter(|axis| *axis < rank)
+        .ok_or_else(|| mismatch(node, "axis is out of range"))
 }
 
 /// Imports a model. See the module documentation for what is accepted.
@@ -700,7 +761,9 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
             return Err(OnnxImportError::UnsupportedDomain(domain.clone()));
         }
         if opset.replace(*version).is_some() {
-            return Err(OnnxImportError::Malformed("the default opset is imported twice"));
+            return Err(OnnxImportError::Malformed(
+                "the default opset is imported twice",
+            ));
         }
     }
     let opset = opset.ok_or(OnnxImportError::Malformed("no opset import"))?;
@@ -718,7 +781,10 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
             .checked_add(init.data.len() as u64)
             .filter(|total| *total <= MAX_MODEL_BYTES as u64)
             .ok_or(OnnxImportError::ResourceLimit("parameter bytes"))?;
-        if defined.insert(init.name.clone(), (init.dtype, init.shape.clone())).is_some() {
+        if defined
+            .insert(init.name.clone(), (init.dtype, init.shape.clone()))
+            .is_some()
+        {
             return Err(OnnxImportError::DuplicateName(init.name));
         }
         initializers.push(init);
@@ -738,13 +804,21 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
         }
         let shape = static_shape(info)?;
         tensor_bytes(&info.name, DType::Float32, &shape)?;
-        if defined.insert(info.name.clone(), (DType::Float32, shape.clone())).is_some() {
+        if defined
+            .insert(info.name.clone(), (DType::Float32, shape.clone()))
+            .is_some()
+        {
             return Err(OnnxImportError::DuplicateName(info.name.clone()));
         }
-        inputs.push(ModelTensor { name: info.name.clone(), shape });
+        inputs.push(ModelTensor {
+            name: info.name.clone(),
+            shape,
+        });
     }
     if inputs.is_empty() || graph.outputs.is_empty() {
-        return Err(OnnxImportError::Malformed("the graph needs an input and an output"));
+        return Err(OnnxImportError::Malformed(
+            "the graph needs an input and an output",
+        ));
     }
     if graph.nodes.is_empty() {
         return Err(OnnxImportError::Malformed("the graph has no nodes"));
@@ -764,7 +838,10 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
         let op = raw.op.clone();
         let label = raw.outputs.first().cloned().unwrap_or_else(|| op.clone());
         if raw.outputs.len() != 1 || raw.outputs[0].is_empty() {
-            return Err(mismatch(&label, "a node must have exactly one named output"));
+            return Err(mismatch(
+                &label,
+                "a node must have exactly one named output",
+            ));
         }
         let output = raw.outputs[0].clone();
         if !seen_outputs.insert(output.clone()) || defined.contains_key(&output) {
@@ -778,7 +855,10 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
             "Gelu" => &["approximate"],
             _ => &[],
         };
-        let attrs = Attrs { op: op.clone(), map: convert_attrs(&op, raw.attrs, allowed_attrs)? };
+        let attrs = Attrs {
+            op: op.clone(),
+            map: convert_attrs(&op, raw.attrs, allowed_attrs)?,
+        };
         let mut operands = Vec::new();
         for input in &raw.inputs {
             let (dtype, shape) = defined
@@ -803,12 +883,12 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
         let out_shape: Vec<u64> = match op.as_str() {
             "Relu" | "Gelu" | "Tanh" | "Exp" | "Log" | "Identity" => {
                 arity(&[1])?;
-                if op == "Gelu" {
-                    if let Some(Attr::Str(kind)) = attrs.map.get("approximate") {
-                        if kind != "none" && kind != "tanh" {
-                            return Err(mismatch(&label, "unknown Gelu approximation"));
-                        }
-                    }
+                if op == "Gelu"
+                    && let Some(Attr::Str(kind)) = attrs.map.get("approximate")
+                    && kind != "none"
+                    && kind != "tanh"
+                {
+                    return Err(mismatch(&label, "unknown Gelu approximation"));
                 }
                 operands[0].1.clone()
             }
@@ -827,16 +907,25 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 arity(&[2])?;
                 let (lhs, rhs) = (&operands[0].1, &operands[1].1);
                 if lhs.len() != 2 || rhs.len() != 2 || lhs[1] != rhs[0] {
-                    return Err(mismatch(&label, "MatMul needs 2-D operands with a shared inner size"));
+                    return Err(mismatch(
+                        &label,
+                        "MatMul needs 2-D operands with a shared inner size",
+                    ));
                 }
-                estimated_macs = estimated_macs.saturating_add(lhs[0].saturating_mul(lhs[1]).saturating_mul(rhs[1]));
+                estimated_macs = estimated_macs
+                    .saturating_add(lhs[0].saturating_mul(lhs[1]).saturating_mul(rhs[1]));
                 vec![lhs[0], rhs[1]]
             }
             "Gemm" => {
                 arity(&[2, 3])?;
-                if attrs.float("alpha", 1.0) != 1.0 || attrs.float("beta", 1.0) != 1.0 {
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "only a factor of exactly 1 leaves the result unchanged"
+                )]
+                let scaled = attrs.float("alpha", 1.0) != 1.0 || attrs.float("beta", 1.0) != 1.0;
+                if scaled {
                     return Err(OnnxImportError::UnsupportedAttribute {
-                        op: attrs.op.clone(),
+                        op: attrs.op,
                         attribute: "alpha/beta other than 1".into(),
                     });
                 }
@@ -849,17 +938,29 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 if lhs.len() != 2 || rhs.len() != 2 {
                     return Err(mismatch(&label, "Gemm needs 2-D operands"));
                 }
-                let (rows, inner) = if trans_a == 1 { (lhs[1], lhs[0]) } else { (lhs[0], lhs[1]) };
-                let (inner_rhs, cols) = if trans_b == 1 { (rhs[1], rhs[0]) } else { (rhs[0], rhs[1]) };
+                let (rows, inner) = if trans_a == 1 {
+                    (lhs[1], lhs[0])
+                } else {
+                    (lhs[0], lhs[1])
+                };
+                let (inner_rhs, cols) = if trans_b == 1 {
+                    (rhs[1], rhs[0])
+                } else {
+                    (rhs[0], rhs[1])
+                };
                 if inner != inner_rhs {
                     return Err(mismatch(&label, "Gemm inner sizes differ"));
                 }
-                if let Some((_, c)) = operands.get(2) {
-                    if broadcast(c, &[rows, cols]).as_deref() != Some(&[rows, cols][..]) {
-                        return Err(mismatch(&label, "Gemm bias does not broadcast to the result"));
-                    }
+                if let Some((_, c)) = operands.get(2)
+                    && broadcast(c, &[rows, cols]).as_deref() != Some(&[rows, cols][..])
+                {
+                    return Err(mismatch(
+                        &label,
+                        "Gemm bias does not broadcast to the result",
+                    ));
                 }
-                estimated_macs = estimated_macs.saturating_add(rows.saturating_mul(inner).saturating_mul(cols));
+                estimated_macs =
+                    estimated_macs.saturating_add(rows.saturating_mul(inner).saturating_mul(cols));
                 vec![rows, cols]
             }
             "Transpose" => {
@@ -868,14 +969,19 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 let perm: Vec<usize> = match attrs.map.get("perm") {
                     Some(Attr::Ints(perm)) => perm
                         .iter()
-                        .map(|p| usize::try_from(*p).map_err(|_| mismatch(&label, "bad permutation")))
+                        .map(|p| {
+                            usize::try_from(*p).map_err(|_| mismatch(&label, "bad permutation"))
+                        })
                         .collect::<Result<_>>()?,
                     _ => (0..shape.len()).rev().collect(),
                 };
                 let mut sorted = perm.clone();
                 sorted.sort_unstable();
                 if perm.len() != shape.len() || sorted != (0..shape.len()).collect::<Vec<_>>() {
-                    return Err(mismatch(&label, "perm is not a permutation of the dimensions"));
+                    return Err(mismatch(
+                        &label,
+                        "perm is not a permutation of the dimensions",
+                    ));
                 }
                 perm.iter().map(|p| shape[*p]).collect()
             }
@@ -888,7 +994,10 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 let mut out = operands[0].1.clone();
                 for (_, shape) in &operands[1..] {
                     if shape.len() != rank
-                        || shape.iter().enumerate().any(|(i, d)| i != ax && *d != out[i])
+                        || shape
+                            .iter()
+                            .enumerate()
+                            .any(|(i, d)| i != ax && *d != out[i])
                     {
                         return Err(mismatch(&label, "Concat operands differ outside the axis"));
                     }
@@ -902,7 +1011,7 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 arity(&[2])?;
                 if attrs.int("allowzero", 0) != 0 {
                     return Err(OnnxImportError::UnsupportedAttribute {
-                        op: attrs.op.clone(),
+                        op: attrs.op,
                         attribute: "allowzero".into(),
                     });
                 }
@@ -911,7 +1020,7 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                     .iter()
                     .find(|init| &init.name == shape_name)
                     .ok_or_else(|| mismatch(&label, "the target shape must be a constant"))?;
-                let wanted: Vec<i64> = init
+                let mut wanted: Vec<i64> = init
                     .data
                     .chunks_exact(8)
                     .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap_or_default()))
@@ -919,22 +1028,50 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
                 if wanted.is_empty() || wanted.len() > MAX_RANK {
                     return Err(mismatch(&label, "the target shape has an unsupported rank"));
                 }
-                let total = elements(&operands[0].1).ok_or_else(|| mismatch(&label, "size overflows"))?;
+                // With allowzero=0, a 0 copies the input's dimension at the same position.
+                for (i, d) in wanted.iter_mut().enumerate() {
+                    if *d == 0 {
+                        *d = operands[0]
+                            .1
+                            .get(i)
+                            .and_then(|dim| i64::try_from(*dim).ok())
+                            .ok_or_else(|| {
+                                mismatch(&label, "a 0 dimension has no input dimension to copy")
+                            })?;
+                    }
+                }
+                let total =
+                    elements(&operands[0].1).ok_or_else(|| mismatch(&label, "size overflows"))?;
                 let unknown = wanted.iter().filter(|d| **d == -1).count();
                 if unknown > 1 || wanted.iter().any(|d| *d == 0 || *d < -1) {
-                    return Err(mismatch(&label, "the target shape has a zero or several unknown dimensions"));
+                    return Err(mismatch(
+                        &label,
+                        "the target shape has a zero or several unknown dimensions",
+                    ));
                 }
                 let known: u64 = wanted
                     .iter()
                     .filter(|d| **d > 0)
-                    .try_fold(1_u64, |acc, d| acc.checked_mul(*d as u64))
+                    .try_fold(1_u64, |acc, d| acc.checked_mul(d.cast_unsigned()))
                     .ok_or_else(|| mismatch(&label, "size overflows"))?;
-                if known == 0 || (unknown == 0 && known != total) || (unknown == 1 && total % known != 0) {
-                    return Err(mismatch(&label, "the target shape does not fit the element count"));
+                if known == 0
+                    || (unknown == 0 && known != total)
+                    || (unknown == 1 && total % known != 0)
+                {
+                    return Err(mismatch(
+                        &label,
+                        "the target shape does not fit the element count",
+                    ));
                 }
                 wanted
                     .iter()
-                    .map(|d| if *d == -1 { total / known } else { *d as u64 })
+                    .map(|d| {
+                        if *d == -1 {
+                            total / known
+                        } else {
+                            d.cast_unsigned()
+                        }
+                    })
                     .collect()
             }
             _ => return Err(OnnxImportError::UnsupportedOperator(op)),
@@ -964,12 +1101,20 @@ pub fn import_onnx(bytes: &[u8]) -> Result<ImportedModel> {
             .get(&info.name)
             .ok_or_else(|| OnnxImportError::UndefinedValue(info.name.clone()))?;
         if !seen_outputs.contains(&info.name) {
-            return Err(OnnxImportError::Malformed("a graph output is not produced by a node"));
+            return Err(OnnxImportError::Malformed(
+                "a graph output is not produced by a node",
+            ));
         }
         if *inferred != declared {
-            return Err(mismatch(&info.name, "the declared output shape differs from the inferred one"));
+            return Err(mismatch(
+                &info.name,
+                "the declared output shape differs from the inferred one",
+            ));
         }
-        outputs.push(ModelTensor { name: info.name.clone(), shape: declared });
+        outputs.push(ModelTensor {
+            name: info.name.clone(),
+            shape: declared,
+        });
     }
 
     Ok(ImportedModel {
@@ -1052,35 +1197,57 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn node(op: &str, inputs: &[&str], output: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
-        let mut parts: Vec<Vec<u8>> = inputs.iter().map(|i| field_bytes(1, i.as_bytes())).collect();
+        let mut parts: Vec<Vec<u8>> = inputs
+            .iter()
+            .map(|i| field_bytes(1, i.as_bytes()))
+            .collect();
         parts.push(field_bytes(2, output.as_bytes()));
         parts.push(field_bytes(4, op.as_bytes()));
         parts.extend(attrs.iter().map(|a| field_bytes(5, a)));
         cat(&parts)
     }
     pub(crate) fn attr_int(name: &str, value: i64) -> Vec<u8> {
-        cat(&[field_bytes(1, name.as_bytes()), field_varint(3, value as u64), field_varint(20, 2)])
+        cat(&[
+            field_bytes(1, name.as_bytes()),
+            field_varint(3, value.cast_unsigned()),
+            field_varint(20, 2),
+        ])
     }
     pub(crate) fn attr_ints(name: &str, values: &[i64]) -> Vec<u8> {
         let mut parts = vec![field_bytes(1, name.as_bytes())];
-        parts.extend(values.iter().map(|v| field_varint(8, *v as u64)));
+        parts.extend(values.iter().map(|v| field_varint(8, v.cast_unsigned())));
         parts.push(field_varint(20, 7));
         cat(&parts)
     }
 
-    pub(crate) fn model(opsets: &[(&str, i64)], nodes: Vec<Vec<u8>>, inits: Vec<Vec<u8>>, ins: Vec<Vec<u8>>, outs: Vec<Vec<u8>>) -> Vec<u8> {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the value in place"
+    )]
+    pub(crate) fn model(
+        opsets: &[(&str, i64)],
+        nodes: Vec<Vec<u8>>,
+        inits: Vec<Vec<u8>>,
+        ins: Vec<Vec<u8>>,
+        outs: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
         let mut graph: Vec<Vec<u8>> = nodes.iter().map(|n| field_bytes(1, n)).collect();
         graph.extend(inits.iter().map(|t| field_bytes(5, t)));
         graph.extend(ins.iter().map(|i| field_bytes(11, i)));
         graph.extend(outs.iter().map(|o| field_bytes(12, o)));
         let mut parts = vec![field_varint(1, 9)];
         parts.extend(opsets.iter().map(|(d, v)| {
-            field_bytes(8, &cat(&[field_bytes(1, d.as_bytes()), field_varint(2, *v as u64)]))
+            field_bytes(
+                8,
+                &cat(&[
+                    field_bytes(1, d.as_bytes()),
+                    field_varint(2, v.cast_unsigned()),
+                ]),
+            )
         }));
         parts.push(field_bytes(7, &cat(&graph)));
         cat(&parts)
     }
-
 }
 
 #[cfg(test)]
@@ -1097,7 +1264,10 @@ mod tests {
                 node("Relu", &["h"], "r", &[]),
                 node("Softmax", &["r"], "y", &[attr_int("axis", 1)]),
             ],
-            vec![float_init("w", &[3, 4], &[0.5; 12]), float_init("b", &[4], &[0.0; 4])],
+            vec![
+                float_init("w", &[3, 4], &[0.5; 12]),
+                float_init("b", &[4], &[0.0; 4]),
+            ],
             vec![fixed("x", &[2, 3])],
             vec![fixed("y", &[2, 4])],
         )
@@ -1109,12 +1279,22 @@ mod tests {
         assert_eq!(imported.opset, 17);
         assert_eq!(imported.nodes.len(), 3);
         assert_eq!(imported.nodes[0].output_shape, vec![2, 4]);
-        assert_eq!(imported.inputs, vec![ModelTensor { name: "x".into(), shape: vec![2, 3] }]);
+        assert_eq!(
+            imported.inputs,
+            vec![ModelTensor {
+                name: "x".into(),
+                shape: vec![2, 3]
+            }]
+        );
         assert_eq!(imported.estimated_macs, 2 * 3 * 4);
         assert_eq!(imported.parameter_bytes, (12 + 4) * 4);
         assert_eq!(imported.intermediate_bytes, 3 * 2 * 4 * 4);
         assert!(imported.model_sha256.starts_with("sha256:"));
-        assert_eq!(imported, import_onnx(&mlp()).unwrap(), "import is deterministic");
+        assert_eq!(
+            imported,
+            import_onnx(&mlp()).unwrap(),
+            "import is deterministic"
+        );
     }
 
     #[test]
@@ -1138,8 +1318,27 @@ mod tests {
         assert_eq!(imported.nodes[3].output_shape, vec![2, 4]);
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the value in place"
+    )]
     fn refuses(bytes: Vec<u8>) -> OnnxImportError {
         import_onnx(&bytes).unwrap_err()
+    }
+
+    #[test]
+    fn a_reshape_zero_copies_the_input_dimension() {
+        let bytes = model(
+            &[("", 17)],
+            vec![node("Reshape", &["x", "s"], "y", &[])],
+            vec![int_init("s", &[0, 12])],
+            vec![fixed("x", &[2, 3, 4])],
+            vec![fixed("y", &[2, 12])],
+        );
+        assert_eq!(
+            import_onnx(&bytes).unwrap().nodes[0].output_shape,
+            vec![2, 12]
+        );
     }
 
     #[test]
@@ -1151,7 +1350,10 @@ mod tests {
             vec![fixed("x", &[1, 1])],
             vec![fixed("y", &[1, 1])],
         );
-        assert_eq!(refuses(conv), OnnxImportError::UnsupportedOperator("Conv".into()));
+        assert_eq!(
+            refuses(conv),
+            OnnxImportError::UnsupportedOperator("Conv".into())
+        );
 
         let custom_opset = model(
             &[("", 17), ("com.microsoft", 1)],
@@ -1160,14 +1362,26 @@ mod tests {
             vec![fixed("x", &[1])],
             vec![fixed("y", &[1])],
         );
-        assert_eq!(refuses(custom_opset), OnnxImportError::UnsupportedDomain("com.microsoft".into()));
+        assert_eq!(
+            refuses(custom_opset),
+            OnnxImportError::UnsupportedDomain("com.microsoft".into())
+        );
 
         let custom_node = {
             let mut n = node("Relu", &["x"], "y", &[]);
             n.extend(field_bytes(7, b"my.domain"));
-            model(&[("", 17)], vec![n], vec![], vec![fixed("x", &[1])], vec![fixed("y", &[1])])
+            model(
+                &[("", 17)],
+                vec![n],
+                vec![],
+                vec![fixed("x", &[1])],
+                vec![fixed("y", &[1])],
+            )
         };
-        assert_eq!(refuses(custom_node), OnnxImportError::UnsupportedDomain("my.domain".into()));
+        assert_eq!(
+            refuses(custom_node),
+            OnnxImportError::UnsupportedDomain("my.domain".into())
+        );
     }
 
     #[test]
@@ -1182,7 +1396,13 @@ mod tests {
             );
             assert_eq!(refuses(bytes), OnnxImportError::UnsupportedOpset(version));
         }
-        let none = model(&[], vec![node("Relu", &["x"], "y", &[])], vec![], vec![fixed("x", &[1])], vec![fixed("y", &[1])]);
+        let none = model(
+            &[],
+            vec![node("Relu", &["x"], "y", &[])],
+            vec![],
+            vec![fixed("x", &[1])],
+            vec![fixed("y", &[1])],
+        );
         assert!(matches!(refuses(none), OnnxImportError::Malformed(_)));
     }
 
@@ -1199,31 +1419,70 @@ mod tests {
 
         let mut int_input = value_info("x", &[Some(2)]);
         // Rewrite elem_type 1 (float) to 6 (int32) inside the encoded type.
-        let at = int_input.windows(2).position(|w| w == [0x08, 0x01]).unwrap();
+        let at = int_input
+            .windows(2)
+            .position(|w| w == [0x08, 0x01])
+            .unwrap();
         int_input[at + 1] = 6;
-        let bytes = model(&[("", 17)], vec![node("Relu", &["x"], "y", &[])], vec![], vec![int_input], vec![fixed("y", &[2])]);
+        let bytes = model(
+            &[("", 17)],
+            vec![node("Relu", &["x"], "y", &[])],
+            vec![],
+            vec![int_input],
+            vec![fixed("y", &[2])],
+        );
         assert_eq!(refuses(bytes), OnnxImportError::UnsupportedDType(6));
     }
 
     #[test]
     fn graph_structure_errors_are_refused() {
-        let undefined = model(&[("", 17)], vec![node("Relu", &["ghost"], "y", &[])], vec![], vec![fixed("x", &[1])], vec![fixed("y", &[1])]);
-        assert_eq!(refuses(undefined), OnnxImportError::UndefinedValue("ghost".into()));
+        let undefined = model(
+            &[("", 17)],
+            vec![node("Relu", &["ghost"], "y", &[])],
+            vec![],
+            vec![fixed("x", &[1])],
+            vec![fixed("y", &[1])],
+        );
+        assert_eq!(
+            refuses(undefined),
+            OnnxImportError::UndefinedValue("ghost".into())
+        );
 
         let reused = model(
             &[("", 17)],
-            vec![node("Relu", &["x"], "y", &[]), node("Tanh", &["x"], "y", &[])],
+            vec![
+                node("Relu", &["x"], "y", &[]),
+                node("Tanh", &["x"], "y", &[]),
+            ],
             vec![],
             vec![fixed("x", &[1])],
             vec![fixed("y", &[1])],
         );
         assert_eq!(refuses(reused), OnnxImportError::DuplicateName("y".into()));
 
-        let wrong_output = model(&[("", 17)], vec![node("Relu", &["x"], "y", &[])], vec![], vec![fixed("x", &[2])], vec![fixed("y", &[3])]);
-        assert!(matches!(refuses(wrong_output), OnnxImportError::ShapeMismatch { .. }));
+        let wrong_output = model(
+            &[("", 17)],
+            vec![node("Relu", &["x"], "y", &[])],
+            vec![],
+            vec![fixed("x", &[2])],
+            vec![fixed("y", &[3])],
+        );
+        assert!(matches!(
+            refuses(wrong_output),
+            OnnxImportError::ShapeMismatch { .. }
+        ));
 
-        let missing_output = model(&[("", 17)], vec![node("Relu", &["x"], "y", &[])], vec![], vec![fixed("x", &[2])], vec![fixed("z", &[2])]);
-        assert_eq!(refuses(missing_output), OnnxImportError::UndefinedValue("z".into()));
+        let missing_output = model(
+            &[("", 17)],
+            vec![node("Relu", &["x"], "y", &[])],
+            vec![],
+            vec![fixed("x", &[2])],
+            vec![fixed("z", &[2])],
+        );
+        assert_eq!(
+            refuses(missing_output),
+            OnnxImportError::UndefinedValue("z".into())
+        );
     }
 
     #[test]
@@ -1235,7 +1494,10 @@ mod tests {
             vec![fixed("a", &[2, 3]), fixed("b", &[4, 5])],
             vec![fixed("y", &[2, 5])],
         );
-        assert!(matches!(refuses(bad_matmul), OnnxImportError::ShapeMismatch { .. }));
+        assert!(matches!(
+            refuses(bad_matmul),
+            OnnxImportError::ShapeMismatch { .. }
+        ));
 
         let bad_broadcast = model(
             &[("", 17)],
@@ -1244,7 +1506,10 @@ mod tests {
             vec![fixed("a", &[2, 3]), fixed("b", &[4])],
             vec![fixed("y", &[2, 3])],
         );
-        assert!(matches!(refuses(bad_broadcast), OnnxImportError::ShapeMismatch { .. }));
+        assert!(matches!(
+            refuses(bad_broadcast),
+            OnnxImportError::ShapeMismatch { .. }
+        ));
 
         let bad_reshape = model(
             &[("", 17)],
@@ -1253,16 +1518,27 @@ mod tests {
             vec![fixed("x", &[2, 3])],
             vec![fixed("y", &[4, 2])],
         );
-        assert!(matches!(refuses(bad_reshape), OnnxImportError::ShapeMismatch { .. }));
+        assert!(matches!(
+            refuses(bad_reshape),
+            OnnxImportError::ShapeMismatch { .. }
+        ));
 
         let bad_perm = model(
             &[("", 17)],
-            vec![node("Transpose", &["x"], "y", &[attr_ints("perm", &[0, 0])])],
+            vec![node(
+                "Transpose",
+                &["x"],
+                "y",
+                &[attr_ints("perm", &[0, 0])],
+            )],
             vec![],
             vec![fixed("x", &[2, 3])],
             vec![fixed("y", &[2, 3])],
         );
-        assert!(matches!(refuses(bad_perm), OnnxImportError::ShapeMismatch { .. }));
+        assert!(matches!(
+            refuses(bad_perm),
+            OnnxImportError::ShapeMismatch { .. }
+        ));
     }
 
     #[test]
@@ -1274,7 +1550,10 @@ mod tests {
             vec![fixed("x", &[1])],
             vec![fixed("y", &[1])],
         );
-        assert!(matches!(refuses(unknown), OnnxImportError::UnsupportedAttribute { .. }));
+        assert!(matches!(
+            refuses(unknown),
+            OnnxImportError::UnsupportedAttribute { .. }
+        ));
 
         let scaled_gemm = {
             let alpha = cat(&[
@@ -1295,10 +1574,17 @@ mod tests {
                 vec![fixed("y", &[1, 2])],
             )
         };
-        assert!(matches!(refuses(scaled_gemm), OnnxImportError::UnsupportedAttribute { .. }));
+        assert!(matches!(
+            refuses(scaled_gemm),
+            OnnxImportError::UnsupportedAttribute { .. }
+        ));
 
         let subgraph = {
-            let graph_attr = cat(&[field_bytes(1, b"axis"), field_bytes(6, b""), field_varint(20, 5)]);
+            let graph_attr = cat(&[
+                field_bytes(1, b"axis"),
+                field_bytes(6, b""),
+                field_varint(20, 5),
+            ]);
             model(
                 &[("", 17)],
                 vec![node("Softmax", &["x"], "y", &[graph_attr])],
@@ -1307,7 +1593,10 @@ mod tests {
                 vec![fixed("y", &[2])],
             )
         };
-        assert!(matches!(refuses(subgraph), OnnxImportError::UnsupportedAttribute { .. }));
+        assert!(matches!(
+            refuses(subgraph),
+            OnnxImportError::UnsupportedAttribute { .. }
+        ));
     }
 
     #[test]
@@ -1319,7 +1608,10 @@ mod tests {
             vec![fixed("x", &[3])],
             vec![fixed("y", &[3])],
         );
-        assert!(matches!(refuses(short), OnnxImportError::BadInitializer { .. }));
+        assert!(matches!(
+            refuses(short),
+            OnnxImportError::BadInitializer { .. }
+        ));
 
         let external = {
             let tensor = cat(&[
@@ -1337,10 +1629,18 @@ mod tests {
                 vec![fixed("y", &[1])],
             )
         };
-        assert_eq!(refuses(external), OnnxImportError::UnsupportedFeature("external tensor data"));
+        assert_eq!(
+            refuses(external),
+            OnnxImportError::UnsupportedFeature("external tensor data")
+        );
 
         let half = {
-            let tensor = cat(&[field_varint(1, 1), field_varint(2, 10), field_bytes(8, b"b"), field_bytes(9, &[0, 0])]);
+            let tensor = cat(&[
+                field_varint(1, 1),
+                field_varint(2, 10),
+                field_bytes(8, b"b"),
+                field_bytes(9, &[0, 0]),
+            ]);
             model(
                 &[("", 17)],
                 vec![node("Add", &["x", "b"], "y", &[])],
@@ -1354,12 +1654,21 @@ mod tests {
 
     #[test]
     fn size_and_complexity_limits_hold() {
-        assert_eq!(import_onnx(&vec![0_u8; MAX_MODEL_BYTES + 1]).unwrap_err(), OnnxImportError::TooLarge);
+        assert_eq!(
+            import_onnx(&vec![0_u8; MAX_MODEL_BYTES + 1]).unwrap_err(),
+            OnnxImportError::TooLarge
+        );
 
         let nodes: Vec<Vec<u8>> = (0..=MAX_NODES)
             .map(|i| node("Relu", &[if i == 0 { "x" } else { "p" }], "p", &[]))
             .collect();
-        let many = model(&[("", 17)], nodes, vec![], vec![fixed("x", &[1])], vec![fixed("p", &[1])]);
+        let many = model(
+            &[("", 17)],
+            nodes,
+            vec![],
+            vec![fixed("x", &[1])],
+            vec![fixed("p", &[1])],
+        );
         assert!(matches!(refuses(many), OnnxImportError::ModelTooComplex(_)));
 
         let huge = model(
@@ -1385,14 +1694,20 @@ mod tests {
     fn functions_and_malformed_bytes_are_refused_without_panicking() {
         let mut with_function = mlp();
         with_function.extend(field_bytes(25, b"fn"));
-        assert_eq!(refuses(with_function), OnnxImportError::UnsupportedFeature("model-local functions"));
+        assert_eq!(
+            refuses(with_function),
+            OnnxImportError::UnsupportedFeature("model-local functions")
+        );
 
         let valid = mlp();
         for cut in (0..valid.len()).step_by(7) {
             // A truncated file must be refused or accepted, never crash.
             let _ = import_onnx(&valid[..cut]);
         }
-        assert!(matches!(refuses(vec![0xff; 12]), OnnxImportError::Malformed(_)));
+        assert!(matches!(
+            refuses(vec![0xff; 12]),
+            OnnxImportError::Malformed(_)
+        ));
         assert!(matches!(refuses(vec![0x00]), OnnxImportError::Malformed(_)));
         assert!(matches!(refuses(Vec::new()), OnnxImportError::Malformed(_)));
     }

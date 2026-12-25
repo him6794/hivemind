@@ -5896,18 +5896,28 @@ mod tests {
 
     #[test]
     fn save_tensor_keeps_a_canonical_safetensors_file_with_a_stable_digest() {
-        let source = r#"let t = tensor([[1.5, 2.0], [3.0, 4.0]]); let n = save_tensor("out", t); return n;"#;
+        let source =
+            r#"let t = tensor([[1.5, 2.0], [3.0, 4.0]]); let n = save_tensor("out", t); return n;"#;
         let first = run_saving(source).unwrap();
         let second = run_saving(source).unwrap();
-        assert_eq!(first.saved, second.saved, "equal programs must save equal bytes");
+        assert_eq!(
+            first.saved, second.saved,
+            "equal programs must save equal bytes"
+        );
         let saved = &first.saved[0];
         assert_eq!(saved.name, "out");
-        assert_eq!(first.value, Value::Int(saved.safetensors.len() as i64));
+        assert_eq!(
+            first.value,
+            Value::Int(i64::try_from(saved.safetensors.len()).unwrap())
+        );
         assert_eq!(
             saved.sha256,
             format!("sha256:{:x}", TestSha256::digest(&saved.safetensors))
         );
-        let header_len = u64::from_le_bytes(saved.safetensors[..8].try_into().unwrap()) as usize;
+        let header_len = usize::try_from(u64::from_le_bytes(
+            saved.safetensors[..8].try_into().unwrap(),
+        ))
+        .unwrap();
         assert_eq!(header_len % 8, 0);
         let header = std::str::from_utf8(&saved.safetensors[8..8 + header_len]).unwrap();
         assert_eq!(

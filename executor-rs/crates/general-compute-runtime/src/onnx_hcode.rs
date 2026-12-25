@@ -28,7 +28,10 @@ pub enum LowerError {
     /// Only one model input and one model output can be lowered.
     UnsupportedSignature(&'static str),
     /// The operator, or this use of it, has no hcode kernel.
-    NoKernel { op: String, reason: &'static str },
+    NoKernel {
+        op: String,
+        reason: &'static str,
+    },
     SourceTooLarge,
     WeightsTooLarge,
 }
@@ -57,7 +60,10 @@ pub struct HcodeProgram {
 }
 
 fn no_kernel(node: &ImportedNode, reason: &'static str) -> LowerError {
-    LowerError::NoKernel { op: node.op.clone(), reason }
+    LowerError::NoKernel {
+        op: node.op.clone(),
+        reason,
+    }
 }
 
 struct Emitter<'a> {
@@ -98,7 +104,8 @@ impl Emitter<'_> {
         let line = format!("let {var} = load_tensor(\"{WEIGHTS_ARTIFACT_ID}\", \"w{index}\");");
         self.line(&line);
         let shape = init.shape.clone();
-        self.vars.insert(name.to_owned(), (var.clone(), shape.clone()));
+        self.vars
+            .insert(name.to_owned(), (var.clone(), shape.clone()));
         (var, shape)
     }
 
@@ -113,11 +120,13 @@ impl Emitter<'_> {
         if from == to {
             return Ok(var.to_owned());
         }
-        let row_like = to.len() == 2
-            && (from == [to[1]] || from == [1, to[1]])
-            && to[0] <= MAX_EXPANDED_ROWS;
+        let row_like =
+            to.len() == 2 && (from == [to[1]] || from == [1, to[1]]) && to[0] <= MAX_EXPANDED_ROWS;
         if !row_like {
-            return Err(no_kernel(node, "broadcasting is only supported for a bias row"));
+            return Err(no_kernel(
+                node,
+                "broadcasting is only supported for a bias row",
+            ));
         }
         let row = self.fresh();
         let line = format!("let {row} = reshape({var}, [1, {}]);", to[1]);
@@ -145,10 +154,14 @@ fn last_axis(node: &ImportedNode, rank: usize, default: i64) -> Option<usize> {
 /// Lowers the model. See the module documentation for what has a kernel.
 pub fn lower_to_hcode(model: &ImportedModel) -> Result<HcodeProgram, LowerError> {
     let [input] = model.inputs.as_slice() else {
-        return Err(LowerError::UnsupportedSignature("exactly one input is supported"));
+        return Err(LowerError::UnsupportedSignature(
+            "exactly one input is supported",
+        ));
     };
     let [output] = model.outputs.as_slice() else {
-        return Err(LowerError::UnsupportedSignature("exactly one output is supported"));
+        return Err(LowerError::UnsupportedSignature(
+            "exactly one output is supported",
+        ));
     };
     let mut emitter = Emitter {
         model,
@@ -158,9 +171,17 @@ pub fn lower_to_hcode(model: &ImportedModel) -> Result<HcodeProgram, LowerError>
         used_weights: Vec::new(),
     };
     let input_var = emitter.fresh();
-    let dims = |shape: &[u64]| shape.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let dims = |shape: &[u64]| {
+        shape
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     emitter.line(&format!("let {input_var} = cast(tensor(input), \"f64\");"));
-    emitter.vars.insert(input.name.clone(), (input_var, input.shape.clone()));
+    emitter
+        .vars
+        .insert(input.name.clone(), (input_var, input.shape.clone()));
 
     for node in &model.nodes {
         let result = match node.op.as_str() {
@@ -226,7 +247,8 @@ pub fn lower_to_hcode(model: &ImportedModel) -> Result<HcodeProgram, LowerError>
                 emitter.line(&format!("let {var} = matmul({left}, {right});"));
                 if let Some(bias) = node.inputs.get(2) {
                     let (bias_var, bias_shape) = emitter.value(bias);
-                    let bias_var = emitter.expand(node, &bias_var, &bias_shape, &node.output_shape)?;
+                    let bias_var =
+                        emitter.expand(node, &bias_var, &bias_shape, &node.output_shape)?;
                     let sum = emitter.fresh();
                     emitter.line(&format!("let {sum} = {var} + {bias_var};"));
                     var = sum;
@@ -235,10 +257,8 @@ pub fn lower_to_hcode(model: &ImportedModel) -> Result<HcodeProgram, LowerError>
             }
             "Transpose" => {
                 let (operand, shape) = emitter.value(&node.inputs[0]);
-                let swaps = matches!(
-                    node.attributes.get("perm"),
-                    None | Some(Attr::Ints(_))
-                ) && shape.len() == 2
+                let swaps = matches!(node.attributes.get("perm"), None | Some(Attr::Ints(_)))
+                    && shape.len() == 2
                     && match node.attributes.get("perm") {
                         Some(Attr::Ints(perm)) => perm.as_slice() == [1, 0],
                         _ => true,
@@ -298,7 +318,9 @@ fn safetensors(model: &ImportedModel, used: &[usize]) -> Result<Vec<u8>, LowerEr
     for (position, index) in used.iter().enumerate() {
         let init = &model.initializers[*index];
         if init.dtype != DType::Float32 {
-            return Err(LowerError::UnsupportedSignature("an integer tensor is used as data"));
+            return Err(LowerError::UnsupportedSignature(
+                "an integer tensor is used as data",
+            ));
         }
         let start = data.len();
         data.extend_from_slice(&init.data);
@@ -308,7 +330,12 @@ fn safetensors(model: &ImportedModel, used: &[usize]) -> Result<Vec<u8>, LowerEr
         if position > 0 {
             header.push(',');
         }
-        let shape = init.shape.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        let shape = init
+            .shape
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let _ = write!(
             header,
             "\"w{index}\":{{\"dtype\":\"F32\",\"shape\":[{shape}],\"data_offsets\":[{start},{}]}}",
@@ -316,7 +343,10 @@ fn safetensors(model: &ImportedModel, used: &[usize]) -> Result<Vec<u8>, LowerEr
         );
     }
     header.push('}');
-    let mut bundle = u64::try_from(header.len()).unwrap_or(0).to_le_bytes().to_vec();
+    let mut bundle = u64::try_from(header.len())
+        .unwrap_or(0)
+        .to_le_bytes()
+        .to_vec();
     bundle.extend_from_slice(header.as_bytes());
     bundle.extend_from_slice(&data);
     Ok(bundle)
@@ -327,22 +357,37 @@ mod tests {
     use super::*;
     use crate::onnx_import::fixtures::*;
     use crate::onnx_import::import_onnx;
-    use managed_function_runtime::{ExecutionLimits, ManagedExecutor, TensorArtifacts, render_output};
+    use managed_function_runtime::{
+        ExecutionLimits, ManagedExecutor, TensorArtifacts, render_output,
+    };
     use sha2::{Digest, Sha256};
 
     /// Runs the program in the real hcode runtime and returns its output as nested JSON.
-    fn execute(program: &HcodeProgram, input: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn execute(
+        program: &HcodeProgram,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let mut artifacts = TensorArtifacts::default();
         if program.weights.len() > 8 + 2 {
             let digest = format!("sha256:{:x}", Sha256::digest(&program.weights));
             artifacts
-                .insert(WEIGHTS_ARTIFACT_ID.to_owned(), program.weights.clone(), &digest)
+                .insert(
+                    WEIGHTS_ARTIFACT_ID.to_owned(),
+                    program.weights.clone(),
+                    &digest,
+                )
                 .map_err(|error| error.to_string())?;
         }
         let mut limits = ExecutionLimits::for_managed_function_budget(5_000_000);
         limits.max_collection_items = 1_000_000;
         let result = ManagedExecutor
-            .execute_json_input_with_artifacts(&program.source, limits, &input.to_string(), &artifacts, None)
+            .execute_json_input_with_artifacts(
+                &program.source,
+                limits,
+                &input.to_string(),
+                &artifacts,
+                None,
+            )
             .map_err(|error| error.to_string())?;
         serde_json::from_str(&render_output(&result.value)).map_err(|error| error.to_string())
     }
@@ -355,31 +400,52 @@ mod tests {
 
     type Mat = Vec<Vec<f64>>;
 
+    #[expect(clippy::cast_possible_truncation, reason = "the weights are F32")]
     fn weights(count: usize, seed: f64) -> Vec<f32> {
-        (0..count).map(|i| (((i as f64 + 1.0) * seed).sin() * 0.7) as f32).collect()
+        (0..count)
+            .map(|i| (((i as f64 + 1.0) * seed).sin() * 0.7) as f32)
+            .collect()
     }
     fn as_mat(values: &[f32], rows: usize, cols: usize) -> Mat {
-        (0..rows).map(|r| (0..cols).map(|c| f64::from(values[r * cols + c])).collect()).collect()
+        (0..rows)
+            .map(|r| (0..cols).map(|c| f64::from(values[r * cols + c])).collect())
+            .collect()
     }
     fn matmul(a: &Mat, b: &Mat) -> Mat {
         (0..a.len())
-            .map(|i| (0..b[0].len()).map(|j| (0..b.len()).map(|k| a[i][k] * b[k][j]).sum()).collect())
+            .map(|i| {
+                (0..b[0].len())
+                    .map(|j| (0..b.len()).map(|k| a[i][k] * b[k][j]).sum())
+                    .collect()
+            })
             .collect()
     }
     fn transpose(a: &Mat) -> Mat {
-        (0..a[0].len()).map(|j| (0..a.len()).map(|i| a[i][j]).collect()).collect()
+        (0..a[0].len())
+            .map(|j| (0..a.len()).map(|i| a[i][j]).collect())
+            .collect()
     }
     fn add_row(a: &Mat, row: &[f64]) -> Mat {
-        a.iter().map(|r| r.iter().zip(row).map(|(x, y)| x + y).collect()).collect()
+        a.iter()
+            .map(|r| r.iter().zip(row).map(|(x, y)| x + y).collect())
+            .collect()
     }
     fn relu(a: &Mat) -> Mat {
-        a.iter().map(|r| r.iter().map(|x| x.max(0.0)).collect()).collect()
+        a.iter()
+            .map(|r| r.iter().map(|x| x.max(0.0)).collect())
+            .collect()
     }
     fn gelu_tanh(a: &Mat) -> Mat {
         a.iter()
             .map(|r| {
                 r.iter()
-                    .map(|x| 0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044_715 * x * x * x)).tanh()))
+                    .map(|x| {
+                        0.5 * x
+                            * (1.0
+                                + ((2.0 / std::f64::consts::PI).sqrt()
+                                    * (x + 0.044_715 * x * x * x))
+                                    .tanh())
+                    })
                     .collect()
             })
             .collect()
@@ -405,7 +471,10 @@ mod tests {
             assert_eq!(row.len(), want.len(), "column count");
             for (got, want) in row.iter().zip(want) {
                 let got = got.as_f64().expect("number");
-                assert!((got - want).abs() <= 1e-9 * (1.0 + want.abs()), "{got} vs {want}");
+                assert!(
+                    (got - want).abs() <= 1e-9 * (1.0 + want.abs()),
+                    "{got} vs {want}"
+                );
             }
         }
     }
@@ -427,8 +496,15 @@ mod tests {
         );
         let program = lowered(&bytes).unwrap();
         assert_eq!(program.input_shape, vec![3, 4]);
-        let x: Mat = vec![vec![0.5, -1.0, 2.0, 0.25], vec![1.5, 0.0, -0.5, 1.0], vec![-2.0, 1.0, 0.75, -0.125]];
-        let hidden = add_row(&matmul(&x, &transpose(&as_mat(&w, 5, 4))), &b.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
+        let x: Mat = vec![
+            vec![0.5, -1.0, 2.0, 0.25],
+            vec![1.5, 0.0, -0.5, 1.0],
+            vec![-2.0, 1.0, 0.75, -0.125],
+        ];
+        let hidden = add_row(
+            &matmul(&x, &transpose(&as_mat(&w, 5, 4))),
+            &b.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
+        );
         let expected = softmax(&relu(&hidden));
         assert_close(&execute(&program, &to_json(&x)).unwrap(), &expected);
     }
@@ -437,7 +513,7 @@ mod tests {
     fn matmul_add_gelu_transpose_reshape_and_concat_match_the_reference() {
         // m = x[2,3] @ w[3,2]; a = m + c[2,2]; g = gelu(a); t = transpose(g)[2,2];
         // r = reshape(t, [4,1]) ; k = concat(r, r) along axis 0 -> [8,1]
-        let (w, c) = (weights(6, 0.9), weights(4, 0.21));
+        let (w, bias) = (weights(6, 0.9), weights(4, 0.21));
         let gelu_tanh_attr = cat(&[
             field_bytes(1, b"approximate"),
             field_bytes(4, b"tanh"),
@@ -453,7 +529,11 @@ mod tests {
                 node("Reshape", &["t", "shape"], "r", &[]),
                 node("Concat", &["r", "r"], "k", &[attr_int("axis", 0)]),
             ],
-            vec![float_init("w", &[3, 2], &w), float_init("c", &[2, 2], &c), int_init("shape", &[4, 1])],
+            vec![
+                float_init("w", &[3, 2], &w),
+                float_init("c", &[2, 2], &bias),
+                int_init("shape", &[4, 1]),
+            ],
             vec![fixed("x", &[2, 3])],
             vec![fixed("k", &[8, 1])],
         );
@@ -461,7 +541,7 @@ mod tests {
         let x: Mat = vec![vec![0.3, -0.8, 1.2], vec![1.1, 0.4, -0.6]];
         let a: Mat = matmul(&x, &as_mat(&w, 3, 2))
             .iter()
-            .zip(as_mat(&c, 2, 2))
+            .zip(as_mat(&bias, 2, 2))
             .map(|(r, cr)| r.iter().zip(cr).map(|(p, q)| p + q).collect())
             .collect();
         let t = transpose(&gelu_tanh(&a));
@@ -482,7 +562,10 @@ mod tests {
         let (first, second) = (lowered(&bytes).unwrap(), lowered(&bytes).unwrap());
         assert_eq!(first, second);
         let input = serde_json::json!([[0.25, -0.5]]);
-        assert_eq!(execute(&first, &input).unwrap(), execute(&second, &input).unwrap());
+        assert_eq!(
+            execute(&first, &input).unwrap(),
+            execute(&second, &input).unwrap()
+        );
     }
 
     fn refused(bytes: &[u8]) -> LowerError {
@@ -492,8 +575,16 @@ mod tests {
     #[test]
     fn operators_without_a_kernel_are_refused_with_the_reason() {
         for op in ["Exp", "Log", "Tanh"] {
-            let bytes = model(&[("", 17)], vec![node(op, &["x"], "y", &[])], vec![], vec![fixed("x", &[2])], vec![fixed("y", &[2])]);
-            assert!(matches!(refused(&bytes), LowerError::NoKernel { op: ref name, .. } if name == op));
+            let bytes = model(
+                &[("", 17)],
+                vec![node(op, &["x"], "y", &[])],
+                vec![],
+                vec![fixed("x", &[2])],
+                vec![fixed("y", &[2])],
+            );
+            assert!(
+                matches!(refused(&bytes), LowerError::NoKernel { op: ref name, .. } if name == op)
+            );
         }
         let softmax_axis0 = model(
             &[("", 17)],
@@ -502,7 +593,10 @@ mod tests {
             vec![fixed("x", &[2, 3])],
             vec![fixed("y", &[2, 3])],
         );
-        assert!(matches!(refused(&softmax_axis0), LowerError::NoKernel { .. }));
+        assert!(matches!(
+            refused(&softmax_axis0),
+            LowerError::NoKernel { .. }
+        ));
         let concat_axis1 = model(
             &[("", 17)],
             vec![node("Concat", &["x", "x"], "y", &[attr_int("axis", 1)])],
@@ -510,12 +604,26 @@ mod tests {
             vec![fixed("x", &[2, 3])],
             vec![fixed("y", &[2, 6])],
         );
-        assert!(matches!(refused(&concat_axis1), LowerError::NoKernel { .. }));
-        let erf_gelu = model(&[("", 20)], vec![node("Gelu", &["x"], "y", &[])], vec![], vec![fixed("x", &[2])], vec![fixed("y", &[2])]);
+        assert!(matches!(
+            refused(&concat_axis1),
+            LowerError::NoKernel { .. }
+        ));
+        let erf_gelu = model(
+            &[("", 20)],
+            vec![node("Gelu", &["x"], "y", &[])],
+            vec![],
+            vec![fixed("x", &[2])],
+            vec![fixed("y", &[2])],
+        );
         assert!(matches!(refused(&erf_gelu), LowerError::NoKernel { .. }));
         let perm = model(
             &[("", 17)],
-            vec![node("Transpose", &["x"], "y", &[attr_ints("perm", &[0, 2, 1])])],
+            vec![node(
+                "Transpose",
+                &["x"],
+                "y",
+                &[attr_ints("perm", &[0, 2, 1])],
+            )],
             vec![],
             vec![fixed("x", &[1, 2, 3])],
             vec![fixed("y", &[1, 3, 2])],
@@ -552,7 +660,10 @@ mod tests {
             vec![fixed("a", &[2]), fixed("b", &[2])],
             vec![fixed("y", &[2])],
         );
-        assert!(matches!(refused(&two_inputs), LowerError::UnsupportedSignature(_)));
+        assert!(matches!(
+            refused(&two_inputs),
+            LowerError::UnsupportedSignature(_)
+        ));
     }
 
     #[test]

@@ -170,7 +170,10 @@ impl Tensor {
         let (dtype, mut data) = match &self.elements {
             Elements::I64(values) => (
                 "I64",
-                values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
             ),
             Elements::F64(values) => {
                 if values.iter().any(|v| !v.is_finite()) {
@@ -181,7 +184,10 @@ impl Tensor {
                 }
                 (
                     "F64",
-                    values.iter().flat_map(|v| (v + 0.0).to_le_bytes()).collect(),
+                    values
+                        .iter()
+                        .flat_map(|v| (v + 0.0).to_le_bytes())
+                        .collect(),
                 )
             }
         };
