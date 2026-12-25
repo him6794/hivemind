@@ -25,5 +25,6 @@ impl Clone for DatabaseManager {
     }
 }
 
+pub mod client_error;
 pub mod postgres;
 pub mod redis_store;

@@ -53,6 +53,8 @@ tonic = { version = "0.13", features = ["transport", "codegen", "prost", "tls-ri
 prost = "0.13"
 tower = { version = "0.5", features = ["timeout", "limit", "util"] }
 axum = { version = "0.7", features = ["macros", "json", "multipart"] }
+tower-layer = "0.3"
+http-body-util = "0.1"
 tower-http = { version = "0.5", features = ["cors", "trace", "auth", "fs"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "derive", "chrono", "uuid", "json", "migrate"] }
 deadpool-redis = "0.14"

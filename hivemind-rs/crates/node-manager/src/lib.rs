@@ -12,6 +12,7 @@ pub mod llm_layers;
 pub mod outbound_session;
 pub mod pipeline_files;
 pub mod pipeline_nodes;
+pub mod public_errors;
 pub mod service;
 pub mod spot_checks;
 pub mod worker_repository;

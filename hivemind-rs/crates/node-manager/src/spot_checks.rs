@@ -57,7 +57,7 @@ impl GrpcSpotCheckService {
             .auth
             .validate_session(token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Err(Status::permission_denied("administrators only"));
         }

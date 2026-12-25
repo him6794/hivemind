@@ -323,6 +323,23 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
     check "no spot check disagreed" 0 "$(q "SELECT count(*) FROM managed_spot_checks WHERE verdict='mismatch'")"
 
     test_sign_in
+    test_database_error
+}
+
+test_database_error() {
+    echo "== the database cannot answer"
+    local session out
+    session=$(token 0)
+    q "ALTER TABLE account_sessions RENAME TO account_sessions_away" >/dev/null
+    out=$(net -w ' %{http_code}' -H "authorization: Bearer $session" http://master:8082/api/tokens)
+    q "ALTER TABLE account_sessions_away RENAME TO account_sessions" >/dev/null
+    echo "$out"
+    check "a client is told to try again, not to sign in again" 503 "${out##* }"
+    check "the answer does not name the table" "" "$(grep -o account_sessions <<<"$out" || true)"
+    check "the log of Nodepool has the text under the reference" 1 \
+        "$(docker logs "$P-nodepool" 2>&1 | grep "$(grep -oE 'reference [0-9a-f]{12}' <<<"$out" | cut -d' ' -f2)" | grep -c account_sessions)"
+    check "the session still works afterwards" 200 \
+        "$(net -o /dev/null -w '%{http_code}' -H "authorization: Bearer $session" http://master:8082/api/balance)"
 }
 
 test_sign_in() {

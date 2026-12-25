@@ -78,7 +78,7 @@ fn vpn_status(error: VpnEnrollmentError) -> Status {
             Status::unauthenticated("active account authorization required")
         }
         VpnEnrollmentError::Database(_) | VpnEnrollmentError::Configuration(_) => {
-            Status::internal("VPN identity lookup failed")
+            Status::unavailable("VPN identity lookup failed")
         }
         VpnEnrollmentError::Controller(PeerVerificationError::NodeNotFound) => {
             Status::failed_precondition("enrolled VPN node has not joined yet")
@@ -139,7 +139,7 @@ impl GrpcHcodeArtifactSourceService {
         self.vpn
             .authenticate_vpn_owner(token)
             .await
-            .map_err(|_| Status::unauthenticated("active account authorization required"))
+            .map_err(crate::public_errors::session_status)
     }
 
     // A cheap ownership check precedes the controller request. The transaction

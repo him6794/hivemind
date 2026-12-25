@@ -1595,6 +1595,12 @@ async fn run_migrations_inner(pool: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_billing_pending ON tasks (status)
+         WHERE billing_settled = false",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_tasks_worker_id ON tasks(worker_id);")
         .execute(&mut *tx)
         .await?;

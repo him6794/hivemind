@@ -1242,7 +1242,7 @@ impl GrpcJobService {
             .validate_session(token)
             .await
             .map(|claims| claims.sub)
-            .map_err(|_| Status::unauthenticated("Invalid token"))
+            .map_err(crate::public_errors::session_status)
     }
 
     async fn load_view(&self, owner: &str, job_id: Uuid) -> Result<Option<JobView>, Status> {

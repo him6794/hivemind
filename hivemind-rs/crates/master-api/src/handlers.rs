@@ -1315,8 +1315,8 @@ pub async fn quote_task(
                 }),
             )
         }
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(QuoteResponse {
                 success: false,
                 quoted_cpt: 0,
@@ -1390,6 +1390,16 @@ pub struct ApiTokenStatusResponse {
     pub message: String,
 }
 
+/// The HTTP status for a call Nodepool did not answer: a client signs in again on 401 and tries again on 503.
+fn failure_code(status: &tonic::Status) -> StatusCode {
+    match status.code() {
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 /// Maps the status Nodepool answers with to the HTTP status a client should see.
 fn token_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
@@ -1397,6 +1407,7 @@ fn token_status_code(status: &tonic::Status) -> StatusCode {
         tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
         tonic::Code::NotFound => StatusCode::NOT_FOUND,
         tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
@@ -2351,10 +2362,10 @@ async fn create_task_from_submission(
         Ok(ref r) => r.quoted_cpt,
         Err(e) => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                failure_code(&e),
                 Json(TaskResponse {
                     success: false,
-                    message: format!("Quote failed: {}", e),
+                    message: format!("Quote failed: {}", e.message()),
                     task: None,
                 }),
             )
@@ -2461,10 +2472,10 @@ async fn create_task_from_submission(
             )
         }
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(TaskResponse {
                 success: false,
-                message: format!("gRPC error: {}", e),
+                message: e.message().to_string(),
                 task: None,
             }),
         ),
@@ -2554,8 +2565,8 @@ pub async fn list_tasks(
                 tasks: vec![],
             }),
         ),
-        Err(_error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(TaskListResponse {
                 success: false,
                 tasks: vec![],
@@ -2580,10 +2591,7 @@ pub async fn get_balance(
         ),
         // A rejected credential is the caller's problem, not a server fault.
         Err(status) => (
-            match status.code() {
-                tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            },
+            failure_code(&status),
             Json(BalanceResponse {
                 success: false,
                 balance: 0,
@@ -2656,8 +2664,8 @@ pub async fn list_workers(
                 workers: resp.workers.into_iter().map(WorkerInfo::from).collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(WorkerListResponse {
                 success: false,
                 workers: vec![],
@@ -2752,10 +2760,10 @@ pub async fn register_worker(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: e.message().to_string(),
             }),
         ),
     }
@@ -2787,10 +2795,10 @@ pub async fn remove_worker(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: e.message().to_string(),
             }),
         ),
     }
@@ -2857,12 +2865,8 @@ pub async fn get_task_log(
             )
         }
         Err(e) => (
-            if e.code() == tonic::Code::Unauthenticated {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
     }
 }
@@ -3033,12 +3037,8 @@ pub async fn get_task_result(
             }
         }
         Err(e) => (
-            if e.code() == tonic::Code::Unauthenticated {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
     }
 }
@@ -3066,8 +3066,8 @@ pub async fn stop_task(
             Json(serde_json::json!({"success":false,"message":resp.status_message})),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
     }
 }
@@ -3105,8 +3105,8 @@ pub async fn get_provider_earnings(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(ProviderEarningsResponse {
                 success: false,
                 total_earned_cpt: 0,
@@ -3146,11 +3146,11 @@ pub async fn get_provider_worker_settings(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(ProviderWorkerSettingsResponse {
                 success: false,
                 worker_id,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 settings: None,
             }),
         ),
@@ -3199,11 +3199,11 @@ pub async fn update_provider_worker_settings(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(ProviderWorkerSettingsResponse {
                 success: false,
                 worker_id,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 settings: None,
             }),
         ),
@@ -3250,8 +3250,8 @@ pub async fn get_admin_billing_overview(
                 currency: resp.currency,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminBillingOverviewResponse {
                 success: false,
                 total_payer_debit_cpt: 0,
@@ -3282,8 +3282,8 @@ pub async fn get_admin_artifact_overview(
                 expiring_in_24h: resp.expiring_in_24h,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminArtifactOverviewResponse {
                 success: false,
                 total_artifacts: 0,
@@ -3316,8 +3316,8 @@ pub async fn cleanup_admin_artifacts(
                 file_delete_errors: resp.file_delete_errors,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminArtifactCleanupResponse {
                 success: false,
                 dry_run,
@@ -3356,8 +3356,8 @@ pub async fn get_admin_scheduling_cache_metrics(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminSchedulingCacheMetricsResponse {
                 success: false,
                 total_completed_tasks: 0,
@@ -3394,14 +3394,14 @@ pub async fn get_admin_scheduling_cache_alert(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(AdminSchedulingCacheAlertResponse {
                 success: false,
                 low_threshold: low,
                 high_threshold: high,
                 cache_hit_rate: 0.0,
                 severity: "unknown".into(),
-                message: e.to_string(),
+                message: e.message().to_string(),
             }),
         ),
     }
@@ -3437,8 +3437,8 @@ pub async fn list_admin_scheduling_cache_anomalies(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminSchedulingCacheAnomalyListResponse {
                 success: false,
                 entries: vec![],
@@ -3481,10 +3481,10 @@ pub async fn get_provider_worker_trust_profile(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(WorkerTrustProfileResponse {
                 success: false,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 trust: None,
             }),
         ),
@@ -3527,13 +3527,13 @@ pub async fn update_worker_trust_control(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(WorkerTrustControlResponse {
                 success: false,
                 worker_id,
                 banned: false,
                 score: 0,
-                message: e.to_string(),
+                message: e.message().to_string(),
             }),
         ),
     }
@@ -3566,8 +3566,8 @@ pub async fn list_admin_worker_trust(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminWorkerTrustListResponse {
                 success: false,
                 entries: vec![],
@@ -3603,8 +3603,8 @@ pub async fn list_admin_audit_logs(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminAuditLogListResponse {
                 success: false,
                 entries: vec![],

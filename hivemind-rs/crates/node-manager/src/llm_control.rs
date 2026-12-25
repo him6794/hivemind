@@ -1110,7 +1110,7 @@ impl GrpcModelSwarmTrackerService {
             .auth
             .validate_session(token)
             .await
-            .map_err(|e| Status::unauthenticated(format!("invalid worker token: {e}")))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker = self
             .state
             .node_manager
@@ -2005,7 +2005,7 @@ impl GrpcLlmInferenceService {
             .auth
             .validate_session(token)
             .await
-            .map_err(|e| Status::unauthenticated(format!("authentication failed: {e}")))?;
+            .map_err(crate::public_errors::session_status)?;
         Ok(claims.sub)
     }
 

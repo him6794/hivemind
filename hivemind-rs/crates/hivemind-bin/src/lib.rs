@@ -1277,6 +1277,7 @@ async fn run_service_inner(
             if let Err(e) = tonic::transport::Server::builder()
                 .http2_keepalive_interval(keep_alive)
                 .http2_keepalive_timeout(keep_alive)
+                .layer(hivemind_node_manager::public_errors::PublicErrors)
                 .add_service(user_svc)
                 .add_service(node_svc)
                 .add_service(

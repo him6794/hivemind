@@ -12,6 +12,13 @@ use tonic::{Request, Response, Status};
 use crate::wireguard_config::{get_platform_endpoint, get_platform_public_key};
 use crate::VpnService as VpnSvc;
 
+/// The text of an error for a client. Errors of the connection to Headscale carry its address.
+fn client_text(what: &str, error: &anyhow::Error) -> String {
+    hivemind_database::client_error::client_text_without(what, error, |cause| {
+        cause.is::<reqwest::Error>()
+    })
+}
+
 pub struct GrpcVpnService {
     vpn: Arc<VpnSvc>,
 }
@@ -55,7 +62,7 @@ impl VpnService for GrpcVpnService {
             }
             Err(e) => Ok(Response::new(JoinVpnResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("join_vpn", &e),
                 virtual_ip: String::new(),
                 auth_key: String::new(),
                 derp_map: String::new(),
@@ -110,7 +117,7 @@ impl VpnService for GrpcVpnService {
             })),
             Err(e) => Ok(Response::new(LeaveVpnResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("leave_vpn", &e),
             })),
         }
     }
@@ -131,7 +138,7 @@ impl VpnService for GrpcVpnService {
             })),
             Err(e) => Ok(Response::new(UpdateVpnStatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("update_vpn_status", &e),
             })),
         }
     }
@@ -161,7 +168,7 @@ impl VpnService for GrpcVpnService {
             })),
             Err(e) => Ok(Response::new(IssueUserVpnConfigResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("issue_user_vpn_config", &e),
                 login_server: String::new(),
                 auth_key: String::new(),
                 virtual_ip: String::new(),

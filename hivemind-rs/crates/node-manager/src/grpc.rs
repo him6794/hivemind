@@ -2,6 +2,7 @@
 
 use crate::account;
 use hivemind_config::{HivemindConfig, ManagedConsensusRolloutMode};
+use hivemind_database::client_error::client_text;
 use hivemind_proto::{
     batch_runtime_service_server::BatchRuntimeService,
     general_compute_artifact_service_server::GeneralComputeArtifactService,
@@ -387,7 +388,7 @@ impl GrpcUserService {
             .auth
             .validate_session(token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))
+            .map_err(crate::public_errors::session_status)
     }
 }
 
@@ -546,7 +547,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let role = match enrollment::EnrollmentRole::parse(&req.role) {
             Ok(role) => role,
             Err(error) => {
@@ -664,7 +665,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !req.username.is_empty() && req.username != claims.sub {
             return Err(Status::permission_denied("Forbidden"));
         }
@@ -695,7 +696,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let from_user = claims.sub.trim().to_string();
         let to_user = req.to_username.trim().to_string();
         if to_user.is_empty() {
@@ -1029,7 +1030,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&request.into_inner().token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let account = account::find_active_account(pool, &claims.sub)
             .await
@@ -1102,7 +1103,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let rejected = |message: &str| {
             Ok(Response::new(hivemind_proto::BindEmailResponse {
                 success: false,
@@ -1169,7 +1170,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&request.into_inner().token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let account = account::find_active_account(pool, &claims.sub)
             .await
@@ -1196,7 +1197,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let failure = |message: &str| ChangePasswordResponse {
             success: false,
             status_message: message.into(),
@@ -1519,7 +1520,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let outcome = crate::allowance::claim(pool, &self.allowance, &claims.sub)
             .await
@@ -1652,7 +1653,7 @@ async fn authorize_worker_identity(
         .auth
         .validate_session(token)
         .await
-        .map_err(|_| Status::unauthenticated("Invalid token"))?;
+        .map_err(crate::public_errors::session_status)?;
     let worker = state
         .node_manager
         .get_worker(worker_id)
@@ -2070,7 +2071,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_safe_worker_id(&worker_id) {
             return Ok(Response::new(StatusResponse {
                 success: false,
@@ -2222,7 +2223,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             }
             Err(e) => Ok(Response::new(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("register_worker_node", &e),
                 effective_cpu_threads: None,
                 worker_policy_generation: 0,
             })),
@@ -2379,7 +2380,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(RunningStatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("report_status", &e),
                 effective_cpu_threads: None,
                 worker_policy_generation: 0,
             })),
@@ -2507,7 +2508,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskOutputUploadResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_output_upload", &e),
             })),
         }
     }
@@ -2589,7 +2590,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskResultUploadResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_result_upload", &e),
             })),
         }
     }
@@ -2707,7 +2708,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskUsageResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_usage", &e),
             })),
         }
     }
@@ -2722,7 +2723,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let workers = self
             .state
             .node_manager
@@ -2763,7 +2764,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker = self
             .state
             .node_manager
@@ -2809,7 +2810,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         Ok(Response::new(
             hivemind_proto::GetPerformanceContractResponse {
                 success: true,
@@ -3431,7 +3432,7 @@ impl GrpcMasterNodeService {
             }
             Err(e) => Ok(Response::new(StopTaskResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("stop_task_for_owner", &e),
             })),
         }
     }
@@ -3613,7 +3614,7 @@ impl hivemind_proto::output_storage_service_server::OutputStorageService
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let index = match req.shard_index {
             Some(index) => Some(
                 i16::try_from(index)
@@ -3729,7 +3730,7 @@ impl GeneralComputeArtifactService for GrpcGeneralComputeArtifactService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         // Only the task's owner may see what it kept. A missing task and a
         // foreign task answer identically, so ids cannot be probed.
         let owned = matches!(
@@ -3804,7 +3805,7 @@ impl GeneralComputeArtifactService for GrpcGeneralComputeArtifactService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let task = self
             .state
             .scheduler
@@ -3888,7 +3889,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         self.create_task_for_owner(&claims.sub, req).await
     }
 
@@ -3902,7 +3903,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if req.task_ids.len() > 100 || req.task_ids.iter().any(|id| !is_safe_task_id(id)) {
             return Err(Status::invalid_argument(
                 "Provide at most 100 valid task IDs",
@@ -3947,7 +3948,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         match self.state.scheduler.get_task(&req.task_id).await {
             Ok(Some(t)) => {
                 if t.owner != claims.sub {
@@ -4111,7 +4112,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         self.stop_task_for_owner(&claims.sub, &req.task_id).await
     }
 
@@ -4128,7 +4129,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         match self.state.scheduler.get_task(&req.task_id).await {
             Ok(Some(t)) => {
                 if t.owner != claims.sub {
@@ -4163,7 +4164,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(task) = self
             .state
             .scheduler
@@ -4335,7 +4336,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminBillingOverviewResponse {
                 success: false,
@@ -4374,7 +4375,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminArtifactOverviewResponse {
                 success: false,
@@ -4410,7 +4411,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(CleanupAdminArtifactsResponse {
                 success: false,
@@ -4462,7 +4463,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminSchedulingCacheMetricsResponse {
                 success: false,
@@ -4516,7 +4517,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminSchedulingCacheAlertResponse {
                 success: false,
@@ -4587,7 +4588,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminSchedulingCacheAnomaliesResponse {
                 success: false,
@@ -4633,7 +4634,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker = self
             .state
             .node_manager
@@ -4699,7 +4700,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(UpdateWorkerTrustControlResponse {
                 success: false,
@@ -4749,7 +4750,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminWorkerTrustResponse {
                 success: false,
@@ -4810,7 +4811,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminAuditLogsResponse {
                 success: false,
@@ -4856,7 +4857,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if validate_quote_resources(
             req.cpu_score,
             req.gpu_score,
@@ -4902,7 +4903,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let total: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT
@@ -4974,7 +4975,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker_id = req.worker_id.trim();
         if worker_id.is_empty() {
             return Err(Status::invalid_argument("worker_id is required"));
@@ -5083,7 +5084,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(worker) = self
             .state
             .node_manager
@@ -5124,7 +5125,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(current) = self
             .state
             .node_manager

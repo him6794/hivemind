@@ -2375,6 +2375,7 @@ dependencies = [
  "hivemind-vpn-service",
  "hivemind-wasm-runtime",
  "hivemind-worker-executor",
+ "http-body-util",
  "prost",
  "rand 0.8.7",
  "reqwest 0.12.28",
@@ -2387,6 +2388,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tower-layer",
  "tracing",
  "uuid",
 ]
