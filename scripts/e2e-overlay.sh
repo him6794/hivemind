@@ -14,6 +14,7 @@
 #   scripts/e2e-overlay.sh test-answer-check
 #                                  a verifier tells an honest Q8_0 model from a Q2_K build passed off as one
 #                                  needs also HIVEMIND_E2E_MODEL_Q2, a Q2_K GGUF of the same model
+#   scripts/e2e-overlay.sh test-unreached   two Workers are killed and their tasks move (also part of test)
 #   scripts/e2e-overlay.sh down    remove everything this script started
 # Every role runs in its own container, so ports never clash with a stack on this machine, and
 # clients reach Nodepool and each other only as deploy/headscale/policy.hujson allows.
@@ -325,6 +326,7 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
     test_openai_api
     test_sign_in
     test_database_error
+    test_unreached_worker
     test_other_websites
     test_stop
 }
@@ -362,6 +364,26 @@ test_stop() {
     done
     signed_in() { [ -n "$(token 0 2>/dev/null)" ]; }
     wait_for 90 "the services to come back" signed_in
+}
+
+test_unreached_worker() {
+    echo "== two of four Workers vanish without a word, and their tasks go to the others"
+    local n moved ids=()
+    echo 'return input["a"] + input["b"];' >"$DIR/cli/add.hc"
+    # Killed, not stopped: Nodepool still counts it as online and keeps choosing it.
+    docker kill "$P-worker3" "$P-worker4" >/dev/null
+    for n in 1 2 3 4 5 6 7 8; do
+        ids+=("gone$RANDOM-$n")
+        cli submit add.hc "${LOGIN[@]}" --task-id "${ids[-1]}" --max-cpt 1000 --input '{"a":1,"b":2}' >/dev/null
+    done
+    for n in "${ids[@]}"; do wait_for 90 "task $n" task_done "$n"; done
+    n=$(printf "'%s'," "${ids[@]}"); n=${n%,}
+    check "all eight tasks have their answer" "3 8" "$(q "SELECT output||' '||count(*) FROM tasks WHERE task_id IN ($n) GROUP BY output")"
+    check "each still has three replicas" "24" "$(q "SELECT count(*) FROM managed_consensus_replicas WHERE task_id IN ($n)")"
+    check "the vanished Workers earned nothing" 0 "$(q "SELECT count(*) FROM managed_consensus_replicas WHERE task_id IN ($n) AND worker_id IN ('ov-worker-3','ov-worker-4') AND result_digest IS NOT NULL")"
+    moved=$(docker logs "$P-nodepool" 2>&1 | grep -c 'replica moved to another Worker')
+    check "at least one replica had to move" yes "$([ "$moved" -gt 0 ] && echo yes || echo no)"
+    docker start "$P-worker3" "$P-worker4" >/dev/null
 }
 
 test_other_websites() {
@@ -672,9 +694,13 @@ PY
 case "${1:-}" in
 up) up ;;
 test) test_all ;;
+test-unreached)
+    api GET /api/balance "$(token 0)" >/dev/null # joins the overlay, should the Master have restarted
+    test_unreached_worker
+    ;;
 test-shared-model) test_shared_model ;;
 test-versions) test_versions ;;
 test-answer-check) test_answer_check ;;
 down) down ;;
-*) echo "usage: $0 up|test|test-shared-model|test-versions|test-answer-check|down" >&2; exit 2 ;;
+*) echo "usage: $0 up|test|test-unreached|test-shared-model|test-versions|test-answer-check|down" >&2; exit 2 ;;
 esac

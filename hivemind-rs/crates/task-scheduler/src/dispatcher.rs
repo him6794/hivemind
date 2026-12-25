@@ -2407,9 +2407,11 @@ async fn drain_managed_consensus_workers(
     workers: &mut tokio::task::JoinSet<(String, Result<Option<ManagedConsensusVote>>)>,
     drain: Duration,
     tally: &mut ManagedConsensusTally,
+    mut never_sent: HashSet<String>,
 ) -> Result<()> {
     let drain_deadline = tokio::time::Instant::now() + drain;
-    while !workers.is_empty() {
+    // A replica that was never sent has no reply to wait for: it may still be trying to connect.
+    while workers.len() > never_sent.len() {
         let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -2418,6 +2420,9 @@ async fn drain_managed_consensus_workers(
         let Some(joined) = joined.ok().flatten() else {
             break;
         };
+        if let Ok((replica_id, _)) = &joined {
+            never_sent.remove(replica_id);
+        }
         match joined {
             Ok((replica_id, Ok(Some(vote)))) => {
                 match record_managed_consensus_vote(repo, task, attempt, vote).await {
@@ -3147,8 +3152,9 @@ async fn execute_managed_consensus_attempt(
                     observations.push(vote.observation);
                     if let Ok(certificate) = evaluate_quorum(&binding, policy, &observations) {
                         let mut stops_confirmed = true;
+                        let mut never_sent = HashSet::new();
                         for assignment in pending_assignments.values() {
-                            if let Err(error) = stop_and_record_managed_consensus_assignment(
+                            match stop_and_record_managed_consensus_assignment(
                                 &repo,
                                 &private_key_pem,
                                 &task,
@@ -3156,13 +3162,19 @@ async fn execute_managed_consensus_attempt(
                             )
                             .await
                             {
-                                stops_confirmed = false;
-                                warn!(
-                                    task_id = %task.task_id,
-                                    worker_id = %assignment.worker_id,
-                                    error = %error,
-                                    "managed consensus stop after quorum was not confirmed"
-                                );
+                                Ok(StoppedReplica::Confirmed) => {}
+                                Ok(StoppedReplica::NeverSent) => {
+                                    never_sent.insert(assignment.replica_id.clone());
+                                }
+                                Err(error) => {
+                                    stops_confirmed = false;
+                                    warn!(
+                                        task_id = %task.task_id,
+                                        worker_id = %assignment.worker_id,
+                                        error = %error,
+                                        "managed consensus stop after quorum was not confirmed"
+                                    );
+                                }
                             }
                         }
                         drain_managed_consensus_workers(
@@ -3172,6 +3184,7 @@ async fn execute_managed_consensus_attempt(
                             &mut workers,
                             Duration::from_secs(escalation.drain_secs),
                             &mut tally,
+                            never_sent,
                         )
                         .await?;
                         let output = outputs
@@ -3260,18 +3273,29 @@ async fn execute_managed_consensus_attempt(
     }
 
     let mut stops_confirmed = true;
+    let mut never_sent = HashSet::new();
     for assignment in pending_assignments.values() {
-        if let Err(error) =
-            stop_and_record_managed_consensus_assignment(&repo, &private_key_pem, &task, assignment)
-                .await
+        match stop_and_record_managed_consensus_assignment(
+            &repo,
+            &private_key_pem,
+            &task,
+            assignment,
+        )
+        .await
         {
-            stops_confirmed = false;
-            warn!(
-                task_id = %task.task_id,
-                worker_id = %assignment.worker_id,
-                error = %error,
-                "managed consensus timeout stop was not confirmed"
-            );
+            Ok(StoppedReplica::Confirmed) => {}
+            Ok(StoppedReplica::NeverSent) => {
+                never_sent.insert(assignment.replica_id.clone());
+            }
+            Err(error) => {
+                stops_confirmed = false;
+                warn!(
+                    task_id = %task.task_id,
+                    worker_id = %assignment.worker_id,
+                    error = %error,
+                    "managed consensus timeout stop was not confirmed"
+                );
+            }
         }
     }
     drain_managed_consensus_workers(
@@ -3281,6 +3305,7 @@ async fn execute_managed_consensus_attempt(
         &mut workers,
         Duration::from_secs(escalation.drain_secs),
         &mut tally,
+        never_sent,
     )
     .await?;
     workers.abort_all();
@@ -3631,15 +3656,22 @@ async fn stop_managed_consensus_replica(
     stop_managed_consensus_assignment(private_key_pem, task, &assignment).await
 }
 
+enum StoppedReplica {
+    /// The Worker confirmed that it no longer runs the replica.
+    Confirmed,
+    /// The replica was closed before it was sent, so no reply can come.
+    NeverSent,
+}
+
 async fn stop_and_record_managed_consensus_assignment(
     repo: &TaskRepository,
     private_key_pem: &str,
     task: &Task,
     assignment: &ManagedConsensusAssignment,
-) -> Result<()> {
+) -> Result<StoppedReplica> {
     // Closing a replica nobody was sent yet also keeps it from being sent from now on.
     if repo.close_undelivered_replica(assignment).await? {
-        return Ok(());
+        return Ok(StoppedReplica::NeverSent);
     }
     stop_managed_consensus_assignment(private_key_pem, task, assignment).await?;
     if !repo
@@ -3655,7 +3687,7 @@ async fn stop_and_record_managed_consensus_assignment(
             assignment.replica_id
         );
     }
-    Ok(())
+    Ok(StoppedReplica::Confirmed)
 }
 
 async fn stop_and_record_managed_consensus_replica(
