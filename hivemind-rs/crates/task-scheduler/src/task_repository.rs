@@ -2841,6 +2841,119 @@ impl TaskRepository {
         )))
     }
 
+    /// Gives a replica that never reached its Worker to `worker`, in the same row: the attempt keeps
+    /// its replica count, its hold and its deadline, so nothing can be paid twice.
+    ///
+    /// Returns `None` without side effects when the replica may have been sent, the attempt is no
+    /// longer active, its deadline passed, or the attempt already uses this Worker or its owner.
+    /// A Worker without a free slot is an error, so the caller tries the next one.
+    pub(crate) async fn reassign_undelivered_replica(
+        &self,
+        undelivered: &ManagedConsensusAssignment,
+        worker: &WorkerNode,
+        owner_rule: crate::scheduler::OwnerRule,
+    ) -> Result<Option<ManagedConsensusAssignment>> {
+        let owner = worker.username.trim();
+        if worker.worker_id.trim().is_empty() || owner.is_empty() || worker.ip.trim().is_empty() {
+            return Ok(None);
+        }
+        let attempt_id = undelivered.attempt_id;
+        let mut tx = self.pool.begin().await?;
+        // Task before attempt before replica, as every other consensus transaction locks them.
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM tasks WHERE managed_consensus_attempt_id = $1 FOR UPDATE",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(active.as_deref(), Some("ASSIGNED" | "RUNNING")) {
+            return Ok(None);
+        }
+        let open: Option<bool> = sqlx::query_scalar(
+            "SELECT state IN ('dispatching', 'running') AND deadline > NOW()
+             FROM managed_consensus_attempts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open != Some(true) {
+            return Ok(None);
+        }
+        let (never_sent, worker_assigned, owner_assigned): (bool, bool, bool) = sqlx::query_as(
+            "SELECT COALESCE(BOOL_OR(replica_id = $2 AND worker_id = $3 AND state = 'assigned'), FALSE),
+                    COALESCE(BOOL_OR(worker_id = $4), FALSE),
+                    COALESCE(BOOL_OR(TRIM(provider_user) = $5 AND replica_id <> $2), FALSE)
+             FROM managed_consensus_replicas WHERE attempt_id = $1",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&undelivered.worker_id)
+        .bind(&worker.worker_id)
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !never_sent
+            || worker_assigned
+            || (owner_rule == crate::scheduler::OwnerRule::Distinct && owner_assigned)
+        {
+            return Ok(None);
+        }
+        ensure_consensus_worker_slot(&mut tx, &worker.worker_id).await?;
+        sqlx::query(
+            "DELETE FROM managed_consensus_worker_reservations
+             WHERE attempt_id = $1 AND worker_id = $2",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.worker_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO managed_consensus_worker_reservations (attempt_id, worker_id)
+             VALUES ($1, $2)",
+        )
+        .bind(attempt_id)
+        .bind(&worker.worker_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE managed_consensus_replicas
+             SET worker_id = $3, worker_ip = $4, provider_user = $5, assigned_at = NOW()
+             WHERE attempt_id = $1 AND replica_id = $2",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&worker.worker_id)
+        .bind(&worker.ip)
+        .bind(&worker.username)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ManagedConsensusAssignment {
+            worker_id: worker.worker_id.clone(),
+            worker_ip: worker.ip.clone(),
+            ..undelivered.clone()
+        }))
+    }
+
+    /// Closes a replica that never reached its Worker, so nobody has to confirm a stop. Returns
+    /// `false` when it may have been sent; the Worker then still has to confirm.
+    pub(crate) async fn close_undelivered_replica(
+        &self,
+        undelivered: &ManagedConsensusAssignment,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE managed_consensus_replicas
+             SET state = 'stopped', rejection_reason = 'the task never reached the Worker'
+             WHERE attempt_id = $1 AND replica_id = $2 AND worker_id = $3 AND state = 'assigned'",
+        )
+        .bind(undelivered.attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&undelivered.worker_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_managed_consensus_observation(
         &self,
@@ -3118,10 +3231,13 @@ impl TaskRepository {
         Ok(ManagedConsensusObservationOutcome::Recorded)
     }
 
+    /// Records that `worker_id` is about to receive the replica. Call it with an open connection
+    /// and before the request is sent: a replica still `assigned` was then never sent to anyone.
     pub(crate) async fn mark_managed_consensus_replica_running(
         &self,
         attempt_id: Uuid,
         replica_id: &str,
+        worker_id: &str,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let current: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -3169,11 +3285,12 @@ impl TaskRepository {
         let updated = sqlx::query(
             "UPDATE managed_consensus_replicas
              SET state = 'running'
-             WHERE attempt_id = $1 AND replica_id = $2
+             WHERE attempt_id = $1 AND replica_id = $2 AND worker_id = $3
                AND state IN ('assigned', 'running')",
         )
         .bind(attempt_id)
         .bind(replica_id)
+        .bind(worker_id)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -15645,11 +15762,19 @@ mod tests {
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             assert_eq!(
@@ -15901,9 +16026,13 @@ mod tests {
         let binding = crate::dispatcher::managed_consensus_binding(&task, &attempt);
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
-            repo.mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
-                .await
-                .unwrap();
+            repo.mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignment.replica_id,
+                &assignment.worker_id,
+            )
+            .await
+            .unwrap();
             repo.record_managed_consensus_observation(
                 &task.task_id,
                 attempt.id,
@@ -16417,7 +16546,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-valid-vote".to_vec();
@@ -16574,7 +16707,11 @@ mod tests {
         for (index, claims) in [(0, agreed.clone()), (1, agreed.clone())] {
             let assignment = &assignments[index];
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             let result = result_with_claims(&task, &output, claims);
@@ -16930,7 +17067,11 @@ mod tests {
             100
         );
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-vote".to_vec();
@@ -17177,7 +17318,11 @@ mod tests {
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             repo.record_managed_consensus_observation(
@@ -17224,7 +17369,11 @@ mod tests {
         let nonparticipant_digest =
             hivemind_proto::managed_consensus_result_digest(&nonparticipant_result);
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &nonparticipant.replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &nonparticipant.replica_id,
+                &nonparticipant.worker_id
+            )
             .await
             .unwrap());
         repo.record_managed_consensus_observation(
@@ -17448,7 +17597,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-valid-vote".to_vec();
@@ -18080,7 +18233,11 @@ mod tests {
             let mut observations = Vec::new();
             for assignment in assignments.iter().take(2) {
                 assert!(repo
-                    .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                    .mark_managed_consensus_replica_running(
+                        attempt.id,
+                        &assignment.replica_id,
+                        &assignment.worker_id
+                    )
                     .await
                     .unwrap());
                 repo.record_managed_consensus_observation(

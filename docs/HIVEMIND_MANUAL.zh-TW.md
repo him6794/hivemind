@@ -717,6 +717,8 @@ Runtime／policy 缺失或不匹配也應 hold／fail closed，而不是以修�
 
 取得 quorum、timeout 或 cancel 後，outstanding replicas 必須被 fencing，並收到 attempt-bound stop request。若不能確認停止，Nodepool 保留 `stop_pending`／`cancel_pending` 及 slot reservation，後續重試 stop，而不是把仍可能執行的 Worker slot 馬上重派。
 
+若 Nodepool 根本連不上某個 Worker，該副本會換到另一台符合條件的 Worker。副本編號、總數、預扣金額和期限都不變。只要連線曾經建立，Nodepool 就不能確定任務沒送達，因此不會重派。沒有備用 Worker 時，連不上的副本直接結束，不必等它確認停止；湊不到 quorum 就判定失敗並退回預扣。
+
 新 hcode automatic paid retries 關閉；沒有 funded platform treasury 之前不把 automatic retry work 轉嫁給 owner。Stop request retry／恢復清理與「再次收費重跑任務」是不同事情。
 
 持久化資料包括 task／policy、round、replica assignment、endpoint／provider snapshots、observations、slot reservations、certificate 與 settlement／ledger。正確診斷需跨這些 records 查看，而不只是檢查 Worker log 裡的 `completed`。
