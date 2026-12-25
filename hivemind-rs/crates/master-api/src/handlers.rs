@@ -1167,6 +1167,8 @@ pub async fn login(
         &state.config,
         hivemind_client_runtime::ClientRole::Master,
     );
+    // After a restart the way to Nodepool may be gone, or Nodepool was away when this Master started.
+    crate::vpn_bootstrap::rejoin_master_vpn(&state.config, &state.grpc_client).await;
     // Strict mode reaches Nodepool only through the enrolled overlay.
     let vpn_state =
         hivemind_client_runtime::current_vpn_status(hivemind_client_runtime::ClientRole::Master)

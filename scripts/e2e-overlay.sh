@@ -362,6 +362,12 @@ test_stop() {
         check "$name ends by itself" 0 "$(stop "$name")"
         docker start "$P-$name" >/dev/null
     done
+    # Nobody has signed in since its restart, so this works only if the Master went back to the overlay itself.
+    by_password() {
+        net -f -H 'content-type: application/json' -d "{\"username\":\"ov0\",\"password\":\"$PASS\"}" http://master:8082/api/login >/dev/null 2>&1
+    }
+    wait_for 60 "a password sign-in at the restarted Master" by_password
+    echo "ok   a restarted Master returns to the overlay by itself"
     signed_in() { [ -n "$(token 0 2>/dev/null)" ]; }
     wait_for 90 "the services to come back" signed_in
 }

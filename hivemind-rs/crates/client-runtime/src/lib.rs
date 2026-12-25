@@ -1322,7 +1322,29 @@ pub async fn ensure_user_vpn_for_token(
 ) -> Result<Option<String>> {
     let lock = bootstrap_lock(role);
     let _guard = lock.lock().await;
-    ensure_user_vpn_for_token_inner(config, role, token).await
+    ensure_user_vpn_for_token_inner(config, role, Some(token)).await
+}
+
+/// Returns to the overlay with the identity an earlier sign-in left on this machine, so that a restarted
+/// client reaches Nodepool before anyone signs in again. It never asks for a new key.
+///
+/// `None` means there is nothing to return with, or the client already has its way to Nodepool. A failure
+/// leaves the client as it was: the next signed-in request enrolls as before.
+pub async fn rejoin_vpn(config: &HivemindConfig, role: ClientRole) -> Result<Option<String>> {
+    let lock = bootstrap_lock(role);
+    let _guard = lock.lock().await;
+    if env_auth_key_present(role)
+        || !state_marker_path(role).exists()
+        || current_vpn_session(role).await.is_some()
+    {
+        return Ok(None);
+    }
+    let before = current_vpn_status(role);
+    let endpoint = ensure_user_vpn_for_token_inner(config, role, None).await;
+    if !matches!(endpoint, Ok(Some(_))) {
+        set_vpn_status(role, before);
+    }
+    endpoint
 }
 
 /// How long one successful check of the way to Nodepool answers for the requests after it.
@@ -1376,7 +1398,7 @@ pub async fn ensure_request_endpoint(
     if let Some(endpoint) = recent() {
         return Ok(Some(endpoint));
     }
-    let endpoint = ensure_user_vpn_for_token_inner(config, role, token).await?;
+    let endpoint = ensure_user_vpn_for_token_inner(config, role, Some(token)).await?;
     if let Some(endpoint) = &endpoint {
         checked_endpoints().insert(
             role.as_str(),
@@ -1434,17 +1456,18 @@ pub async fn ensure_client_enrollment(
     Ok(enrollment)
 }
 
+/// Without a token only what this machine already has is used.
 async fn ensure_user_vpn_for_token_inner(
     config: &HivemindConfig,
     role: ClientRole,
-    token: &str,
+    token: Option<&str>,
 ) -> Result<Option<String>> {
     let require_external_overlay = external_overlay_required(config, role);
     if require_external_overlay {
         validate_external_overlay_configuration(config, role)?;
     }
-    let token = token.trim();
-    if token.is_empty() {
+    let token = token.map(str::trim);
+    if token == Some("") {
         set_vpn_status(
             role,
             VpnBootstrapStatus::new(
@@ -1557,7 +1580,7 @@ async fn ensure_user_vpn_for_token_inner(
             Err(err) => {
                 clear_vpn_session(role).await;
                 tracing::warn!(
-                    "{} persisted VPN state could not rehydrate; requesting a fresh enrollment key: {}",
+                    "{} persisted VPN state could not rehydrate; a fresh enrollment key is needed: {}",
                     role.as_str(),
                     err
                 );
@@ -1565,6 +1588,9 @@ async fn ensure_user_vpn_for_token_inner(
         }
     }
 
+    let Some(token) = token else {
+        return Ok(None);
+    };
     let vpn = match website_issue_vpn_config(&website_base, token, &device_name).await {
         Ok(vpn) => vpn,
         Err(err) => {
