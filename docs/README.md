@@ -16,6 +16,7 @@
 
 ## 客戶端 SDK
 
+- [用 OpenAI 相容的工具連線](OPENAI_API.zh-TW.md)：編輯器外掛、聊天程式與 OpenAI SDK 的設定、支援的欄位與錯誤。
 - [Python](../sdk/python/README.md) 與 [JavaScript／TypeScript](../sdk/js/README.md)：提交任務、批次、管線、等待結果與聊天；都沒有外部相依套件。
 
 ## 建置、介面與測試

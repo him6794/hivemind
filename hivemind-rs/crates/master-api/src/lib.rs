@@ -3,6 +3,7 @@ pub mod grpc_client;
 pub mod handlers;
 pub mod middleware;
 pub mod openai;
+mod openai_request;
 pub mod p2p_host;
 pub mod routes;
 pub mod vpn_bootstrap;

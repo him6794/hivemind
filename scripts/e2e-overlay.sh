@@ -322,9 +322,24 @@ print(json.dumps({"name": "wasm", "replica_count": 3, "nodes": [
     wait_for 300 "a verified spot check of an hcode and a WebAssembly task" verified
     check "no spot check disagreed" 0 "$(q "SELECT count(*) FROM managed_spot_checks WHERE verdict='mismatch'")"
 
+    test_openai_api
     test_sign_in
     test_database_error
     test_other_websites
+}
+
+test_openai_api() {
+    echo "== the OpenAI-compatible routes fail in the form OpenAI clients read"
+    local key
+    key=$(token 0)
+    refusal() { net "$@" -H 'content-type: application/json' | json error.code; }
+    check "no token" invalid_api_key "$(refusal http://master:8082/v1/models)"
+    check "a wrong token" invalid_api_key "$(refusal -H 'authorization: Bearer hmk_wrong' http://master:8082/v1/models)"
+    check "an unknown model" model_not_found "$(refusal -H "authorization: Bearer $key" http://master:8082/v1/models/org/none)"
+    check "a body that is not JSON" invalid_request \
+        "$(refusal -H "authorization: Bearer $key" -d '{' http://master:8082/v1/chat/completions)"
+    check "JSON mode is refused, not ignored" unsupported_parameter \
+        "$(refusal -H "authorization: Bearer $key" -d '{"model":"m","messages":[{"role":"user","content":"a"}],"response_format":{"type":"json_object"}}' http://master:8082/v1/chat/completions)"
 }
 
 test_other_websites() {

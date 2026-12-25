@@ -3,6 +3,7 @@
 
 use crate::handlers::AppState;
 use crate::middleware::RawToken;
+use crate::openai_request::{refusal, OtherOptions, Prompt};
 use axum::{
     extract::{Extension, Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
@@ -85,13 +86,15 @@ pub struct ChatCompletionsRequest {
     #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
-    pub stream: bool,
+    pub stream: Option<bool>,
+    #[serde(flatten)]
+    pub other: OtherOptions,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct LegacyCompletionsRequest {
     pub model: String,
-    pub prompt: String,
+    pub prompt: Prompt,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -101,7 +104,9 @@ pub struct LegacyCompletionsRequest {
     #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
-    pub stream: bool,
+    pub stream: Option<bool>,
+    #[serde(flatten)]
+    pub other: OtherOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,6 +421,7 @@ async fn relay_sse<S>(
 {
     let created = unix_now_secs();
     let mut timing = StreamTiming::new(asked);
+    let mut begun = false;
     loop {
         // Dropping the answer stops the Worker, so a client that left does not pay for the rest.
         let item = tokio::select! {
@@ -449,6 +455,12 @@ async fn relay_sse<S>(
             timing.text_arrived(Instant::now());
         }
         let mut json = format(&chunk, created);
+        // The first piece of a chat answer says who speaks.
+        if !std::mem::replace(&mut begun, true) {
+            if let Some(delta) = json["choices"][0]["delta"].as_object_mut() {
+                delta.insert("role".into(), "assistant".into());
+            }
+        }
         if chunk.done {
             if let Some(summary) = timing.summary(chunk.completion_tokens) {
                 json["hivemind_timing"] = summary;
@@ -506,6 +518,27 @@ fn sse_response(
 // HTTP Handlers
 // =============================================================================
 
+fn model_json(m: hivemind_proto::OnlineModelInfo, now: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": m.model_id,
+        "object": "model",
+        "created": now,
+        "owned_by": "hivemind",
+        "display_name": m.display_name,
+        "quantization": m.quantization,
+        "artifact_format": m.artifact_format,
+        "context_length": m.context_length,
+        "max_output_tokens": m.max_output_tokens,
+        "input_cpt_per_million": m.input_cpt_per_million,
+        "output_cpt_per_million": m.output_cpt_per_million,
+        "online_workers": m.online_single_workers,
+        "distributed_layer_replicas": m.distributed_layer_replicas,
+        "distributed_complete": m.distributed_complete,
+        "available_hardware": m.available_hardware,
+        "available_formats": m.available_formats,
+    })
+}
+
 pub async fn list_models(
     State(state): State<AppState>,
     Extension(RawToken(token)): Extension<RawToken>,
@@ -524,26 +557,7 @@ pub async fn list_models(
                 .models
                 .into_iter()
                 .filter(|m| m.online_single_workers > 0)
-                .map(|m| {
-                    serde_json::json!({
-                        "id": m.model_id,
-                        "object": "model",
-                        "created": now,
-                        "owned_by": "hivemind",
-                        "display_name": m.display_name,
-                        "quantization": m.quantization,
-                        "artifact_format": m.artifact_format,
-                        "context_length": m.context_length,
-                        "max_output_tokens": m.max_output_tokens,
-                        "input_cpt_per_million": m.input_cpt_per_million,
-                        "output_cpt_per_million": m.output_cpt_per_million,
-                        "online_workers": m.online_single_workers,
-                        "distributed_layer_replicas": m.distributed_layer_replicas,
-                        "distributed_complete": m.distributed_complete,
-                        "available_hardware": m.available_hardware,
-                        "available_formats": m.available_formats,
-                    })
-                })
+                .map(|m| model_json(m, now))
                 .collect::<Vec<_>>();
             (
                 StatusCode::OK,
@@ -554,6 +568,33 @@ pub async fn list_models(
             )
                 .into_response()
         }
+        Err(status) => map_grpc_status_to_openai_error(&status),
+    }
+}
+
+/// One model by its id, in the form `list_models` gives.
+pub async fn get_model(
+    State(state): State<AppState>,
+    Extension(RawToken(token)): Extension<RawToken>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let own_devices_only = parse_routing_headers(&headers).own_devices_only;
+    let mut grpc = state.grpc_client.clone();
+    match grpc.list_online_models(&token, own_devices_only).await {
+        Ok(resp) => match resp
+            .models
+            .into_iter()
+            .find(|m| m.model_id == model_id && m.online_single_workers > 0)
+        {
+            Some(model) => Json(model_json(model, unix_now_secs())).into_response(),
+            None => openai_error_response(
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                "model_not_found",
+                format!("No Worker offers the model `{model_id}` at the moment."),
+            ),
+        },
         Err(status) => map_grpc_status_to_openai_error(&status),
     }
 }
@@ -581,6 +622,11 @@ pub async fn chat_completions(
         );
     }
 
+    if let Some((option, reason)) = body.other.unsupported() {
+        return refusal(option, reason);
+    }
+    let stream = body.stream.unwrap_or(false);
+
     let mut messages = Vec::with_capacity(body.messages.len());
     for message in body.messages {
         let content = match message.content.map(MessageContent::into_text) {
@@ -596,7 +642,12 @@ pub async fn chat_completions(
             }
         };
         messages.push(LlmChatMessage {
-            role: message.role,
+            // The newer name of the system role; model templates know only the older one.
+            role: if message.role == "developer" {
+                "system".to_owned()
+            } else {
+                message.role
+            },
             content,
         });
     }
@@ -616,7 +667,7 @@ pub async fn chat_completions(
         temperature: body.temperature.unwrap_or(0.7),
         top_p: body.top_p.unwrap_or(0.95),
         stop: body.stop.map(StopParam::into_vec).unwrap_or_default(),
-        stream: body.stream,
+        stream,
         routing: Some(routing.clone()),
     };
 
@@ -624,7 +675,7 @@ pub async fn chat_completions(
     let created = unix_now_secs();
     let asked = Instant::now();
 
-    if body.stream {
+    if stream {
         match grpc.llm_infer_stream(rpc_req).await {
             Ok(stream) => sse_response(stream, &routing, format_chat_sse_chunk, asked),
             Err(status) => map_grpc_status_to_openai_error(&status),
@@ -702,6 +753,17 @@ pub async fn legacy_completions(
         );
     }
 
+    if let Some((option, reason)) = body.other.unsupported() {
+        return refusal(option, reason);
+    }
+    let stream = body.stream.unwrap_or(false);
+    let Some(prompt) = body.prompt.into_text() else {
+        return refusal(
+            "prompt",
+            "Send one text; several prompts need several requests.",
+        );
+    };
+
     let request_id = Uuid::new_v4().to_string();
     let routing = parse_routing_headers(&headers);
     let rpc_req = LlmInferRequest {
@@ -709,12 +771,12 @@ pub async fn legacy_completions(
         request_id,
         model_id: body.model,
         messages: Vec::new(),
-        prompt: body.prompt,
+        prompt,
         max_tokens: body.max_tokens.unwrap_or(512),
         temperature: body.temperature.unwrap_or(0.7),
         top_p: body.top_p.unwrap_or(0.95),
         stop: body.stop.map(StopParam::into_vec).unwrap_or_default(),
-        stream: body.stream,
+        stream,
         routing: Some(routing.clone()),
     };
 
@@ -722,7 +784,7 @@ pub async fn legacy_completions(
     let created = unix_now_secs();
     let asked = Instant::now();
 
-    if body.stream {
+    if stream {
         match grpc.llm_infer_stream(rpc_req).await {
             Ok(stream) => sse_response(stream, &routing, format_legacy_sse_chunk, asked),
             Err(status) => map_grpc_status_to_openai_error(&status),
@@ -1014,6 +1076,7 @@ mod tests {
             ..Default::default()
         });
         let whole = relayed(vec![Ok(piece("a")), Ok(piece("b")), done]).await;
+        assert_eq!(whole.matches("\"role\":\"assistant\"").count(), 1);
         assert!(whole.contains("time_to_first_token_ms") && whole.contains("tokens_per_second"));
         assert!(whole.contains("\"total_tokens\":5") && whole.trim_end().ends_with("[DONE]"));
 

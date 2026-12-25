@@ -172,12 +172,6 @@ pub fn create_router(state: AppState) -> Router {
             get(super::handlers::download_task_artifact),
         )
         .route("/api/tasks/:task_id/stop", post(super::handlers::stop_task))
-        .route("/v1/models", get(super::openai::list_models))
-        .route(
-            "/v1/chat/completions",
-            post(super::openai::chat_completions),
-        )
-        .route("/v1/completions", post(super::openai::legacy_completions))
         .route("/api/devices", get(super::openai::list_account_devices))
         .route(
             "/api/devices/:worker_id",
@@ -188,12 +182,33 @@ pub fn create_router(state: AppState) -> Router {
             mw::auth_middleware,
         ));
 
+    let openai = openai_routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            mw::auth_middleware,
+        ))
+        .layer(middleware::from_fn(super::openai_request::openai_errors));
+
     Router::new()
         .merge(public)
         .merge(protected)
+        .merge(openai)
         .layer(cors)
         .with_state(state)
         .merge(web_auth)
+}
+
+/// The OpenAI-compatible routes, before sign-in is checked.
+pub(crate) fn openai_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/models", get(super::openai::list_models))
+        // A model id may contain slashes.
+        .route("/v1/models/*model_id", get(super::openai::get_model))
+        .route(
+            "/v1/chat/completions",
+            post(super::openai::chat_completions),
+        )
+        .route("/v1/completions", post(super::openai::legacy_completions))
 }
 
 pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
@@ -204,7 +219,13 @@ pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
 
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
