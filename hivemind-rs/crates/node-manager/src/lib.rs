@@ -1,6 +1,5 @@
 pub mod account;
 pub mod allowance;
-pub mod dag_orchestrator;
 pub mod grpc;
 pub mod hcode_probes;
 pub mod hcode_reads;
