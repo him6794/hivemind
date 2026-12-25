@@ -57,6 +57,17 @@ export function buildRoutingHeaders(routing = {}) {
   return headers;
 }
 
+function streamChunk(payload) {
+  const chunk = JSON.parse(payload);
+  if (chunk?.error) {
+    // The reply began with 200, so the error arrives as an event.
+    const { message = 'the answer failed', code = null } = chunk.error;
+    throw new HivemindError(code === 'insufficient_quota' ? 402 : 502, message, code);
+  }
+  return chunk;
+}
+
+/** The chunks of an answer. One that breaks off throws after the chunks that did arrive. */
 export async function* parseSseStream(stream) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -73,15 +84,23 @@ export async function* parseSseStream(stream) {
         if (!trimmed || !trimmed.startsWith('data:')) continue;
         const payload = trimmed.slice(5).trim();
         if (payload === '[DONE]') return;
-        yield JSON.parse(payload);
+        if (payload) yield streamChunk(payload);
       }
     }
     const tail = buffer.trim();
     if (tail.startsWith('data:')) {
       const payload = tail.slice(5).trim();
-      if (payload && payload !== '[DONE]') yield JSON.parse(payload);
+      if (payload === '[DONE]') return;
+      if (payload) yield streamChunk(payload);
     }
+    throw new HivemindError(0, 'the connection closed before the answer was complete', 'incomplete');
+  } catch (error) {
+    if (error instanceof HivemindError || error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
+    if (error instanceof SyntaxError) throw new HivemindError(502, 'the answer could not be read', 'invalid_response');
+    throw new HivemindError(0, 'the connection closed before the answer was complete', 'incomplete');
   } finally {
+    // A caller that stops reading closes the connection, which stops the model and its cost.
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -100,13 +119,25 @@ export class HivemindClient {
     this._fetch = fetchImpl;
   }
 
-  async _request(method, path, { body, extraHeaders = {} } = {}) {
+  /** Signs in with an account. The password is sent once to the Master's sign-in route and is not kept. */
+  static async login(baseUrl, username, password, options = {}) {
+    const anonymous = new HivemindClient(baseUrl, 'none', options);
+    const { data } = await anonymous._request('POST', '/api/login', {
+      body: { username, password },
+      extraHeaders: { Authorization: undefined },
+    });
+    if (!data.token) throw new HivemindError(401, data.message || 'sign-in failed');
+    return new HivemindClient(baseUrl, data.token, options);
+  }
+
+  async _request(method, path, { body, extraHeaders = {}, signal } = {}) {
     const headers = {
       Authorization: `Bearer ${this._token}`,
       Accept: 'application/json',
       ...extraHeaders,
     };
-    const init = { method, headers };
+    if (headers.Authorization === undefined) delete headers.Authorization;
+    const init = { method, headers, signal };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
@@ -117,7 +148,7 @@ export class HivemindClient {
       res = await this._fetch(`${this.baseUrl}${path}`, init);
       text = await res.text();
     } catch (error) {
-      if (error?.name === 'AbortError') throw error;
+      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
       throw new HivemindError(0, `could not reach ${this.baseUrl}`, 'unreachable');
     }
     let data = {};
@@ -148,7 +179,7 @@ export class HivemindClient {
     try {
       return await this._fetch(url, init);
     } catch (error) {
-      if (error?.name === 'AbortError') throw error;
+      if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
       throw new HivemindError(0, `could not reach ${this.baseUrl}`, 'unreachable');
     }
   }
@@ -175,6 +206,34 @@ export class HivemindClient {
   }
 
   // Tasks
+
+  /** Runs an hcode function once on the Master's machine and prices it. Nothing is charged.
+   * A program that fails gives `success: false` with `error`, not an exception. */
+  async dryRun({ taskSource, inputJson = '{}', replicas }) {
+    const body = { task_source: taskSource, torrent: inputJson };
+    if (replicas !== undefined) body.managed_replica_count = replicas;
+    const { data } = await this._request('POST', '/api/tasks/dry-run', { body });
+    return data;
+  }
+
+  /** Submits one hcode function. `maxCpt` is the task-wide cap, fee included. */
+  async submitTask({ taskId, taskSource, inputJson = '{}', maxCpt, replicas }) {
+    const body = {
+      task_id: taskId, runtime: 'hcode', task_source: taskSource, torrent: inputJson, max_cpt: maxCpt,
+    };
+    if (replicas !== undefined) {
+      body.managed_replica_count = replicas;
+      body.managed_quorum = Math.floor(replicas / 2) + 1;
+    }
+    const { data } = await this._request('POST', '/api/tasks', { body });
+    return data;
+  }
+
+  /** All of the task's output. */
+  async taskLog(taskId) {
+    const { data } = await this._request('GET', `/api/tasks/${encodeURIComponent(taskId)}/log`);
+    return String(data.log ?? '');
+  }
 
   /** The task's record, or null when the account has no task with that id. */
   async getTask(taskId) {
@@ -203,7 +262,7 @@ export class HivemindClient {
     return data.data ?? [];
   }
 
-  async chatCompletions({ model, messages, maxTokens, temperature, topP, stop, routing } = {}) {
+  async chatCompletions({ model, messages, maxTokens, temperature, topP, stop, routing, signal } = {}) {
     const body = { model, messages, stream: false };
     if (maxTokens !== undefined) body.max_tokens = maxTokens;
     if (temperature !== undefined) body.temperature = temperature;
@@ -212,10 +271,11 @@ export class HivemindClient {
     return this._request('POST', '/v1/chat/completions', {
       body,
       extraHeaders: buildRoutingHeaders(routing),
+      signal,
     });
   }
 
-  async *streamChatCompletions({ model, messages, maxTokens, temperature, topP, stop, routing } = {}) {
+  async *streamChatCompletions({ model, messages, maxTokens, temperature, topP, stop, routing, signal } = {}) {
     const body = { model, messages, stream: true };
     if (maxTokens !== undefined) body.max_tokens = maxTokens;
     if (temperature !== undefined) body.temperature = temperature;
@@ -231,6 +291,7 @@ export class HivemindClient {
         ...buildRoutingHeaders(routing),
       },
       body: JSON.stringify(body),
+      signal,
     });
     if (!res.ok) {
       const text = await res.text();
@@ -249,13 +310,14 @@ export class HivemindClient {
     yield* parseSseStream(res.body);
   }
 
-  async completions({ model, prompt, maxTokens, temperature, routing } = {}) {
+  async completions({ model, prompt, maxTokens, temperature, routing, signal } = {}) {
     const body = { model, prompt, stream: false };
     if (maxTokens !== undefined) body.max_tokens = maxTokens;
     if (temperature !== undefined) body.temperature = temperature;
     return this._request('POST', '/v1/completions', {
       body,
       extraHeaders: buildRoutingHeaders(routing),
+      signal,
     });
   }
 
@@ -299,10 +361,26 @@ export class HivemindClient {
     return data.job;
   }
 
-  /** One page of a job's items, with the total. */
+  /** The account's most recent jobs. */
+  async listJobs() {
+    const { data } = await this._request('GET', '/api/jobs');
+    return data.jobs ?? [];
+  }
+
+  /** One page of a job's items, with the total. Output is a preview; `taskLog` returns all of it. */
   async listJobItems(jobId, { offset = 0, limit = 50 } = {}) {
     const { data } = await this._request('GET', `/api/jobs/${encodeURIComponent(jobId)}/items?offset=${offset}&limit=${limit}`);
     return data;
+  }
+
+  /** Every item of a job, in order, page by page. */
+  async *iterJobItems(jobId, { pageSize = 100 } = {}) {
+    for (let offset = 0; ;) {
+      const { items = [], total = 0 } = await this.listJobItems(jobId, { offset, limit: pageSize });
+      yield* items;
+      offset += items.length;
+      if (items.length === 0 || offset >= total) return;
+    }
   }
 
   async cancelJob(jobId) {
@@ -332,6 +410,33 @@ export class HivemindClient {
       'POST',
       `/api/pipelines/${encodeURIComponent(pipelineId)}/cancel`,
     );
+    return data;
+  }
+
+  /** Claims the daily CPT allowance if the network offers one: once in every 24 hours per account. */
+  async claimAllowance() {
+    const { data } = await this._request('POST', '/api/allowance/claim');
+    return data;
+  }
+
+  // API tokens. These need a sign-in token (`HivemindClient.login`), not an API token.
+
+  /** Creates an API token. `api_token` is returned once: store it, because it cannot be shown again. */
+  async createToken(name, { expiresInDays } = {}) {
+    const body = { name };
+    if (expiresInDays !== undefined) body.expires_in_days = expiresInDays;
+    const { data } = await this._request('POST', '/api/tokens', { body });
+    return data;
+  }
+
+  /** The account's tokens, without their secrets. */
+  async listTokens() {
+    const { data } = await this._request('GET', '/api/tokens');
+    return data.tokens ?? [];
+  }
+
+  async revokeToken(tokenId) {
+    const { data } = await this._request('DELETE', `/api/tokens/${encodeURIComponent(tokenId)}`);
     return data;
   }
 

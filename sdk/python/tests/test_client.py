@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from hivemind_sdk import (  # noqa: E402
     AuthError,
+    BudgetError,
     Client,
     ConflictError,
     HivemindError,
@@ -56,6 +57,12 @@ class FakeMaster:
                     status, payload = queue.pop(0)
                 else:
                     status, payload = queue[0]
+                if isinstance(payload, bytes):  # An event stream, sent as it is until the connection closes.
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -96,6 +103,29 @@ class SdkTests(unittest.TestCase):
         self.master = FakeMaster().start()
         self.addCleanup(self.master.stop)
         self.client = Client(self.master.base, "test-token")
+
+    def test_a_streamed_answer_that_breaks_off_raises_after_the_text_that_arrived(self):
+        text = b'data: {"text": "a"}\n\n'
+        path = ("POST", "/v1/chat/completions")
+
+        def read(ending):
+            self.master.responses[path] = [(200, text + ending)]
+            seen = []
+            try:
+                for chunk in self.client.stream_chat_completions("m", []):
+                    seen.append(chunk["text"])
+            finally:
+                self.assertEqual(seen, ["a"])
+
+        read(b"data: [DONE]\n\n")
+        with self.assertRaises(HivemindError) as caught:
+            read(b'data: {"error": {"message": "gone", "code": "incomplete"}}\n\n')
+        self.assertEqual((caught.exception.status, caught.exception.message), (502, "gone"))
+        with self.assertRaises(BudgetError):
+            read(b'data: {"error": {"message": "no CPT", "code": "insufficient_quota"}}\n\n')
+        with self.assertRaises(HivemindError) as caught:
+            read(b"")
+        self.assertEqual(caught.exception.status, 0)
 
     def test_every_request_carries_the_bearer_token_and_a_json_body(self):
         self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j1", "item_count": 2, "job_max_cpt": 40})

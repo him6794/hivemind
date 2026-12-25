@@ -74,6 +74,15 @@ grant = client.claim_allowance()   # 未開放、已領取過或系統池不足�
 print(grant["granted_cpt"], grant["balance"], grant["next_claim_at"])
 ```
 
+## 聊天
+
+```python
+for chunk in client.stream_chat_completions(model, [{"role": "user", "content": "你好"}]):
+    print(chunk["choices"][0]["delta"].get("content", ""), end="")
+```
+
+回答中途斷掉時，會在已收到的內容之後丟出 `HivemindError`，不會當成正常結束。提早關閉產生器會停止模型，只計算已送出的部分。
+
 ## 錯誤
 
 所有 HTTP 錯誤與網路錯誤都會丟出 `HivemindError`：

@@ -472,7 +472,11 @@ class Client:
         temperature: Optional[float] = None,
         routing: Optional[Mapping[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """Streams SSE chunks from `POST /v1/chat/completions` with `stream=true`."""
+        """Streams SSE chunks from `POST /v1/chat/completions` with `stream=true`.
+
+        An answer that breaks off raises `HivemindError` after the chunks that did arrive. Closing the generator
+        stops the model, and the rest of the answer is not charged.
+        """
         body: Dict[str, Any] = {"model": model, "messages": list(messages), "stream": True}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
@@ -500,12 +504,19 @@ class Client:
                     if payload == "[DONE]":
                         return
                     if payload:
-                        yield json.loads(payload)
+                        chunk = json.loads(payload)
+                        failure = chunk.get("error")
+                        if failure:
+                            # The reply began with 200, so the error arrives as an event.
+                            status = 402 if failure.get("code") == "insufficient_quota" else 502
+                            raise _error_for(status, str(failure.get("message") or "the answer failed"))
+                        yield chunk
+            raise HivemindError(0, "the connection closed before the answer was complete")
         except urllib.error.HTTPError as error:
             payload = _decode(error.read())
             err_msg = (payload.get("error") or {}).get("message") if isinstance(payload, dict) else None
             raise HivemindError(error.code, str(err_msg or payload.get("message") or error.reason)) from None
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
 
     # WASM/WASI tasks & DAG pipelines
