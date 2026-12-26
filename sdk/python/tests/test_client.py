@@ -127,6 +127,19 @@ class SdkTests(unittest.TestCase):
             read(b"")
         self.assertEqual(caught.exception.status, 0)
 
+    def test_a_streamed_answer_takes_sampling_options_and_raises_typed_errors(self):
+        path = ("POST", "/v1/chat/completions")
+        self.master.responses[path] = [(200, b"data: [DONE]\n\n")]
+        list(self.client.stream_chat_completions("m", [], top_p=0.5, stop=("END",)))
+        body = self.master.requests[-1]["body"]
+        self.assertEqual((body["top_p"], body["stop"]), (0.5, ["END"]))
+        list(self.client.stream_chat_completions("m", []))
+        self.assertFalse({"top_p", "stop"} & set(self.master.requests[-1]["body"]))
+        self.master.responses[path] = [(401, {"error": {"message": "sign in again"}})]
+        with self.assertRaises(AuthError) as caught:
+            list(self.client.stream_chat_completions("m", []))
+        self.assertEqual(caught.exception.message, "sign in again")
+
     def test_every_request_carries_the_bearer_token_and_a_json_body(self):
         self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j1", "item_count": 2, "job_max_cpt": 40})
         created = self.client.create_job("let x = 1;\nx;", [{"n": 1}, {"n": 2}], per_item_max_cpt=10, job_max_cpt=40, name="sweep", cpu_score=250, replicas=5)
@@ -316,6 +329,10 @@ class SdkTests(unittest.TestCase):
         task = client.wait_for_task("t1", poll_seconds=3)
         self.assertEqual(task["status"], "COMPLETED")
         self.assertEqual(sleeps, [3])
+
+    def test_wait_for_task_ends_when_a_task_is_only_observed(self):
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": [{"task_id": "t1", "status": "OBSERVED"}]})
+        self.assertEqual(self.client.wait_for_task("t1")["status"], "OBSERVED")
 
     def test_a_wait_outlasts_an_outage_but_not_a_refusal(self):
         running = (200, {"tasks": [{"task_id": "t1", "status": "RUNNING"}]})

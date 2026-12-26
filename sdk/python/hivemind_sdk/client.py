@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 TOKEN_ENV = "HIVEMIND_TOKEN"
 TERMINAL_JOB_STATES = ("completed", "cancelled")
-TERMINAL_TASK_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT")
+TERMINAL_TASK_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "OBSERVED")
 _RESOURCE_FIELDS = (
     "cpu_score",
     "gpu_score",
@@ -470,6 +470,8 @@ class Client:
         *,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Sequence[str]] = None,
         routing: Optional[Mapping[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Streams SSE chunks from `POST /v1/chat/completions` with `stream=true`.
@@ -482,6 +484,10 @@ class Client:
             body["max_tokens"] = max_tokens
         if temperature is not None:
             body["temperature"] = temperature
+        if top_p is not None:
+            body["top_p"] = top_p
+        if stop is not None:
+            body["stop"] = list(stop)
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "text/event-stream",
@@ -515,7 +521,7 @@ class Client:
         except urllib.error.HTTPError as error:
             payload = _decode(error.read())
             err_msg = (payload.get("error") or {}).get("message") if isinstance(payload, dict) else None
-            raise HivemindError(error.code, str(err_msg or payload.get("message") or error.reason)) from None
+            raise _error_for(error.code, str(err_msg or payload.get("message") or error.reason)) from None
         except (OSError, http.client.HTTPException) as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
 
