@@ -115,8 +115,8 @@ if ($composeText.Contains("MONTY_EXECUTABLE") -or $composeText.Contains("/app/mo
 }
 
 foreach ($expectedCorsSetting in @(
-    'MASTER_CORS_ALLOWED_ORIGINS: ${MASTER_CORS_ALLOWED_ORIGINS:-}',
-    'WORKER_CONTROL_CORS_ALLOWED_ORIGINS: ${WORKER_CONTROL_CORS_ALLOWED_ORIGINS:-}'
+    'MASTER_CORS_ALLOWED_ORIGINS: ${MASTER_CORS_ALLOWED_ORIGINS:-http://localhost:${MASTER_UI_HOST_PORT:-3000},http://127.0.0.1:${MASTER_UI_HOST_PORT:-3000}}',
+    'WORKER_CONTROL_CORS_ALLOWED_ORIGINS: ${WORKER_CONTROL_CORS_ALLOWED_ORIGINS:-http://localhost:${WORKER_UI_HOST_PORT:-3001},http://127.0.0.1:${WORKER_UI_HOST_PORT:-3001}}'
 )) {
     if (!$composeText.Contains($expectedCorsSetting)) {
         throw "docker-compose.yml must propagate dynamic release UI origins via '$expectedCorsSetting'."

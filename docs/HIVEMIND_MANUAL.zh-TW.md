@@ -240,6 +240,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-stack-smoke.
 
 每個角色收到 SIGTERM（`docker stop`、systemd）或 Ctrl+C 都會有序結束：Worker 先告知 Nodepool 自己要離線，不再接新任務，再用最多 6 秒做完手上的任務。9 秒內一定結束；再按一次 Ctrl+C 會立即結束。
 
+Compose 的 Master UI 與 Worker UI 預設只能從 `localhost` 或 `127.0.0.1` 開啟。要從其他主機名稱或網域開啟時，請設定 `MASTER_CORS_ALLOWED_ORIGINS`、`WORKER_CONTROL_CORS_ALLOWED_ORIGINS`，並以對應的 `VITE_API_BASE`、`VITE_WORKER_CONTROL_BASE` 重建介面。
+
+要在 Linux 上驗證整套 Compose（獨立的 project、volume 與 port，不影響既有的 stack），執行 `scripts/e2e-compose.sh up`、`test`、`down`。
+
 停止自己建立的 stack 可用 `docker compose down`；Compose 仍須有足以解析設定的 environment。`docker compose down -v` 會刪除 volumes；不要用它或 `make db-reset` 清理不明環境。
 
 <a id="configuration"></a>
