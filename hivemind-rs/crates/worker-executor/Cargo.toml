@@ -33,16 +33,18 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["std", "park
 hivemind-proto = { path = "../proto" }
 hivemind-models = { path = "../models" }
 hivemind-config = { path = "../config" }
-hivemind-client-runtime = { path = "../client-runtime" }
+hivemind-client-runtime = { path = "../client-runtime", features = ["embedded-overlay"] }
 hivemind-managed-consensus = { path = "../managed-consensus" }
 hivemind-auth = { path = "../auth" }
+hivemind-output-storage = { path = "../output-storage" }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
-
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Power",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",

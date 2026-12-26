@@ -3,11 +3,17 @@ name = "hivemind-wasm-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform bounded WebAssembly / WASI-subset sandbox with fuel metering, memory limits, timeout, and deny-all FS/network isolation"
+description = "Runs WebAssembly (WASI preview 1) programs as Hivemind tasks: deterministic, metered, without files or network"
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime" }
+base64 = "0.22"
 sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+# Pinned exactly: Workers agree on the metered cost of a program only when they meter alike.
+# `deterministic` gives every NaN the same bits on every processor.
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "validate", "auto-dispatch", "deterministic"] }
+
+[dev-dependencies]
+wat = "1"

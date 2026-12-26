@@ -6,6 +6,15 @@ export const WORKER_STARTUP_POLL_INTERVAL_MS = 1_000;
 const STARTUP_STATES = new Set(['initializing', 'ready', 'failed']);
 const STARTUP_PHASES = new Set(['starting', 'connecting', 'resources', 'services', 'ready']);
 const SAFE_FAILURE_CODE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const AUTHORIZATION_FAILED_MESSAGE = 'Browser authorization was cancelled or failed. Please try again.';
+const WEBSITE_SIGN_IN_DISABLED_MESSAGE =
+  'Browser sign-in is not available on this Worker, because it is not connected to the Hivemind website.';
+const WEB_AUTHORIZATION_STATES = new Set(['idle', 'pending', 'authorized', 'failed']);
+const LOCAL_AUTHORIZE_HOSTS = new Set(['127.0.0.1', 'localhost']);
+const UNSAFE_URL_CHARACTERS = /[\s\u0000-\u001f\u007f]/;
+
+export const WEB_AUTHORIZATION_POLL_INTERVAL_MS = 1_500;
+export const WEB_AUTHORIZATION_TIMEOUT_MS = 300_000;
 
 export class WorkerStartupError extends Error {
   constructor(kind, code = null) {
@@ -62,10 +71,20 @@ export function getWorkerSetupErrorMessage(error, { kind, loginEstablished = fal
   if (requestTimedOut) {
     return 'The Worker app did not respond in time. Make sure it is open, then try again.';
   }
+  // A setup step can name its own failure (for example "could not be reached"). That text is more accurate than the
+  // generic one below, which claims the Worker app is closed even when the app has answered.
+  if (error?.uiMessage?.key) return error.uiMessage.key;
+  if (kind === 'restore') return 'Your saved sign-in could not be restored. Try again, or sign in again.';
   if (kind !== 'login') {
     return 'We could not prepare this computer. Make sure the Worker app is open, then try again.';
   }
   if (error instanceof WorkerLoginError) {
+    if (error.kind === 'authorization-disabled') return WEBSITE_SIGN_IN_DISABLED_MESSAGE;
+    if (error.kind === 'authorization-start') {
+      return 'The browser sign-in could not be started. Make sure the Worker app is open, then try again.';
+    }
+    if (error.kind === 'authorization-failed') return AUTHORIZATION_FAILED_MESSAGE;
+    if (error.kind === 'authorization-timeout') return 'Browser authorization timed out. Please try again.';
     if (error.kind === 'network') {
       return 'The Worker app could not be reached. Make sure it is open, then try again.';
     }
@@ -298,4 +317,106 @@ export function createSetupAttemptController() {
       previous?.controller.abort();
     },
   };
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cleanText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// Only https is accepted, plus plain http for the local development hosts.
+// URLs with embedded credentials are rejected, and so is any whitespace or
+// control character, so the URL that is validated is the URL that is opened.
+function isSafeWebAuthorizationUrl(value) {
+  if (!value || UNSAFE_URL_CHARACTERS.test(value)) return false;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (!url.hostname || url.username || url.password) return false;
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && LOCAL_AUTHORIZE_HOSTS.has(url.hostname);
+}
+
+export function parseWebAuthorizationStart(payload) {
+  const source = isPlainObject(payload) ? payload : {};
+  const candidate = cleanText(source.authorize_url);
+  if (source.success !== true || !isSafeWebAuthorizationUrl(candidate)) {
+    throw new WorkerLoginError('authorization-start');
+  }
+  return new URL(candidate).href;
+}
+
+export function parseWebAuthorizationStatus(payload) {
+  const source = isPlainObject(payload) ? payload : {};
+  if (!WEB_AUTHORIZATION_STATES.has(source.state)) {
+    return { state: 'failed', username: '', token: '', message: AUTHORIZATION_FAILED_MESSAGE };
+  }
+  // Identity and the session token exist only on an authorized response, so no
+  // other state can carry them into the UI or into storage.
+  const authorized = source.state === 'authorized';
+  return {
+    state: source.state,
+    username: authorized ? cleanText(source.username) : '',
+    token: authorized ? cleanText(source.token) : '',
+    message: cleanText(source.message).slice(0, 200),
+  };
+}
+
+function waitForWebAuthorizationPoll(milliseconds, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createFetchAbortError());
+      return;
+    }
+    let timer;
+    const abort = () => {
+      clearTimeout(timer);
+      reject(createFetchAbortError());
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
+export async function pollWebAuthorization({
+  readStatus,
+  signal,
+  now = Date.now,
+  sleep = waitForWebAuthorizationPoll,
+  intervalMs = WEB_AUTHORIZATION_POLL_INTERVAL_MS,
+  timeoutMs = WEB_AUTHORIZATION_TIMEOUT_MS,
+} = {}) {
+  if (typeof readStatus !== 'function') throw new Error('A web authorization status reader is required');
+  const deadline = now() + Math.max(0, timeoutMs);
+
+  for (;;) {
+    if (signal?.aborted) throw createFetchAbortError();
+    let status = null;
+    try {
+      status = parseWebAuthorizationStatus(await readStatus({ signal }));
+    } catch (error) {
+      if (signal?.aborted) throw createFetchAbortError();
+      if (error?.name === 'AbortError') throw error;
+      // The Worker can be briefly busy, so a failed read is retried until the cap.
+    }
+
+    if (status?.state === 'authorized') {
+      if (!status.token || !status.username) throw new WorkerLoginError('invalid-response');
+      return { token: status.token, username: status.username };
+    }
+    if (status?.state === 'failed') throw new WorkerLoginError('authorization-failed');
+
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new WorkerLoginError('authorization-timeout');
+    await sleep(Math.min(Math.max(0, intervalMs), remaining), signal);
+  }
 }

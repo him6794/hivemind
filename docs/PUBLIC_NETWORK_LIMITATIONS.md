@@ -28,7 +28,7 @@ Public onboarding uses authenticated dynamic admission. Ordinary managed-DSL
 users do not maintain a per-Worker cryptographic allowlist. Operators can restrict
 pilot deployments; general-compute beta admission has separate policy gates.
 Authentication does not attest hardware resources or establish provider
-independence. The trust model is defined in [AGENT.md](../AGENT.md).
+independence. The trust model is defined in [AGENTS.md](../AGENTS.md#trust-model-load-bearing).
 
 ## LLM inference, privacy tiers, and distributed execution
 
@@ -44,13 +44,19 @@ independence. The trust model is defined in [AGENT.md](../AGENT.md).
   is not active in the public pool until verified TEE hardware nodes are deployed.
 - **LLM runtime isolation**: `hivemind-llm-runtime` enforces Linux rootless OCI sandboxing
   (namespaces, cgroup v2, seccomp, read-only root, deny-all network) when `RequiredOci` is
-  configured on Linux, and fails closed on non-Linux hosts. Native Windows does not claim
-  Linux rootless OCI isolation for `llama-server`.
+  configured on Linux. On native Windows, `IsolationPolicy::Required` runs `llama-server`
+  and a relay bridge in a Windows AppContainer with no network capability, explicit file
+  grants only, a job object (memory, process count, UI restrictions), and process
+  mitigation policies. This is a separate Windows policy. It is not Linux OCI and is not
+  described as one. It is written but not yet compiled or verified end to end (2026-12-02),
+  so public LLM hosting stays closed until it is. Other hosts fail closed. See
+  `docs/WINDOWS_LLM_SANDBOX_2026-12-02.md`.
 - **LLM quality verification**: Deterministic `hcode` and bounded `wasm-runtime` tasks can
   use exact output consensus, whereas floating-point LLM inference varies slightly across
-  GPU/CPU backends. `hivemind-llm-verifier` provides teacher-forcing logprob/top-k spot
-  checks and node reputation quarantine, which detect gross tampering or model substitution
-  rather than providing cryptographic proof of honest execution.
+  GPU/CPU backends. When the operator turns it on, Nodepool has its own verifier Workers
+  score a sample of public answers. That finds gross tampering or model substitution; a build
+  of nearly the same quality shows only over many answers. It is not proof of honest
+  execution, and it changes no settlement.
 - **Distributed inference (`hivemind-petals`)**: Layer-sharded multi-hop execution, activation
   compression, and KV-cache replay failover are verified in-process via async multi-node tests;
   public-internet latency and stability depend on participating WAN links.
@@ -59,9 +65,11 @@ independence. The trust model is defined in [AGENT.md](../AGENT.md).
 
 - New CPU managed work uses `hcode`, a closed Rust-owned interpreter
   with no file, network, import, subprocess, DLL, or arbitrary native API access.
-- `hivemind-wasm-runtime` provides a pure-Rust bounded WebAssembly / WASI-subset sandbox
-  enforcing fuel budgets, linear memory page caps, wall-clock timeouts, output byte caps,
-  and an explicit import allowlist (rejecting filesystem and network syscalls at load time).
+- `wasm-wasi-v1` runs programs compiled for `wasm32-wasip1` in the `wasmi` interpreter
+  (`hivemind-wasm-runtime`) with limits on work, memory and output. Programs get no files,
+  network, environment or threads, and a fixed clock and random source, so that independent
+  Workers agree on the result. It is an interpreter: expect it to be much slower than native
+  code. Every Worker that takes such a task must run the same interpreter version.
 - `managed-function-v0` is retained for historical reads. New v0 submissions are
   rejected and unfinished historical work is retired.
 - Default enforced consensus dispatches three Workers from distinct owners. It

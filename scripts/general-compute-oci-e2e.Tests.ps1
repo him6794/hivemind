@@ -144,7 +144,13 @@ if ($harnessText -match '(?i)MONTY_EXECUTABLE|/app/monty') {
 if ($composeText -match '(?m)^\s*container_name\s*:') {
     throw "Release Compose must not fix container_name values; project names must isolate OCI E2E containers."
 }
-$ociComposePath = Join-Path $repoRoot "docker-compose.oci-e2e.yml"
+$ociEntryText = Get-Content -LiteralPath (Join-Path $repoRoot "docker-compose.oci-e2e.yml") -Raw
+if ($ociEntryText -match '(?m)^services\s*:' -or
+    $ociEntryText -notmatch '(?m)^\s*-\s*docker-compose\.yml\s*$' -or
+    $ociEntryText -notmatch '(?m)^\s*-\s*docker-compose\.oci-e2e\.override\.yml\s*$') {
+    throw "OCI E2E Compose must merge the release file and its override in one include; services beside an include are refused."
+}
+$ociComposePath = Join-Path $repoRoot "docker-compose.oci-e2e.override.yml"
 if (!(Test-Path -LiteralPath $ociComposePath -PathType Leaf)) {
     throw "Repository must ship the reviewed OCI E2E Compose override."
 }

@@ -1,0 +1,11 @@
+[package]
+name = "hivemind-llm-backend-llamacpp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared llama.cpp backend logic for the Hivemind CPU and Vulkan module libraries"
+
+[dependencies]
+hivemind-llm-backend-abi = { path = "../llm-backend-abi" }
+hivemind-llm-runtime = { path = "../llm-runtime" }
+tokio.workspace = true

@@ -1,6 +1,7 @@
 pub mod account;
 pub mod allowance;
-pub mod dag_orchestrator;
+mod earnings;
+pub mod expiry;
 pub mod grpc;
 pub mod hcode_probes;
 pub mod hcode_reads;
@@ -8,15 +9,29 @@ pub mod hcode_sources;
 pub mod heartbeat;
 pub mod jobs;
 pub mod llm_control;
+pub mod llm_layers;
 pub mod outbound_session;
+pub mod pipeline_files;
+pub mod pipeline_nodes;
+pub mod public_errors;
 pub mod service;
+pub mod spot_checks;
 pub mod worker_repository;
 
 use anyhow::Result;
 use hivemind_config::HivemindConfig;
 use hivemind_database::DatabaseManager;
+use hivemind_models::worker_address::WorkerAddressPolicy;
 use hivemind_models::WorkerNode;
 use std::collections::BTreeMap;
+
+/// The Worker address policy for this configuration: strict overlay mode or local mode.
+pub fn worker_address_policy_from_config(config: &HivemindConfig) -> WorkerAddressPolicy {
+    WorkerAddressPolicy::from_settings(
+        config.vpn.external_overlay_mode == hivemind_config::ExternalOverlayMode::Strict,
+        &config.vpn.vpn_network,
+    )
+}
 
 #[derive(Clone)]
 pub struct NodeManager {
@@ -27,6 +42,7 @@ pub struct NodeManager {
     trusted_managed_dsl_capabilities:
         BTreeMap<String, hivemind_config::TrustedManagedDslWorkerRegistration>,
     admission_mode: hivemind_config::WorkerAdmissionMode,
+    worker_address_policy: WorkerAddressPolicy,
 }
 
 impl NodeManager {
@@ -43,11 +59,17 @@ impl NodeManager {
                 .trusted_managed_dsl_worker_capabilities
                 .clone(),
             admission_mode: config.general_compute.admission_mode,
+            worker_address_policy: worker_address_policy_from_config(config),
         }
     }
 
     pub fn admission_mode(&self) -> hivemind_config::WorkerAdmissionMode {
         self.admission_mode
+    }
+
+    /// Which Worker addresses Nodepool may dial, for registration and dispatch.
+    pub fn worker_address_policy(&self) -> &WorkerAddressPolicy {
+        &self.worker_address_policy
     }
 
     pub fn is_public_dynamic_admission(&self) -> bool {

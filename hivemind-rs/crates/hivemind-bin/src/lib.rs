@@ -5,14 +5,21 @@ use hivemind_client_runtime as client_runtime;
 use hivemind_config::{DotenvLoadingPolicy, HivemindConfig};
 use tokio::sync::watch;
 #[cfg(feature = "worker")]
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
 use tracing::{info, warn};
 
 #[cfg(feature = "cli")]
 mod cli;
 #[cfg(any(feature = "master", feature = "worker"))]
+mod local_requests;
+#[cfg(any(feature = "master", feature = "worker"))]
 mod local_ui_server;
+#[cfg(feature = "worker")]
+mod peer_port;
+mod shutdown;
 
+#[cfg(feature = "nodepool")]
+mod metrics;
 #[cfg(feature = "nodepool")]
 use hivemind_auth::AuthManager;
 #[cfg(feature = "nodepool")]
@@ -139,7 +146,18 @@ pub async fn run_service(role: ServiceRole) -> Result<()> {
 }
 
 #[cfg(feature = "cli")]
+const USAGE: &str = "Usage: hivemind-bin [master|nodepool|worker|website|all]
+       hivemind-bin <submit|status|result|batch|check|pipeline|model|output|spot-check> ...";
+
+#[cfg(feature = "cli")]
 pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     #[cfg(feature = "worker")]
     if let Some(done) = try_benchmark_helper(&args) {
         std::process::exit(i32::from(!done));
@@ -166,6 +184,9 @@ pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
     if let cli::CliCommand::Check(check) = command {
         return cli::run_check(check).await;
     }
+    if let cli::CliCommand::SpotCheck(spot_check) = command {
+        return cli::run_spot_check(spot_check).await;
+    }
     if let cli::CliCommand::Pipeline(pipeline) = command {
         return match pipeline {
             cli::PipelineCommand::Check(options) => cli::run_pipeline_check(&options).await,
@@ -174,6 +195,9 @@ pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
     }
     if let cli::CliCommand::Model(model) = command {
         return cli::model::run_model(model).await;
+    }
+    if let cli::CliCommand::Output(output) = command {
+        return cli::output::run_output(output).await;
     }
     let service = match command {
         cli::CliCommand::Service(service) => service,
@@ -186,7 +210,7 @@ pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
         "website" => ServiceRole::Website,
         "all" => ServiceRole::All,
         _ => {
-            eprintln!("Usage: hivemind-bin [master|nodepool|worker|website|all]");
+            eprintln!("{USAGE}");
             std::process::exit(1);
         }
     };
@@ -239,6 +263,17 @@ where
 }
 
 fn validate_service_config(config: &HivemindConfig, role: ServiceRole) -> Result<()> {
+    // Strict overlay mode must name a usable overlay network before any Worker is dialed.
+    if config.vpn.external_overlay_mode == hivemind_config::ExternalOverlayMode::Strict {
+        hivemind_models::worker_address::WorkerAddressPolicy::strict_from_settings(
+            &config.vpn.vpn_network,
+        )
+        .map_err(|reason| {
+            anyhow::anyhow!(
+                "HIVEMIND_EXTERNAL_OVERLAY_MODE=strict needs a valid vpn_network: {reason}"
+            )
+        })?;
+    }
     // User-deployed masters must not require the platform JWT signing secret.
     // Nodepool remains the signing authority; website-api is platform-side.
     if role.includes_nodepool() || role.includes_website() {
@@ -317,6 +352,504 @@ fn nodepool_client_addr(config: &HivemindConfig, run_nodepool: bool) -> Result<S
     }
 
     Ok(config.server.nodepool_grpc_addr.clone())
+}
+
+/// Reads the catalog verification key from `LLM_CATALOG_PUBLIC_KEY_FILE`. Without it
+/// Nodepool refuses to publish model catalogs.
+#[cfg(feature = "nodepool")]
+fn llm_catalog_public_key_hex() -> Result<Option<String>> {
+    // The file-level `Context` import exists only for worker builds.
+    use anyhow::Context as _;
+    let Some(path) = std::env::var_os("LLM_CATALOG_PUBLIC_KEY_FILE") else {
+        return Ok(None);
+    };
+    let display = std::path::PathBuf::from(&path);
+    let text = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "could not read the LLM catalog key at {}",
+            display.display()
+        )
+    })?;
+    Ok(Some(text.trim().to_owned()))
+}
+
+/// Lets the Worker page reach the LLM host: the catalog, the backend, the running thread count, and the hosted set.
+#[cfg(feature = "worker")]
+struct LlmHostControl(Arc<hivemind_llm_host::LlmHost>);
+
+#[cfg(feature = "worker")]
+impl hivemind_worker_executor::resource_settings::ModelHostControl for LlmHostControl {
+    fn catalog(&self) -> Vec<hivemind_worker_executor::resource_settings::CatalogModel> {
+        self.0
+            .catalog_summary()
+            .into_iter()
+            .map(
+                |model| hivemind_worker_executor::resource_settings::CatalogModel {
+                    model_id: model.model_id,
+                    family: model.family,
+                    display_name: model.display_name,
+                    quantization: model.quantization,
+                    artifact_format: model.artifact_format,
+                    context_length: model.context_length,
+                    size_mb: model.size_mb,
+                    ram_mb: model.ram_mb,
+                    recent_demand: model.recent_demand,
+                    max_output_tokens: model.max_output_tokens,
+                    context_size: model.context_size,
+                    available: model.available,
+                    hosted: model.hosted,
+                    state: model.state,
+                    state_detail: model.state_detail,
+                },
+            )
+            .collect()
+    }
+
+    fn backend(&self) -> Option<hivemind_worker_executor::resource_settings::BackendView> {
+        self.0.backend_summary().map(|backend| {
+            hivemind_worker_executor::resource_settings::BackendView {
+                backend_id: backend.backend_id,
+                display_name: backend.display_name,
+                engine: backend.engine,
+                engine_version: backend.engine_version,
+                device_class: backend.device_class,
+            }
+        })
+    }
+
+    fn threads(&self) -> u32 {
+        self.0.threads()
+    }
+
+    fn uses_gpu(&self) -> bool {
+        self.0.uses_accelerator()
+    }
+
+    fn apply(
+        &self,
+        desired: Vec<String>,
+        threads: u32,
+        limits: hivemind_worker_executor::resource_settings::HostLimits,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>>
+    {
+        let host = self.0.clone();
+        let limits = hivemind_llm_host::HostLimits {
+            disk_budget_bytes: limits.disk_budget_bytes,
+            vram_cap_percent: limits.vram_cap_percent,
+            upload_bytes_per_sec: limits.upload_bytes_per_sec,
+            download_bytes_per_sec: limits.download_bytes_per_sec,
+        };
+        Box::pin(async move {
+            host.refresh_inventory(detect_hardware_inventory());
+            host.reconcile(&desired, threads, limits)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// What this computer has, for choosing an LLM backend: the platform, the cores, the memory, and the NVIDIA
+/// cards with the memory they report. Only NVIDIA cards are listed as accelerators, because the CUDA backend is
+/// the only accelerator backend built so far; other devices are listed when a backend for them exists.
+#[cfg(feature = "worker")]
+fn detect_hardware_inventory() -> hivemind_llm_host::HardwareInventory {
+    const MIB: u64 = 1024 * 1024;
+    let resources = hivemind_worker_executor::resource_monitor::collect_resources();
+    let hardware =
+        hivemind_worker_executor::hardware_probe::probe_local_hardware(Vec::new(), Vec::new());
+    let mut accelerators: Vec<hivemind_llm_host::Accelerator> = resources
+        .gpu_infos
+        .iter()
+        .filter_map(|gpu| nvidia_accelerator(&gpu.name, gpu.vram_total_mb, gpu.vram_available_mb))
+        .collect();
+    accelerators.extend(intel_integrated_accelerator_from_sysfs(
+        hardware.total_ram_mb.saturating_mul(MIB),
+        hardware.available_ram_mb.saturating_mul(MIB),
+    ));
+    hivemind_llm_host::HardwareInventory {
+        platform: hivemind_llm_host::HardwareInventory::current_platform().to_owned(),
+        cpu_cores: std::thread::available_parallelism()
+            .map(|cores| u32::try_from(cores.get()).unwrap_or(u32::MAX))
+            .unwrap_or(1),
+        ram_total_bytes: hardware.total_ram_mb.saturating_mul(MIB),
+        ram_available_bytes: hardware.available_ram_mb.saturating_mul(MIB),
+        accelerators,
+    }
+}
+
+/// The accelerator for one GPU, when it is an NVIDIA card that reports its memory (in MiB).
+#[cfg(feature = "worker")]
+fn nvidia_accelerator(
+    name: &str,
+    vram_total_mb: i64,
+    vram_available_mb: i64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    const MIB: u64 = 1024 * 1024;
+    if !name.to_ascii_lowercase().contains("nvidia") {
+        return None;
+    }
+    let memory_total_bytes = u64::try_from(vram_total_mb)
+        .ok()
+        .filter(|mb| *mb > 0)?
+        .saturating_mul(MIB);
+    let memory_free_bytes = u64::try_from(vram_available_mb)
+        .unwrap_or(0)
+        .saturating_mul(MIB)
+        .min(memory_total_bytes);
+    Some(hivemind_llm_host::Accelerator {
+        device_class: hivemind_llm_host::DeviceClass::NvidiaGpu,
+        name: name.to_owned(),
+        memory_total_bytes,
+        memory_free_bytes,
+    })
+}
+
+/// The Intel integrated GPU on Linux, read from sysfs. Integrated graphics sit at PCI address `0000:00:02.0` and
+/// share the system's memory, so the memory it may use is the system's. A discrete Intel card sits elsewhere
+/// and is not listed, because its own memory is not read yet.
+#[cfg(all(feature = "worker", target_os = "linux"))]
+fn intel_integrated_accelerator_from_sysfs(
+    ram_total_bytes: u64,
+    ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    const DEVICE_DIR: &str = "/sys/bus/pci/devices/0000:00:02.0";
+    let vendor = std::fs::read_to_string(format!("{DEVICE_DIR}/vendor")).ok()?;
+    let class = std::fs::read_to_string(format!("{DEVICE_DIR}/class")).ok()?;
+    intel_integrated_accelerator(
+        "0000:00:02.0",
+        &vendor,
+        &class,
+        ram_total_bytes,
+        ram_available_bytes,
+    )
+}
+
+#[cfg(all(feature = "worker", not(target_os = "linux")))]
+fn intel_integrated_accelerator_from_sysfs(
+    _ram_total_bytes: u64,
+    _ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    None
+}
+
+/// The accelerator for an Intel display device at the integrated address, from its PCI vendor and class.
+#[cfg(all(feature = "worker", any(target_os = "linux", test)))]
+fn intel_integrated_accelerator(
+    pci_address: &str,
+    vendor: &str,
+    class: &str,
+    ram_total_bytes: u64,
+    ram_available_bytes: u64,
+) -> Option<hivemind_llm_host::Accelerator> {
+    if pci_address != "0000:00:02.0"
+        || vendor.trim() != "0x8086"
+        || !class.trim().starts_with("0x03")
+    {
+        return None;
+    }
+    if ram_total_bytes == 0 {
+        return None;
+    }
+    Some(hivemind_llm_host::Accelerator {
+        device_class: hivemind_llm_host::DeviceClass::IntelGpu,
+        name: "Intel integrated graphics".to_owned(),
+        memory_total_bytes: ram_total_bytes,
+        memory_free_bytes: ram_available_bytes.min(ram_total_bytes),
+    })
+}
+
+#[cfg(all(test, feature = "worker"))]
+mod accelerator_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn an_nvidia_card_with_reported_memory_is_listed_as_an_nvidia_gpu() {
+        let gpu = nvidia_accelerator("NVIDIA GeForce RTX 4090", 24 * 1024, 20 * 1024)
+            .expect("an NVIDIA card is listed");
+        assert_eq!(gpu.device_class, hivemind_llm_host::DeviceClass::NvidiaGpu);
+        assert_eq!(gpu.memory_total_bytes, 24 * GIB);
+        assert_eq!(gpu.memory_free_bytes, 20 * GIB);
+    }
+
+    #[test]
+    fn the_intel_integrated_display_is_listed_with_the_system_memory() {
+        let gpu = intel_integrated_accelerator(
+            "0000:00:02.0",
+            "0x8086\n",
+            "0x030000\n",
+            16 * GIB,
+            9 * GIB,
+        )
+        .expect("the integrated Intel display is listed");
+        assert_eq!(gpu.device_class, hivemind_llm_host::DeviceClass::IntelGpu);
+        assert_eq!(gpu.memory_total_bytes, 16 * GIB);
+        assert_eq!(gpu.memory_free_bytes, 9 * GIB);
+    }
+
+    #[test]
+    fn other_intel_devices_and_discrete_cards_are_not_the_integrated_gpu() {
+        // A discrete Intel card at another address, a non-display Intel device, and an NVIDIA display.
+        assert!(
+            intel_integrated_accelerator("0000:03:00.0", "0x8086", "0x030000", GIB, GIB).is_none()
+        );
+        assert!(
+            intel_integrated_accelerator("0000:00:02.0", "0x8086", "0x040100", GIB, GIB).is_none()
+        );
+        assert!(
+            intel_integrated_accelerator("0000:00:02.0", "0x10de", "0x030000", GIB, GIB).is_none()
+        );
+        assert!(intel_integrated_accelerator("0000:00:02.0", "0x8086", "0x030000", 0, 0).is_none());
+    }
+
+    #[test]
+    fn other_gpus_and_cards_without_memory_are_not_listed() {
+        assert!(nvidia_accelerator("Intel(R) UHD Graphics", 1024, 512).is_none());
+        assert!(nvidia_accelerator("NVIDIA GeForce GTX 1050", 0, 0).is_none());
+        assert!(nvidia_accelerator("NVIDIA GeForce GTX 1050", -1, 0).is_none());
+    }
+
+    #[test]
+    fn free_memory_never_exceeds_the_total() {
+        let gpu = nvidia_accelerator("NVIDIA T4", 16 * 1024, 40 * 1024).expect("listed");
+        assert_eq!(gpu.memory_free_bytes, 16 * GIB);
+    }
+}
+
+/// Settings for the LLM host from the environment, or `None` when hosting is off or its settings are wrong.
+/// A wrong setting is logged, and the Worker keeps running without serving LLM requests.
+#[cfg(feature = "worker")]
+fn llm_host_config() -> Option<hivemind_llm_host::HostConfig> {
+    match hivemind_llm_host::HostConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            warn!(%error, "LLM hosting is misconfigured; this Worker will not serve LLM requests");
+            None
+        }
+    }
+}
+
+/// How often the host retries what is not ready yet: a backend or model no peer serves yet, or a Worker that
+/// has not registered.
+#[cfg(feature = "worker")]
+const LLM_HOST_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How often automatic hosting is ranked again by the network's recent demand.
+#[cfg(feature = "worker")]
+const LLM_RERANK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The overlay port of the layer service, as deploy/headscale/policy.hujson allows it between clients.
+#[cfg(feature = "worker")]
+const LAYER_SERVICE_PORT: u16 = 50055;
+
+/// Connections that send each message at once. Generated tokens are small, and must not wait to be batched.
+#[cfg(feature = "worker")]
+fn without_delay(
+    listener: tokio::net::TcpListener,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    TcpListenerStream::new(listener).map(|stream| {
+        stream.inspect(|stream| {
+            let _ = stream.set_nodelay(true);
+        })
+    })
+}
+
+/// Serves the layers this Worker holds to the account's other Workers, on a port of its own so nothing else is
+/// reachable there. The returned source gives the address to register. When the service cannot start it stays
+/// empty: the Worker then shares no models but does everything else.
+#[cfg(feature = "worker")]
+async fn start_layer_service(
+    config: &HivemindConfig,
+    slot: hivemind_llm_host::LayerSlot,
+    dialer: hivemind_llm_host::LayerDialer,
+    executor: Arc<WorkerExecutor>,
+    identity: hivemind_worker_executor::control_api::SharedRegisteredIdentity,
+    worker_addr: Arc<std::sync::Mutex<String>>,
+) -> hivemind_llm_host::LayerEndpoint {
+    let service = match hivemind_llm_host::LayerGrpcService::from_public_key_pem(
+        slot,
+        &config.auth.worker_execution_public_key_pem,
+        Arc::new(move || {
+            hivemind_worker_executor::control_api::registered_identity_snapshot(&identity)
+                .map(|(_token, worker_id)| worker_id)
+        }),
+        Arc::new(move || executor.sharing_status().accepts_tasks),
+        dialer,
+    ) {
+        Ok(service) => service,
+        Err(error) => {
+            warn!(%error, "models are not shared: the worker execution public key is unusable");
+            return Arc::new(|| None);
+        }
+    };
+    // The same interface as the Worker's own service. Another program may hold the usual port; peers learn the
+    // address from Nodepool, so any free one works.
+    let host = config
+        .server
+        .worker_grpc_addr
+        .rsplit_once(':')
+        .map_or("0.0.0.0", |(host, _)| host);
+    let bound = match tokio::net::TcpListener::bind(format!("{host}:{LAYER_SERVICE_PORT}")).await {
+        Ok(listener) => Ok(listener),
+        Err(_) => tokio::net::TcpListener::bind(format!("{host}:0")).await,
+    };
+    let (listener, local_port) = match bound.and_then(|l| l.local_addr().map(|a| (l, a.port()))) {
+        Ok(bound) => bound,
+        Err(error) => {
+            warn!(%error, "models are not shared: the layer service has no port");
+            return Arc::new(|| None);
+        }
+    };
+    let service = hivemind_proto::llm_layer_service_server::LlmLayerServiceServer::new(service)
+        .max_decoding_message_size(hivemind_llm_host::MAX_LAYER_MESSAGE_BYTES)
+        .max_encoding_message_size(hivemind_llm_host::MAX_LAYER_MESSAGE_BYTES);
+    tokio::spawn(async move {
+        let incoming = without_delay(listener);
+        // A Worker that vanished must not keep its place in the layers until TCP gives up on it.
+        let keep_alive = Some(std::time::Duration::from_secs(10));
+        if let Err(error) = tonic::transport::Server::builder()
+            .http2_keepalive_interval(keep_alive)
+            .http2_keepalive_timeout(keep_alive)
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await
+        {
+            tracing::error!(%error, "the layer service stopped");
+        }
+    });
+    let port = peer_port::PeerPort::open(LAYER_SERVICE_PORT, local_port, worker_addr);
+    Arc::new(move || port.address().map(|address| address.to_string()))
+}
+
+/// Starts the LLM host in the background and keeps it hosting what is wanted. The Worker serves its other roles
+/// while the host fetches its backend and models from peers, which can take minutes. Until the host is ready the
+/// LLM surface answers unavailable, so Nodepool routes requests elsewhere.
+#[cfg(feature = "worker")]
+async fn run_llm_host(
+    mut config: hivemind_llm_host::HostConfig,
+    slot: hivemind_llm_host::HostSlot,
+    executor: Arc<WorkerExecutor>,
+    link: hivemind_llm_host::NodepoolLink,
+    layers: (
+        hivemind_llm_host::LayerSlot,
+        hivemind_llm_host::LayerEndpoint,
+    ),
+) {
+    config.inventory = detect_hardware_inventory();
+    let host = loop {
+        match hivemind_llm_host::LlmHost::start(&config, Some(link.clone())).await {
+            Ok(host) => break Arc::new(host),
+            Err(error) => {
+                warn!(%error, "LLM hosting is not ready yet; retrying");
+                tokio::time::sleep(LLM_HOST_RETRY).await;
+            }
+        }
+    };
+    let _ = slot.set(Arc::clone(&host));
+    executor.set_model_host(Arc::new(LlmHostControl(Arc::clone(&host))));
+    if let Err(error) = executor.apply_saved_resource_settings().await {
+        warn!(%error, "the saved hosted-model choice could not be applied at startup");
+    }
+    info!(models = ?host.model_ids(), "LLM host is running on this Worker");
+
+    // A chosen model that does not fit here is shared with the account's other Workers.
+    let (layer_slot, layer_endpoint) = layers;
+    hivemind_llm_host::spawn_layer_sharing(
+        Arc::clone(&host),
+        layer_slot,
+        link.clone(),
+        layer_endpoint,
+    );
+
+    // The reporter stops when its sender is dropped, so this task keeps the sender for as long as it runs.
+    let identity = Arc::clone(&link.identity);
+    // Other accounts are served only while the Worker user shares with them and the Worker takes new work at all.
+    let sharing = Arc::clone(&executor);
+    let accepts_public = move || {
+        let status = sharing.sharing_status();
+        status.accepts_tasks && status.settings.share_public_llm
+    };
+    let _reporter = hivemind_llm_host::spawn_status_reporter(
+        Arc::clone(&host),
+        Arc::clone(&link.endpoint),
+        move || identity(),
+        accepts_public,
+    );
+    let mut ranked_at: Option<std::time::Instant> = None;
+    loop {
+        tokio::time::sleep(LLM_HOST_RETRY).await;
+        // Demand arrives with the status reports. Re-rank at most hourly, so models are not swapped on every change.
+        if host.has_demand() && ranked_at.is_none_or(|at| at.elapsed() >= LLM_RERANK_INTERVAL) {
+            ranked_at = Some(std::time::Instant::now());
+            if let Err(error) = executor.apply_saved_resource_settings().await {
+                warn!(%error, "the hosted-model choice could not be refreshed");
+            }
+        }
+        let desired = host.desired();
+        if desired
+            .iter()
+            .any(|id| !host.model_ids().contains(id) && !host.is_shared(id))
+        {
+            // A model that was not ready is tried again. Its outcome is in the model's state on the Worker page.
+            host.refresh_inventory(detect_hardware_inventory());
+            let _ = host
+                .reconcile(&desired, host.threads(), host.limits())
+                .await;
+        }
+    }
+}
+
+/// Joins the overlay with a provisioned `WORKER_NODEPOOL_TOKEN`, as a website sign-in does, so a
+/// Worker without a screen needs nothing else. `None` means no overlay session was started:
+/// there is no token, or Nodepool is reachable directly.
+///
+/// The machine may start before its network does, so failures are retried for a while. A refused
+/// token is not retried. A password cannot be used here: only Nodepool may see it, and Nodepool
+/// is not reachable before the overlay is up.
+#[cfg(feature = "worker")]
+async fn join_with_provisioned_token(
+    config: &HivemindConfig,
+    require_external_overlay: bool,
+) -> Result<Option<String>> {
+    const ATTEMPTS: u32 = 6;
+    let role = client_runtime::ClientRole::Worker;
+    let Some(token) = config
+        .server
+        .worker_nodepool_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut delay = std::time::Duration::from_secs(2);
+    for attempt in 1..=ATTEMPTS {
+        match client_runtime::ensure_user_vpn_for_token(config, role, token).await {
+            Ok(Some(endpoint)) => {
+                let on_overlay = client_runtime::current_vpn_session(role).await.is_some();
+                return Ok(on_overlay.then_some(endpoint));
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let refused = client_runtime::current_vpn_status(role).state
+                    == client_runtime::VpnBootstrapState::ReauthenticationRequired;
+                if refused || attempt == ATTEMPTS {
+                    // Without a required overlay the registration loop keeps trying the
+                    // configured address, as it did before this step existed.
+                    if require_external_overlay || refused {
+                        return Err(error.context("the Worker token could not join the overlay"));
+                    }
+                    tracing::warn!(%error, "Worker continues without the overlay");
+                    return Ok(None);
+                }
+                tracing::warn!(%error, attempt, "joining the overlay failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(30));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(feature = "worker")]
@@ -445,6 +978,7 @@ async fn run_service_inner(
     #[cfg(not(any(feature = "master", feature = "worker")))]
     let _ = &service_arguments;
 
+    shutdown::watch_for_stop();
     let config = HivemindConfig::load_with_dotenv_policy(dotenv_policy)?;
     #[cfg(feature = "worker")]
     let mut config = config;
@@ -535,6 +1069,9 @@ async fn run_service_inner(
     ))]
     let shutdown_handles: Vec<watch::Sender<bool>> = Vec::new();
 
+    #[cfg(feature = "worker")]
+    let mut leaving_worker = None;
+
     let (activation_tx, mut activation_rx) = watch::channel(false);
     #[cfg(not(any(feature = "master", feature = "worker")))]
     let _ = &activation_tx;
@@ -563,6 +1100,9 @@ async fn run_service_inner(
         let session_registry = hivemind_client_core::SessionRegistry::shared(Default::default());
         let dispatcher = Arc::new(
             Dispatcher::new(db.clone(), task_timeout, max_redispatch)
+                .with_worker_address_policy(
+                    hivemind_node_manager::worker_address_policy_from_config(&config),
+                )
                 .with_worker_execution_private_key(
                     config.auth.worker_execution_private_key_pem.clone(),
                 )
@@ -607,6 +1147,45 @@ async fn run_service_inner(
         let user_svc = UserServiceServer::new(GrpcUserService::new(np_state.clone()));
         let node_svc = NodeManagerServiceServer::new(GrpcNodeManagerService::new(np_state.clone()));
         let master_svc = MasterNodeServiceServer::new(GrpcMasterNodeService::new(np_state.clone()));
+        let output_svc =
+            hivemind_proto::output_storage_service_server::OutputStorageServiceServer::new(
+                hivemind_node_manager::grpc::GrpcOutputStorageService::new(np_state.clone()),
+            )
+            .max_decoding_message_size(hivemind_proto::OUTPUT_STORAGE_MESSAGE_MAX_BYTES)
+            .max_encoding_message_size(hivemind_proto::OUTPUT_STORAGE_MESSAGE_MAX_BYTES);
+        match hivemind_task_scheduler::spot_checks::SpotCheckSettings::from_env() {
+            Ok(Some(settings)) => {
+                tokio::spawn(hivemind_task_scheduler::spot_checks::run(
+                    np_state.scheduler.database().pool.clone(),
+                    settings,
+                    config.auth.worker_execution_private_key_pem.clone(),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(error = %error, "spot checks are off: their settings are incomplete")
+            }
+        }
+        let output_state = np_state.clone();
+        tokio::spawn(async move {
+            let repo = hivemind_task_scheduler::task_repository::TaskRepository::new(
+                output_state.scheduler.database().pool.clone(),
+            );
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                let storage = hivemind_node_manager::grpc::output_storage(&output_state);
+                if let Err(error) = storage.place_certified(&repo).await {
+                    tracing::warn!(error = %error, "output placement pass failed");
+                }
+                if let Err(error) = storage.maintain().await {
+                    tracing::warn!(error = %error, "output maintenance pass failed");
+                }
+                if let Err(error) = repo.purge_staged_inputs().await {
+                    tracing::warn!(error = %error, "staged input purge failed");
+                }
+            }
+        });
         let artifact_svc = GeneralComputeArtifactServiceServer::new(
             GrpcGeneralComputeArtifactService::new(np_state.clone()),
         )
@@ -643,16 +1222,31 @@ async fn run_service_inner(
         .max_decoding_message_size(hivemind_node_manager::hcode_probes::HCODE_PROBE_RPC_MAX_BYTES)
         .max_encoding_message_size(hivemind_node_manager::hcode_probes::HCODE_PROBE_RPC_MAX_BYTES);
         let vpn_svc = VpnServiceServer::new(GrpcVpnService::new(vpn));
+        // One swarm tracker serves both the tracker and the inference router, so a seed announce is seen by routing.
+        let spot_check_svc = hivemind_proto::spot_check_service_server::SpotCheckServiceServer::new(
+            hivemind_node_manager::spot_checks::GrpcSpotCheckService::new(np_state.clone()),
+        );
+        let swarm_tracker = hivemind_node_manager::llm_control::SwarmTracker::new();
+        let answer_checks = hivemind_node_manager::llm_control::AnswerCheckSettings::from_env()
+            .unwrap_or_else(|error| {
+                warn!(error = %error, "answer checks are off: their settings are incomplete");
+                None
+            });
         let llm_svc = hivemind_proto::llm_inference_service_server::LlmInferenceServiceServer::new(
             hivemind_node_manager::llm_control::GrpcLlmInferenceService::new(
                 np_state.clone(),
                 db.pool.clone(),
-            ),
+            )
+            .with_swarm_tracker(swarm_tracker.clone())
+            .with_catalog_public_key_hex(llm_catalog_public_key_hex()?)
+            .with_answer_checks(answer_checks),
         );
         let swarm_tracker_svc =
             hivemind_proto::model_swarm_tracker_service_server::ModelSwarmTrackerServiceServer::new(
                 hivemind_node_manager::llm_control::GrpcModelSwarmTrackerService::new(
                     np_state.clone(),
+                    db.pool.clone(),
+                    swarm_tracker,
                 ),
             );
         let job_svc = JobServiceServer::new(hivemind_node_manager::jobs::GrpcJobService::new(
@@ -662,19 +1256,43 @@ async fn run_service_inner(
         .max_encoding_message_size(hivemind_node_manager::jobs::JOB_RPC_MESSAGE_MAX_BYTES);
         // Jobs are advanced by Nodepool itself, so the runner lives as long as the server.
         let _job_runner = hivemind_node_manager::jobs::spawn_job_runner(np_state.clone());
+        // Returns the reservations of LLM admissions that never settled, for example after a crash.
+        let _admission_reconciler =
+            hivemind_node_manager::llm_control::spawn_admission_reconciler(db.pool.clone());
+        hivemind_node_manager::expiry::spawn(db.pool.clone());
+
+        // Operator metrics are served only when an address is configured.
+        if let Some(value) = std::env::var("HIVEMIND_METRICS_ADDR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let address = metrics::metrics_address(&value)?;
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            tracing::info!(%address, "serving operator metrics");
+            tokio::spawn(metrics::serve(listener, db.pool.clone()));
+        }
 
         let np_addr = config.server.nodepool_grpc_addr.clone();
         tokio::spawn(async move {
-            let max_msg = 128 * 1024 * 1024;
+            // A task request carries at most a manifest and what surrounds it. Anyone can send one, so it is read
+            // only up to that size.
+            let max_request = hivemind_proto::MANAGED_GPU_MANIFEST_MAX_BYTES + 1024 * 1024;
+            let max_response = 128 * 1024 * 1024;
+            // Connections of machines that vanished are closed instead of kept until TCP gives up.
+            let keep_alive = Some(std::time::Duration::from_secs(30));
             if let Err(e) = tonic::transport::Server::builder()
+                .http2_keepalive_interval(keep_alive)
+                .http2_keepalive_timeout(keep_alive)
+                .layer(hivemind_node_manager::public_errors::PublicErrors)
                 .add_service(user_svc)
                 .add_service(node_svc)
                 .add_service(
                     master_svc
-                        .max_decoding_message_size(max_msg)
-                        .max_encoding_message_size(max_msg),
+                        .max_decoding_message_size(max_request)
+                        .max_encoding_message_size(max_response),
                 )
                 .add_service(artifact_svc)
+                .add_service(output_svc)
                 .add_service(source_svc)
                 .add_service(read_lease_svc)
                 .add_service(probe_svc)
@@ -682,6 +1300,7 @@ async fn run_service_inner(
                 .add_service(session_svc)
                 .add_service(vpn_svc)
                 .add_service(job_svc)
+                .add_service(spot_check_svc)
                 .add_service(llm_svc)
                 .add_service(swarm_tracker_svc)
                 .serve(np_addr.parse().unwrap())
@@ -792,6 +1411,10 @@ async fn run_service_inner(
             &configured_nodepool_addr,
         )
         .await?;
+        let vpn_endpoint = match vpn_endpoint {
+            Some(endpoint) => Some(endpoint),
+            None => join_with_provisioned_token(&config, require_external_overlay).await?,
+        };
         let nodepool_addr = match (require_external_overlay, vpn_endpoint.clone()) {
             (true, Some(endpoint)) => endpoint,
             (true, None) => String::new(),
@@ -901,14 +1524,60 @@ async fn run_service_inner(
             .max_decoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES)
             .max_encoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES);
 
-        let wk_incoming = TcpListenerStream::new(wk_listener);
+        // The LLM host starts in the background (see `run_llm_host`, spawned once the Worker has an identity). The
+        // LLM service is registered now and answers unavailable until the host is ready.
+        let llm_config = llm_host_config();
+        let llm_slot: Option<hivemind_llm_host::HostSlot> = llm_config
+            .as_ref()
+            .map(|_| Arc::new(std::sync::OnceLock::new()));
+        let layer_slot = hivemind_llm_host::LayerSlot::default();
+        let overlay_dialer: hivemind_llm_host::LayerDialer = Arc::new(|target| {
+            Box::pin(async move {
+                client_runtime::userspace_tcp_bridge(client_runtime::ClientRole::Worker, &target)
+                    .await
+            })
+        });
+        let admission_executor = executor.clone();
+        let llm_service = match llm_slot.clone() {
+            Some(slot) => match hivemind_llm_host::WorkerLlmGrpcService::from_public_key_pem(
+                slot,
+                &config.auth.worker_execution_public_key_pem,
+                worker_id.clone(),
+            )
+            .map(|service| {
+                // Tokens and responses name the ID this Worker registered under, as the task path does.
+                let registered_identity = worker_identity.clone();
+                service
+                    .with_admission(Arc::new(move || {
+                        admission_executor.sharing_status().accepts_tasks
+                    }))
+                    .with_layers(layer_slot.clone(), Arc::clone(&overlay_dialer))
+                    .with_identity_source(Arc::new(move || {
+                        registered_identity
+                            .lock()
+                            .ok()
+                            .and_then(|identity| identity.clone())
+                    }))
+            }) {
+                Ok(service) => Some(
+                    hivemind_proto::worker_llm_service_server::WorkerLlmServiceServer::new(service),
+                ),
+                Err(error) => {
+                    warn!(%error, "LLM serving is disabled: the worker execution public key is unusable");
+                    None
+                }
+            },
+            None => None,
+        };
+        let wk_incoming = without_delay(wk_listener);
         worker_server = Some(tokio::spawn(async move {
-            if let Err(e) = tonic::transport::Server::builder()
+            let mut router = tonic::transport::Server::builder()
                 .add_service(wk_svc)
-                .add_service(wk_chunk_svc)
-                .serve_with_incoming(wk_incoming)
-                .await
-            {
+                .add_service(wk_chunk_svc);
+            if let Some(llm_service) = llm_service {
+                router = router.add_service(llm_service);
+            }
+            if let Err(e) = router.serve_with_incoming(wk_incoming).await {
                 tracing::error!("Worker gRPC server error: {}", e);
             }
         }));
@@ -922,6 +1591,8 @@ async fn run_service_inner(
             std::env::var("WORKER_LOCATION").unwrap_or_else(|_| "local".into()),
             executor.get_resource_spec(),
         );
+        let registered_identity: hivemind_worker_executor::control_api::SharedRegisteredIdentity =
+            Default::default();
         let control_state = hivemind_worker_executor::control_api::ControlApiState {
             profile: control_profile,
             worker_addr: worker_addr_state.clone(),
@@ -932,7 +1603,16 @@ async fn run_service_inner(
             worker_identity,
             registration_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session_shutdown: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            web_auth: std::sync::Arc::new(std::sync::Mutex::new(
+                hivemind_client_runtime::web_auth_slot::WebAuthSlot::default(),
+            )),
+            registered_identity: registered_identity.clone(),
         };
+        let registration_slot = control_state.registration_shutdown.clone();
+        leaving_worker = Some(shutdown::LeavingWorker {
+            executor: executor.clone(),
+            registration: registration_slot.clone(),
+        });
         let control_router = hivemind_worker_executor::control_api::router_with_ui_dir(
             control_state,
             &config.server.worker_control_cors_allowed_origins,
@@ -942,6 +1622,48 @@ async fn run_service_inner(
             "Worker control HTTP API started on {}",
             config.server.worker_control_http_addr
         );
+        // The LLM host and its model status reports use the identity of the latest registration, whichever path
+        // made it: the pre-provisioned token or the local UI login. Before any registration the host waits and
+        // the reporter skips its round.
+        if let (Some(llm_settings), Some(slot)) = (llm_config, llm_slot) {
+            let report_identity = registered_identity.clone();
+            let layer_endpoint = start_layer_service(
+                &config,
+                layer_slot.clone(),
+                Arc::clone(&overlay_dialer),
+                executor.clone(),
+                registered_identity.clone(),
+                worker_addr_state.clone(),
+            )
+            .await;
+            // Peers fetch model files from this port. On the overlay it must be forwarded like any other.
+            let seed_address = llm_settings.seed.as_ref().map(|seed| {
+                let overlay_port = seed.advertise.map_or(seed.listen.port(), |a| a.port());
+                let port = peer_port::PeerPort::open(
+                    overlay_port,
+                    seed.listen.port(),
+                    worker_addr_state.clone(),
+                );
+                Arc::new(move || port.address()) as hivemind_llm_host::SeedAddress
+            });
+            let link = hivemind_llm_host::NodepoolLink {
+                seed_address,
+                dialer: Some(Arc::clone(&overlay_dialer)),
+                endpoint: nodepool_addr_state.clone(),
+                identity: Arc::new(move || {
+                    hivemind_worker_executor::control_api::registered_identity_snapshot(
+                        &report_identity,
+                    )
+                }),
+            };
+            tokio::spawn(run_llm_host(
+                llm_settings,
+                slot,
+                executor.clone(),
+                link,
+                (layer_slot, layer_endpoint),
+            ));
+        }
         let update_shutdown = client_runtime::update_loop::start_update_loop(
             config.clone(),
             client_runtime::ClientRole::Worker,
@@ -980,6 +1702,12 @@ async fn run_service_inner(
             let worker_nodepool_token =
                 worker_nodepool_token(&config, &nodepool_addr, &worker_id).await?;
             let worker_username = resolve_worker_owner(&config, &worker_id)?;
+            hivemind_worker_executor::control_api::remember_registered_identity(
+                &registered_identity,
+                &worker_username,
+                &worker_id,
+                &worker_nodepool_token,
+            );
             info!(
                 worker_id = %worker_id,
                 owner_set = !worker_username.is_empty(),
@@ -996,11 +1724,19 @@ async fn run_service_inner(
                     worker_addr: worker_addr_state.clone(),
                     worker_grpc_addr: wk_addr.clone(),
                     location: std::env::var("WORKER_LOCATION").unwrap_or_else(|_| "local".into()),
-                    token: worker_nodepool_token.clone(),
+                    token: nodepool_client::LoopToken::registered(
+                        registered_identity.clone(),
+                        &worker_id,
+                        &worker_nodepool_token,
+                    ),
                     interval: std::time::Duration::from_secs(10),
                     require_external_overlay,
                 },
             );
+            // A later UI registration must see this loop instead of starting a second one.
+            *registration_slot
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(reg_shutdown.clone());
             shutdown_handles.push(reg_shutdown);
             let session_shutdown = nodepool_client::start_session_loop(
                 executor.clone(),
@@ -1009,7 +1745,11 @@ async fn run_service_inner(
                     worker_id: worker_id.clone(),
                     username: worker_username,
                     client_instance_id,
-                    token: worker_nodepool_token,
+                    token: nodepool_client::LoopToken::registered(
+                        registered_identity.clone(),
+                        &worker_id,
+                        &worker_nodepool_token,
+                    ),
                     interval: std::time::Duration::from_secs(10),
                     service: session_worker_service.clone(),
                     require_external_overlay,
@@ -1047,18 +1787,18 @@ async fn run_service_inner(
 
     info!("Hivemind running. Press Ctrl+C to stop.");
     tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            info!("Shutdown requested");
-        }
         changed = activation_rx.changed() => {
             if changed.is_ok() && *activation_rx.borrow() {
                 info!("Verified client update activation requested; shutting down for restart");
             }
         }
         _ = client_runtime::wait_for_local_ui_shutdown() => {
-            info!("Local UI quit confirmed; shutting down client services");
+            info!("Shutting down client services");
         }
+    }
+    #[cfg(feature = "worker")]
+    if let Some(worker) = leaving_worker {
+        worker.leave().await;
     }
 
     for handle in shutdown_handles {
@@ -1345,6 +2085,9 @@ mod tests {
             let session_registry = SessionRegistry::shared(Default::default());
             let dispatcher = Arc::new(
                 Dispatcher::new(db.clone(), 300, 3)
+                    .with_worker_address_policy(
+                        hivemind_node_manager::worker_address_policy_from_config(&config),
+                    )
                     .with_worker_execution_private_key(
                         config.auth.worker_execution_private_key_pem.clone(),
                     )
@@ -1544,6 +2287,9 @@ mod tests {
                 .unwrap();
 
             let executor = Arc::new(WorkerExecutor::new(config.clone()));
+            // The session test checks delivery, not host policy: take the machine's own readings
+            // (GPU load, fullscreen, battery) out of the admission check.
+            executor.set_resource_telemetry_for_test(WorkerExecutor::calm_host_readings());
             let worker_state = Arc::new(WorkerGrpcState::new_with_transfer_lease_authority(
                 config.clone(),
                 executor.clone(),
@@ -1557,7 +2303,7 @@ mod tests {
                     worker_id: worker_id.clone(),
                     username: username.clone(),
                     client_instance_id: "session-test-client".into(),
-                    token,
+                    token: hivemind_worker_executor::nodepool_client::LoopToken::fixed(token),
                     interval: Duration::from_millis(50),
                     service: Arc::new(GrpcWorkerNodeService::new(worker_state)),
                     require_external_overlay: false,

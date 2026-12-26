@@ -1,12 +1,12 @@
 # Copilot guidance
 
-Read the repository [AGENTS.md](../AGENTS.md) for current commands and layout, and [AGENT.md](../AGENT.md) for the product boundaries and load-bearing trust model. Rust-specific workspace guidance is in [hivemind-rs/AGENTS.md](../hivemind-rs/AGENTS.md).
+Read the repository [AGENTS.md](../AGENTS.md) for current commands, layout, product boundaries and the load-bearing trust model. Rust-specific workspace guidance is in [hivemind-rs/AGENTS.md](../hivemind-rs/AGENTS.md).
 
 ## Architecture essentials
 
 - The backend is a Rust workspace. `hivemind-bin` composes the `master`, `nodepool`, and `worker` roles; Nodepool owns trusted state and validates claims from user-deployed Master and Worker processes.
 - New managed work uses the closed `hcode` runtime. General compute is a separate, explicitly sandboxed execution path. Do not conflate the managed DSL interpreter with general-compute execution.
-- The three frontend surfaces are `frontend/` (Next.js official site), `frontend/master-ui/`, and `frontend/worker-ui/` (Vite/React). See `AGENT.md` for which product responsibilities belong on each surface.
+- The three frontend surfaces are `frontend/` (Next.js official site), `frontend/master-ui/`, and `frontend/worker-ui/` (Vite/React). See the trust model in `AGENTS.md` for which product responsibilities belong on each surface.
 
 ## Focused checks
 

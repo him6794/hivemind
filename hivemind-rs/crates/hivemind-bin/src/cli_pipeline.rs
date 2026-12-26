@@ -9,7 +9,8 @@
 //! stage, keeping a state file that a resume can continue.
 
 use super::check::{
-    describe_failure, limits, load_artifacts, parse_replicas, run_local, DEFAULT_REPLICAS,
+    describe_failure, limits, load_artifacts, parse_replicas, read_program, run_local,
+    DEFAULT_REPLICAS,
 };
 use anyhow::{anyhow, bail, Result};
 use general_compute_runtime::managed_budget::required_task_budget;
@@ -394,11 +395,7 @@ fn run_item(
         .collect();
     let artifacts = load_artifacts(&specs)?;
 
-    let source = std::fs::read_to_string(resolve(base_dir, &item.source))
-        .map_err(|error| anyhow!("cannot read item source {}: {error}", item.source))?;
-    if source.trim().is_empty() {
-        bail!("item source {} is empty", item.source);
-    }
+    let source = read_program(&resolve(base_dir, &item.source))?;
 
     let report = match run_local(&source, &input_json, artifacts.as_ref(), limits) {
         Ok(report) => report,

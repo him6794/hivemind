@@ -22,6 +22,11 @@ frontend/node_modules
 frontend/node_modules/**
 frontend/.next
 frontend/.next/**
+frontend/out
+frontend/**/.env.local
+frontend/**/.env.*.local
+frontend/.env.local
+frontend/.env.*.local
 !executor-rs/
 executor-rs/*
 !executor-rs/Cargo.toml
@@ -33,4 +38,9 @@ executor-rs/crates/*
 !executor-rs/crates/general-compute-runtime/**
 !packaging/
 !packaging/**
+!scripts/
+scripts/*
+!scripts/fetch_libtailscale_unix.sh
+!scripts/libtailscale_forward_unix.go
+!scripts/libtailscale_windows_forward.c
 !.dockerignore

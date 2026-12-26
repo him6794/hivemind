@@ -780,4 +780,97 @@ mod hcode_artifacts {
         server.await.unwrap();
         cleanup(&master.state.scheduler, &task.task_id, &owner).await;
     }
+
+    fn p2p_upload(token: String, task_id: String, runtime: &str, torrent: String, p2p: bool) -> UploadTaskRequest {
+        UploadTaskRequest {
+            output_recipient_key: Vec::new(),
+            output_retention_secs: 0,
+            output_salt: Vec::new(),
+            task_id,
+            torrent,
+            requirements: Some(ProtoResourceSpec {
+                cpu_cores: 1,
+                memory_mb: 1024,
+                gpu_count: 0,
+                gpu_name: String::new(),
+                vram_mb: 0,
+                cpu_score: 100,
+                gpu_score: 0,
+                storage_total_gb: 1,
+                storage_available_gb: 1,
+                score_suite: None,
+            }),
+            location: String::new(),
+            host_count: 1,
+            token,
+            max_cpt: 100,
+            runtime: runtime.into(),
+            task_source: "return input;".into(),
+            package_data: Default::default(),
+            package_filename: String::new(),
+            general_compute_manifest_json: Vec::new(),
+            managed_dsl_backend_id: String::new(),
+            managed_dsl_semantics_manifest_sha256: String::new(),
+            managed_gpu_manifest_json: Vec::new(),
+            managed_consensus_version: 0,
+            managed_replica_count: 0,
+            managed_quorum: 0,
+            p2p_artifacts: p2p,
+        }
+    }
+
+    #[tokio::test]
+    async fn p2p_artifacts_are_selected_at_admission_and_need_tensor_artifacts() {
+        let Some((master, seed_task, _other, owner)) = test_service().await else {
+            return;
+        };
+        let db = &master.state.scheduler.database().pool;
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 1000)")
+            .bind(&owner).execute(db).await.unwrap();
+        let owner_token = token_for(&master.state.auth, &owner);
+        let bytes = b"p2p tensor bytes";
+        let envelope = TensorInputEnvelope {
+            protocol: 1,
+            input: serde_json::json!([1, 2]),
+            artifacts: vec![ArtifactManifest {
+                artifact_id: "model".into(),
+                role: ArtifactRole::Input,
+                size_bytes: bytes.len() as u64,
+                mime_type: "application/x-safetensors".into(),
+                sha256: sha256_digest(bytes),
+                inline_bytes: None,
+                chunks: vec![ArtifactChunk { offset: 0, size_bytes: bytes.len() as u64, sha256: sha256_digest(bytes) }],
+            }],
+        }
+        .to_input_json()
+        .unwrap();
+
+        // Without tensor artifacts there is nothing a peer could serve.
+        let plain = master
+            .upload_task(Request::new(p2p_upload(owner_token.clone(), format!("p2p-plain-{seed_task}"), "hcode", "[1,2]".into(), true)))
+            .await.unwrap().into_inner();
+        assert!(!plain.success);
+        assert!(plain.status_message.contains("p2p_artifacts"), "{}", plain.status_message);
+        assert!(master.state.scheduler.get_task(&format!("p2p-plain-{seed_task}")).await.unwrap().is_none());
+
+        let central_id = format!("p2p-central-{seed_task}");
+        let central = master
+            .upload_task(Request::new(p2p_upload(owner_token.clone(), central_id.clone(), "hcode", envelope.clone(), false)))
+            .await.unwrap().into_inner();
+        let p2p_id = format!("p2p-on-{seed_task}");
+        let p2p = master
+            .upload_task(Request::new(p2p_upload(owner_token, p2p_id.clone(), "hcode", envelope, true)))
+            .await.unwrap().into_inner();
+        let mode = |id: String| {
+            let pool = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT transport_mode FROM general_compute_artifacts WHERE task_id = $1")
+                    .bind(id).fetch_optional(&pool).await.unwrap()
+            }
+        };
+        assert!(central.success, "{}", central.status_message);
+        assert!(p2p.success, "{}", p2p.status_message);
+        assert_eq!(mode(central_id).await.as_deref(), Some("central"));
+        assert_eq!(mode(p2p_id).await.as_deref(), Some("p2p"));
+    }
 }

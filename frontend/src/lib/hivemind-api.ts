@@ -69,13 +69,17 @@ function numberOf(value: unknown) {
   return Number.isFinite(number) ? number : 0;
 }
 
+// Whether the new account's verification email left the server, could not be sent, or is turned off.
+export type VerificationMail = "sent" | "off" | "failed";
+
 export async function registerUser(input: {
   username: string;
   password: string;
   email: string;
   captchaToken: string;
-}) {
-  await request("POST", "/api/register", { ...input });
+}): Promise<VerificationMail> {
+  const data = await request("POST", "/api/register", { ...input });
+  return data.verificationMail === "off" || data.verificationMail === "failed" ? data.verificationMail : "sent";
 }
 
 // Whether an account already uses the address, and whether that account has verified it. Sign-up asks while the
@@ -87,6 +91,25 @@ export async function checkEmail(email: string): Promise<{ available: boolean; v
 
 export async function loginUser(username: string, password: string, captchaToken: string) {
   return request("POST", "/api/login", { username, password, captchaToken });
+}
+
+// Asks the website for a one-time code for the Worker on this computer. The session cookie
+// identifies the account, and the browser then opens the Worker's callback with the code.
+export async function approveWorkerSignIn(input: { redirectUri: string; state: string; codeChallenge: string }) {
+  return request("POST", "/api/worker-approve", {
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+  });
+}
+
+// The same for the Master console on this computer. Its callback is the Master's loopback address.
+export async function approveMasterSignIn(input: { redirectUri: string; state: string; codeChallenge: string }) {
+  return request("POST", "/api/master-approve", {
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+  });
 }
 
 export async function logoutUser() {

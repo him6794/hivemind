@@ -57,7 +57,11 @@ for item in client.iter_job_items(job["job_id"]):
 write_results_csv(client, job["job_id"], "results.csv")  # 每筆一列；試算表不會執行公式
 ```
 
+`wait_for_job` 也能等管線（傳入 `pipeline_id`）。等待途中 Master 或 Nodepool 暫時無法回應時會繼續等，直到 `timeout_seconds`；登入失效等明確的拒絕仍會立即丟出例外。
+
 每筆輸入會變成一個任務，任務 ID 是 `job-<Job 前 12 碼>-<序號>`。Nodepool 只在整個 Job 的花費加上正在執行的上限不超過總上限時才提交下一筆；若餘額不足，Job 會等待並在 `note` 說明原因。`client.cancel_job(job_id)` 會取消尚未開始的輸入，並要求正在執行的任務停止。
+
+加上 `reduce_source="..."` 時，Job 會多一個最後的任務：所有輸入都完成後，Nodepool 以「依輸入順序排列的輸出 JSON 陣列」作為它的輸入並提交。它算一個額外的項目，共用 Job 的總上限與每筆上限（預設總上限為 `per_item_max_cpt` × (筆數 + 1)）。只要有任何輸入沒有完成，它就會被取消、不會執行。它的結果在最後一筆項目（`index` 等於輸入筆數）。
 
 `item["output_preview"]` 只含前 4096 個字元；完整輸出用 `client.task_log(item["task_id"])` 取得。
 
@@ -69,6 +73,15 @@ Nodepool 可以開啟每日免費額度（`ACCOUNT_DAILY_ALLOWANCE_CPT`，預設
 grant = client.claim_allowance()   # 未開放、已領取過或系統池不足時丟出 HivemindError（409），message 說明原因
 print(grant["granted_cpt"], grant["balance"], grant["next_claim_at"])
 ```
+
+## 聊天
+
+```python
+for chunk in client.stream_chat_completions(model, [{"role": "user", "content": "你好"}]):
+    print(chunk["choices"][0]["delta"].get("content", ""), end="")
+```
+
+回答中途斷掉時，會在已收到的內容之後丟出 `HivemindError`，不會當成正常結束。提早關閉產生器會停止模型，只計算已送出的部分。
 
 ## 錯誤
 

@@ -18,10 +18,11 @@ ENV NODE_ENV=production \
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY server.mjs account-api.mjs turnstile.mjs ./
+COPY server.mjs account-api.mjs turnstile.mjs worker-authorization.mjs ./
 COPY --from=srclib rate-limit.mjs /app/src/lib/rate-limit.mjs
 COPY --from=srclib account-request-policy.mjs /app/src/lib/account-request-policy.mjs
 COPY --from=srclib account-input-policy.mjs /app/src/lib/account-input-policy.mjs
+COPY --from=srclib worker-authorization-policy.mjs /app/src/lib/worker-authorization-policy.mjs
 COPY --from=proto hivemind.proto /app/proto/hivemind.proto
 
 # The server only reads these files and makes gRPC calls, so the image does not need root.

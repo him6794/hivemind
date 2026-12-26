@@ -13,7 +13,7 @@ test('sharing settings use the authenticated local control endpoint', () => {
   assert.equal(request?.url, 'http://localhost:18080/api/sharing');
   assert.equal(request.options.method, 'GET');
   assert.equal(request.options.headers.Authorization, 'Bearer token');
-  const settings = { mode: 'idle', idle_seconds: 60, cpu_percent_threshold: 15 };
+  const settings = { mode: 'idle', idle_seconds: 60, cpu_percent_threshold: 15, share_public_llm: true };
   const save = buildSharingRequest('', 'token', settings);
   assert.equal(save.options.method, 'POST');
   assert.deepEqual(JSON.parse(save.options.body), settings);

@@ -82,7 +82,7 @@ closed interpreter. Its runtime, backend, cost-model, and semantics identities
 are pinned by
 [`executor-rs/crates/managed-function-runtime/hcode-semantics.json`](../executor-rs/crates/managed-function-runtime/hcode-semantics.json)
 and digest
-`4740939e9ad6dbd2dd0de54c090e63776d114f192bcfd852f0bcd49df7335b5e`.
+`0c31a33e7e7325593a3619f569f15d1b1e5f9cc2b6cd162376de697421ccff02`.
 
 - Each managed task is assigned to three distinct Workers by default, with a
   two-replica quorum; at most seven replicas may be configured. A single Worker
@@ -402,6 +402,10 @@ paths or URLs; hcode still has no filesystem or network access.
 | `load_tensor(artifact, name)` | Decode the entire named tensor with its stored shape. |
 | `load_tensor_slice(artifact, name, offset, shape)` | Decode a contiguous row-major slice, starting at a zero-based **element** offset, into the requested shape. This is not strided or axis slicing. |
 | `tensor_info(artifact, name)` | Return `{"dtype":"F32","shape":[2,2]}` (the original storage dtype and shape), without decoding elements. |
+| `save_tensor(name, tensor)` | Keep a tensor as an output artifact and return its encoded size in bytes. The name is 1–64 bytes of `a-z`, `0-9`, `_`, `-`, and each name may be saved once. At most 4 tensors and 8 MiB in total. NaN and infinity are refused. The bytes are a canonical safetensors file (dtype `F64` or `I64`, little-endian, header padded with spaces to 8 bytes), so equal programs give equal digests. Charges one unit per element, at least one. The runtime returns the bytes and their `sha256`; keeping them available to later tasks is a separate step. |
+
+In a pipeline run by Nodepool, a node reads what an earlier node saved with
+`load_tensor("<node>.<saved name>", "<saved name>")`.
 
 For a supplied artifact named `model` with an F32 tensor `weights = [[1,2],[3,4]]`:
 

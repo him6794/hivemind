@@ -14,6 +14,7 @@ use managed_function_runtime::{
         DEFAULT_MAX_USAGE_UNITS, DEFAULT_WALL_TIME,
     },
 };
+use std::path::Path;
 use std::time::Duration;
 
 /// Replicas a task runs on when it names no policy.
@@ -129,6 +130,36 @@ pub(super) fn load_artifacts(specs: &[(String, String)]) -> Result<Option<Tensor
     Ok(Some(artifacts))
 }
 
+/// Reads a program file. A compiled WebAssembly program becomes the text a task carries it as.
+pub(super) fn read_program(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| anyhow!("failed to read {}: {error}", path.display()))?;
+    if bytes.starts_with(b"\0asm") {
+        hivemind_wasm_runtime::check_module(&bytes)
+            .map_err(|error| anyhow!("{}: {error}", path.display()))?;
+        let source = hivemind_wasm_runtime::encode_module(&bytes);
+        // Also refuses a program that is too large.
+        hivemind_wasm_runtime::decode_module(&source)
+            .map_err(|error| anyhow!("{}: {error}", path.display()))?;
+        return Ok(source);
+    }
+    let source = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("{} is neither text nor WebAssembly", path.display()))?;
+    if source.trim().is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    Ok(source)
+}
+
+/// The runtime for a program that `read_program` returned.
+pub(super) fn runtime_of(source: &str) -> &'static str {
+    if hivemind_wasm_runtime::decode_module(source).is_ok() {
+        hivemind_wasm_runtime::RUNTIME
+    } else {
+        "hcode"
+    }
+}
+
 /// Runs one input as a replica would, with tensor files when there are any.
 pub(super) fn run_local(
     source: &str,
@@ -137,6 +168,9 @@ pub(super) fn run_local(
     limits: DryRunLimits,
 ) -> Result<DryRunSuccess, DryRunFailure> {
     match artifacts {
+        _ if runtime_of(source) == hivemind_wasm_runtime::RUNTIME => {
+            hivemind_wasm_runtime::dry_run::dry_run(source, input, limits)
+        }
         Some(artifacts) => dry_run_with_artifacts(source, input, artifacts, limits),
         None => dry_run(source, input, limits),
     }
@@ -219,7 +253,6 @@ pub(super) fn format_report(
     budget: &TaskBudget,
     replicas_were_chosen: bool,
 ) -> String {
-    let digest = managed_function_runtime::V1_SEMANTICS_MANIFEST_SHA256;
     let replicas_note = if replicas_were_chosen {
         ""
     } else {
@@ -252,19 +285,18 @@ pub(super) fn format_report(
             hivemind_proto::MANAGED_CONSENSUS_RESULT_MAX_BYTES
         ));
     }
-    text.push_str(&format!(
-        "\nThis is an estimate from a run on this machine (interpreter semantics {}). Nodepool settles on what the Workers report.\n",
-        &digest[..12]
-    ));
+    text.push_str(
+        "
+This is an estimate from a run on this machine. Nodepool settles on what the Workers report.
+",
+    );
     text
 }
 
 pub async fn run_check(command: CheckCommand) -> Result<()> {
-    let source = tokio::fs::read_to_string(&command.source_path)
-        .await
-        .map_err(|error| anyhow!("failed to read {}: {}", command.source_path, error))?;
-    if source.trim().is_empty() {
-        bail!("{} is empty", command.source_path);
+    let source = read_program(Path::new(&command.source_path))?;
+    if runtime_of(&source) != "hcode" && !command.artifacts.is_empty() {
+        bail!("a WebAssembly program takes no --artifact files; pass its data in --input");
     }
     let input = command.input.clone();
     if input.trim().is_empty() {

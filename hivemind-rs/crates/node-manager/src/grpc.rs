@@ -2,6 +2,7 @@
 
 use crate::account;
 use hivemind_config::{HivemindConfig, ManagedConsensusRolloutMode};
+use hivemind_database::client_error::client_text;
 use hivemind_proto::{
     batch_runtime_service_server::BatchRuntimeService,
     general_compute_artifact_service_server::GeneralComputeArtifactService,
@@ -136,6 +137,7 @@ use hivemind_proto::{
     WorkerNodeServiceClient,
     WorkerTrustProfile,
 };
+use hivemind_task_scheduler::output_storage::{Job, OutputStorage};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -148,6 +150,7 @@ use crate::service::{
     dynamic_capability_observation, NodeManagerService as NmSvc, WorkerRegistration,
 };
 use crate::NodeManager;
+use hivemind_auth::passwords::Refused;
 use hivemind_auth::{enrollment, AuthManager};
 use hivemind_client_core::SharedSessionRegistry;
 use hivemind_models::{
@@ -200,14 +203,21 @@ pub(crate) fn parse_worker_capability_report(
     let report_bytes = report
         .capabilities_json
         .len()
+        .saturating_add(report.newer_capabilities_json.len())
         .saturating_add(report.readiness_reason.len());
     if report_bytes > WORKER_CAPABILITY_REPORT_MAX_BYTES {
         return Err(format!(
             "worker capability report exceeds {WORKER_CAPABILITY_REPORT_MAX_BYTES} byte limit"
         ));
     }
-    let capabilities = serde_json::from_str(&report.capabilities_json)
-        .map_err(|error| format!("worker capability list is invalid JSON: {error}"))?;
+    let parse = |json: &str| {
+        serde_json::from_str::<Vec<hivemind_models::WorkerRuntimeCapability>>(json)
+            .map_err(|error| format!("worker capability list is invalid JSON: {error}"))
+    };
+    let mut capabilities = parse(&report.capabilities_json)?;
+    if !report.newer_capabilities_json.is_empty() {
+        capabilities.extend(parse(&report.newer_capabilities_json)?);
+    }
     let model = ModelWorkerCapabilityReport {
         protocol_version: report.protocol_version,
         capabilities,
@@ -215,8 +225,8 @@ pub(crate) fn parse_worker_capability_report(
         readiness_reason: report.readiness_reason,
     };
     model.validate_public_dynamic()?;
-    let canonical = model.capabilities_json()?;
-    if canonical != report.capabilities_json {
+    let canonical = model.split_capabilities_json()?;
+    if canonical != (report.capabilities_json, report.newer_capabilities_json) {
         return Err("worker capability list must use canonical JSON".into());
     }
     Ok(Some(model))
@@ -378,7 +388,7 @@ impl GrpcUserService {
             .auth
             .validate_session(token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))
+            .map_err(crate::public_errors::session_status)
     }
 }
 
@@ -442,7 +452,13 @@ impl UserService for GrpcUserService {
         {
             return rejected("This email address is already in use.");
         }
-        let password_hash = bcrypt::hash(&password, 12).map_err(internal_status)?;
+        let password_hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&password)
+            .await
+            .map_err(internal_status)?;
         let user_id =
             match account::create_unverified_user(pool, username, &password_hash, &email).await {
                 Ok(user_id) => user_id,
@@ -508,9 +524,15 @@ impl UserService for GrpcUserService {
                 status_message: "Invalid credentials".into(),
                 token: String::new(),
             })),
-            Err(e) => Ok(Response::new(LoginResponse {
+            Err(error) => Ok(Response::new(LoginResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: match error.downcast_ref::<Refused>() {
+                    Some(refused) => refused.to_string(),
+                    None => {
+                        tracing::error!(%error, "sign-in failed");
+                        "Sign-in is not available right now. Try again later.".into()
+                    }
+                },
                 token: String::new(),
             })),
         }
@@ -525,7 +547,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let role = match enrollment::EnrollmentRole::parse(&req.role) {
             Ok(role) => role,
             Err(error) => {
@@ -643,7 +665,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !req.username.is_empty() && req.username != claims.sub {
             return Err(Status::permission_denied("Forbidden"));
         }
@@ -674,7 +696,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let from_user = claims.sub.trim().to_string();
         let to_user = req.to_username.trim().to_string();
         if to_user.is_empty() {
@@ -1008,7 +1030,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&request.into_inner().token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let account = account::find_active_account(pool, &claims.sub)
             .await
@@ -1081,7 +1103,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let rejected = |message: &str| {
             Ok(Response::new(hivemind_proto::BindEmailResponse {
                 success: false,
@@ -1097,8 +1119,14 @@ impl UserService for GrpcUserService {
             .await
             .map_err(internal_status)?
             .ok_or_else(|| Status::unauthenticated("User is not active"))?;
+        let guess = match self.state.auth.passwords().guess(&claims.sub).await {
+            Ok(guess) => guess,
+            Err(refused) => return rejected(&refused.to_string()),
+        };
         if req.current_password.len() > 72
-            || !bcrypt::verify(&req.current_password, &owner.password_hash).unwrap_or(false)
+            || !guess
+                .check(&req.current_password, Some(&owner.password_hash))
+                .await
         {
             return rejected("Current password is incorrect.");
         }
@@ -1142,7 +1170,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&request.into_inner().token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let account = account::find_active_account(pool, &claims.sub)
             .await
@@ -1169,7 +1197,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let failure = |message: &str| ChangePasswordResponse {
             success: false,
             status_message: message.into(),
@@ -1179,7 +1207,14 @@ impl UserService for GrpcUserService {
             .await
             .map_err(internal_status)?
             .ok_or_else(|| Status::not_found("User not found"))?;
-        if !bcrypt::verify(&req.current_password, &account.password_hash).unwrap_or(false) {
+        let guess = match self.state.auth.passwords().guess(&claims.sub).await {
+            Ok(guess) => guess,
+            Err(refused) => return Ok(Response::new(failure(&refused.to_string()))),
+        };
+        if !guess
+            .check(&req.current_password, Some(&account.password_hash))
+            .await
+        {
             return Ok(Response::new(failure("Current password is incorrect.")));
         }
         if let Err(message) = account::validate_password(&req.new_password) {
@@ -1190,7 +1225,13 @@ impl UserService for GrpcUserService {
                 "The new password must be different from the current password.",
             )));
         }
-        let hash = bcrypt::hash(&req.new_password, 12).map_err(internal_status)?;
+        let hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&req.new_password)
+            .await
+            .map_err(internal_status)?;
         // The session that made the change stays signed in. Every other session of the account ends in the
         // same transaction as the new password, so no session survives a commit that changed the password.
         let keep = self
@@ -1292,7 +1333,13 @@ impl UserService for GrpcUserService {
                 "This reset link is invalid or has expired.",
             )));
         };
-        let hash = bcrypt::hash(&req.new_password, 12).map_err(internal_status)?;
+        let hash = self
+            .state
+            .auth
+            .passwords()
+            .hash(&req.new_password)
+            .await
+            .map_err(internal_status)?;
         let changed_at = chrono::Utc::now();
         sqlx::query(
             "UPDATE users SET password_hash = $1, password_changed_at = $2, updated_at = NOW() WHERE id = $3",
@@ -1473,7 +1520,7 @@ impl UserService for GrpcUserService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
         let outcome = crate::allowance::claim(pool, &self.allowance, &claims.sub)
             .await
@@ -1606,7 +1653,7 @@ async fn authorize_worker_identity(
         .auth
         .validate_session(token)
         .await
-        .map_err(|_| Status::unauthenticated("Invalid token"))?;
+        .map_err(crate::public_errors::session_status)?;
     let worker = state
         .node_manager
         .get_worker(worker_id)
@@ -1698,6 +1745,20 @@ fn validate_runtime_contract_with_manifest(
             }
             if budget <= 0 {
                 return Err("hcode budget must be positive");
+            }
+            Ok(())
+        }
+        hivemind_wasm_runtime::RUNTIME => {
+            hivemind_wasm_runtime::decode_module(task_source).map_err(|_| {
+                "wasm-wasi-v1 needs a WebAssembly program of at most 1 MiB, in base64"
+            })?;
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                return Err("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if budget <= 0 {
+                return Err("wasm-wasi-v1 budget must be positive");
             }
             Ok(())
         }
@@ -2010,11 +2071,26 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_safe_worker_id(&worker_id) {
             return Ok(Response::new(StatusResponse {
                 success: false,
                 status_message: "Invalid worker_id".into(),
+                effective_cpu_threads: None,
+                worker_policy_generation: 0,
+            }));
+        }
+        // Nodepool dials this address with inference requests and task payloads, so it
+        // must pass the address policy before anything is stored.
+        if let Err(reason) = self
+            .state
+            .node_manager
+            .worker_address_policy()
+            .check(&req.ip)
+        {
+            return Ok(Response::new(StatusResponse {
+                success: false,
+                status_message: format!("Worker address refused: {reason}"),
                 effective_cpu_threads: None,
                 worker_policy_generation: 0,
             }));
@@ -2147,7 +2223,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             }
             Err(e) => Ok(Response::new(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("register_worker_node", &e),
                 effective_cpu_threads: None,
                 worker_policy_generation: 0,
             })),
@@ -2304,7 +2380,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(RunningStatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("report_status", &e),
                 effective_cpu_threads: None,
                 worker_policy_generation: 0,
             })),
@@ -2432,7 +2508,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskOutputUploadResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_output_upload", &e),
             })),
         }
     }
@@ -2514,7 +2590,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskResultUploadResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_result_upload", &e),
             })),
         }
     }
@@ -2632,7 +2708,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             })),
             Err(e) => Ok(Response::new(TaskUsageResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("task_usage", &e),
             })),
         }
     }
@@ -2647,7 +2723,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let workers = self
             .state
             .node_manager
@@ -2688,7 +2764,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker = self
             .state
             .node_manager
@@ -2734,7 +2810,7 @@ impl NodeManagerService for GrpcNodeManagerService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         Ok(Response::new(
             hivemind_proto::GetPerformanceContractResponse {
                 success: true,
@@ -2844,15 +2920,29 @@ impl GrpcMasterNodeService {
             }));
         }
         let expected_btih = None;
-        let managed_v1_runtime = runtime == "hcode";
-        let managed_runtime = matches!(runtime.as_str(), "hcode" | "production_sandboxed_dsl");
+        let managed_v1_runtime = hivemind_models::is_usage_settled(Some(&runtime));
+        let managed_runtime = managed_v1_runtime || runtime == "production_sandboxed_dsl";
         if managed_v1_runtime
             && self.state.managed_consensus_rollout_mode == ManagedConsensusRolloutMode::Disabled
         {
             return Ok(Response::new(UploadTaskResponse {
                 success: false,
-                status_message: "hcode requires managed consensus".into(),
+                status_message: format!("{runtime} requires managed consensus"),
             }));
+        }
+        if req.p2p_artifacts {
+            let has_artifacts = runtime == "hcode"
+                && general_compute_runtime::hcode_artifacts::parse_input(&req.torrent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|inputs| !inputs.artifacts.is_empty());
+            if !has_artifacts {
+                return Ok(Response::new(UploadTaskResponse {
+                    success: false,
+                    status_message: "p2p_artifacts requires an hcode task with tensor artifacts"
+                        .into(),
+                }));
+            }
         }
         let explicit_consensus_policy = req.managed_consensus_version > 0
             || req.managed_replica_count > 0
@@ -3084,8 +3174,47 @@ impl GrpcMasterNodeService {
             last_update: chrono::Utc::now(),
             completed_at: None,
         };
+        let p2p_artifacts = req.p2p_artifacts;
+        if !req.output_recipient_key.is_empty() || !req.output_salt.is_empty() {
+            let stored = output_storage(&self.state)
+                .set_task_key(
+                    &task.task_id,
+                    &task.owner,
+                    &req.output_recipient_key,
+                    &req.output_salt,
+                    req.output_retention_secs,
+                )
+                .await;
+            if let Err(error) = stored {
+                return Ok(Response::new(UploadTaskResponse {
+                    success: false,
+                    status_message: format!("output storage request rejected: {error}"),
+                }));
+            }
+        }
         match self.state.scheduler.create_task(&task).await {
             Ok(t) => {
+                if p2p_artifacts {
+                    // The artifacts cannot be complete before upload, so the task
+                    // cannot dispatch between create and this switch.
+                    let marked = self
+                        .state
+                        .scheduler
+                        .set_hcode_artifact_transport(&t.task_id, true)
+                        .await;
+                    if !matches!(marked, Ok(rows) if rows > 0) {
+                        tracing::error!(task_id = %t.task_id, "failed to select p2p artifact transport");
+                        let _ = self
+                            .state
+                            .scheduler
+                            .fail_task(&t.task_id, "p2p artifact transport could not be selected")
+                            .await;
+                        return Ok(Response::new(UploadTaskResponse {
+                            success: false,
+                            status_message: "p2p artifact transport could not be selected".into(),
+                        }));
+                    }
+                }
                 if consensus_requested {
                     if let Err(error) = self
                         .state
@@ -3155,6 +3284,25 @@ impl GrpcMasterNodeService {
                     status_message: "Not authorized".into(),
                 }));
             }
+            // A finished task has nothing left to stop. Say so, instead of passing the storage error from the
+            // cancellation on to the user.
+            Ok(Some(t))
+                if matches!(
+                    t.status,
+                    TaskStatus::Completed
+                        | TaskStatus::Failed
+                        | TaskStatus::Cancelled
+                        | TaskStatus::TimedOut
+                ) =>
+            {
+                return Ok(Response::new(StopTaskResponse {
+                    success: false,
+                    status_message: format!(
+                        "Task has already finished (status: {})",
+                        t.status.as_str()
+                    ),
+                }));
+            }
             Ok(Some(_)) => {}
             Ok(None) => {
                 return Ok(Response::new(StopTaskResponse {
@@ -3221,9 +3369,8 @@ impl GrpcMasterNodeService {
                         }
                     }
                 } else {
-                    let mut requested = 0usize;
-                    let mut failures = 0usize;
-                    for target in &consensus_targets {
+                    // All at once, so that one Worker that is gone does not hold up the others.
+                    let stops = consensus_targets.iter().map(|target| async {
                         let credentials = match worker_stop_credentials_for_consensus(
                             &self.state.worker_execution_private_key_pem,
                             &task,
@@ -3231,14 +3378,13 @@ impl GrpcMasterNodeService {
                         ) {
                             Ok(credentials) => credentials,
                             Err(error) => {
-                                failures += 1;
                                 tracing::warn!(
                                     task_id = %task.task_id,
                                     worker_id = %target.worker_id,
                                     error = %error,
                                     "managed consensus cancellation identity could not be created"
                                 );
-                                continue;
+                                return false;
                             }
                         };
                         let mut replica_task = task.clone();
@@ -3252,20 +3398,21 @@ impl GrpcMasterNodeService {
                         )
                         .await
                         {
-                            WorkerStopDispatch::Requested | WorkerStopDispatch::NotAssigned => {
-                                requested += 1;
-                            }
+                            WorkerStopDispatch::Requested | WorkerStopDispatch::NotAssigned => true,
                             WorkerStopDispatch::NotConfirmed(message) => {
-                                failures += 1;
                                 tracing::warn!(
                                     task_id = %task.task_id,
                                     worker_id = %target.worker_id,
                                     "managed consensus Worker stop was not confirmed: {}",
                                     message
                                 );
+                                false
                             }
                         }
-                    }
+                    });
+                    let stopped = futures_util::future::join_all(stops).await;
+                    let requested = stopped.iter().filter(|stopped| **stopped).count();
+                    let failures = stopped.len() - requested;
                     if failures == 0 {
                         format!(
                             "Task cancellation recorded; worker stop requested for {requested}/{} consensus replicas",
@@ -3285,7 +3432,7 @@ impl GrpcMasterNodeService {
             }
             Err(e) => Ok(Response::new(StopTaskResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: client_text("stop_task_for_owner", &e),
             })),
         }
     }
@@ -3302,6 +3449,203 @@ pub struct GrpcBatchRuntimeService {
 /// Nodepool artifact control plane and compatibility byte storage.
 /// Uploads require an owner/admin session and immutable manifest coordinates;
 /// hcode reads require an execution token and the current replica assignment.
+/// The configured storage rate, `HIVEMIND_OUTPUT_CPT_PER_MIB_DAY`.
+pub fn output_storage(state: &NodepoolState) -> OutputStorage {
+    let rate = std::env::var("HIVEMIND_OUTPUT_CPT_PER_MIB_DAY")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(hivemind_task_scheduler::output_storage::DEFAULT_CPT_PER_MIB_DAY);
+    OutputStorage::new(state.scheduler.database().pool.clone(), rate)
+}
+
+/// Relays sealed shards between Workers and back to the task owner.
+pub struct GrpcOutputStorageService {
+    state: Arc<NodepoolState>,
+}
+
+impl GrpcOutputStorageService {
+    pub fn new(state: Arc<NodepoolState>) -> Self {
+        Self { state }
+    }
+
+    async fn worker(&self, token: &str, worker_id: &str) -> Result<(), Status> {
+        if !is_safe_worker_id(worker_id) {
+            return Err(Status::invalid_argument("Invalid worker_id"));
+        }
+        let nodes = GrpcNodeManagerService::new(self.state.clone());
+        match nodes.authorize_worker_report(token, worker_id).await? {
+            ReportAuthorization::Authorized => Ok(()),
+            ReportAuthorization::Denied(message) => Err(Status::permission_denied(message)),
+        }
+    }
+}
+
+fn storage_failure(error: anyhow::Error) -> Status {
+    tracing::error!(error = %error, "output storage request failed");
+    Status::internal("output storage is unavailable")
+}
+
+fn shard_ref(object_id: &str, index: u32) -> Result<(uuid::Uuid, i16), Status> {
+    let object_id = uuid::Uuid::parse_str(object_id)
+        .map_err(|_| Status::invalid_argument("invalid object_id"))?;
+    let index = i16::try_from(index)
+        .ok()
+        .filter(|index| (0..5).contains(index))
+        .ok_or_else(|| Status::invalid_argument("invalid shard index"))?;
+    Ok((object_id, index))
+}
+
+#[tonic::async_trait]
+impl hivemind_proto::output_storage_service_server::OutputStorageService
+    for GrpcOutputStorageService
+{
+    async fn poll(
+        &self,
+        request: Request<hivemind_proto::StoragePollRequest>,
+    ) -> Result<Response<hivemind_proto::StoragePollResponse>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let pool = &self.state.scheduler.database().pool;
+        let handovers = crate::pipeline_files::wanted_from(pool, &req.worker_id)
+            .await
+            .map_err(storage_failure)?
+            .into_iter()
+            .map(|file| hivemind_proto::StorageJob {
+                kind: "handover".into(),
+                object_id: file.id.to_string(),
+                shard_index: 0,
+                sha256: file.sha256,
+                bytes: Vec::new(),
+                size_bytes: file.size_bytes,
+            });
+        let jobs = output_storage(&self.state)
+            .jobs_for(&req.worker_id)
+            .await
+            .map_err(storage_failure)?
+            .into_iter()
+            .map(|job| {
+                let (kind, object_id, shard_index, sha256, bytes) = match job {
+                    Job::Upload {
+                        object_id,
+                        sealed_sha256,
+                    } => ("upload", object_id, 0, sealed_sha256, Vec::new()),
+                    Job::Store {
+                        object_id,
+                        index,
+                        sha256,
+                        bytes,
+                    } => ("store", object_id, index, sha256, bytes),
+                    Job::Return {
+                        object_id,
+                        index,
+                        sha256,
+                    } => ("return", object_id, index, sha256, Vec::new()),
+                    Job::Delete { object_id, index } => {
+                        ("delete", object_id, index, String::new(), Vec::new())
+                    }
+                };
+                hivemind_proto::StorageJob {
+                    kind: kind.into(),
+                    object_id: object_id.to_string(),
+                    shard_index: shard_index as u32,
+                    sha256,
+                    bytes,
+                    size_bytes: 0,
+                }
+            })
+            .chain(handovers)
+            .collect();
+        Ok(Response::new(hivemind_proto::StoragePollResponse { jobs }))
+    }
+
+    async fn put_shard(
+        &self,
+        request: Request<hivemind_proto::PutShardRequest>,
+    ) -> Result<Response<hivemind_proto::StorageAck>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let (object_id, index) = shard_ref(&req.object_id, req.shard_index)?;
+        let pool = &self.state.scheduler.database().pool;
+        if let Some(accepted) =
+            crate::pipeline_files::receive(pool, &req.worker_id, object_id, &req.bytes)
+                .await
+                .map_err(storage_failure)?
+        {
+            return Ok(Response::new(hivemind_proto::StorageAck { accepted }));
+        }
+        let accepted = output_storage(&self.state)
+            .put_shard(&req.worker_id, object_id, index, &req.bytes)
+            .await
+            .map_err(storage_failure)?;
+        Ok(Response::new(hivemind_proto::StorageAck { accepted }))
+    }
+
+    async fn confirm(
+        &self,
+        request: Request<hivemind_proto::ConfirmShardRequest>,
+    ) -> Result<Response<hivemind_proto::StorageAck>, Status> {
+        let req = request.into_inner();
+        self.worker(&req.token, &req.worker_id).await?;
+        let (object_id, index) = shard_ref(&req.object_id, req.shard_index)?;
+        let storage = output_storage(&self.state);
+        let accepted = if req.deleted {
+            storage
+                .confirm_deleted(&req.worker_id, object_id, index)
+                .await
+        } else {
+            storage
+                .accept_stored(&req.worker_id, object_id, index, &req.sha256)
+                .await
+        }
+        .map_err(storage_failure)?;
+        Ok(Response::new(hivemind_proto::StorageAck { accepted }))
+    }
+
+    async fn fetch_output(
+        &self,
+        request: Request<hivemind_proto::FetchOutputRequest>,
+    ) -> Result<Response<hivemind_proto::FetchOutputResponse>, Status> {
+        let req = request.into_inner();
+        if !is_safe_task_id(&req.task_id) {
+            return Err(Status::invalid_argument("Invalid task_id"));
+        }
+        let claims = self
+            .state
+            .auth
+            .validate_session(&req.token)
+            .await
+            .map_err(crate::public_errors::session_status)?;
+        let index = match req.shard_index {
+            Some(index) => Some(
+                i16::try_from(index)
+                    .map_err(|_| Status::invalid_argument("invalid shard index"))?,
+            ),
+            None => None,
+        };
+        let storage = output_storage(&self.state);
+        let Some(found) = storage
+            .fetch(&claims.sub, &req.task_id, &req.name, index)
+            .await
+            .map_err(storage_failure)?
+        else {
+            let reason = storage
+                .why_missing(&claims.sub, &req.task_id, &req.name)
+                .await
+                .map_err(storage_failure)?;
+            return Err(Status::not_found(
+                reason.unwrap_or_else(|| "output not found".into()),
+            ));
+        };
+        Ok(Response::new(hivemind_proto::FetchOutputResponse {
+            sealed_sha256: found.sealed_sha256,
+            sealed_size: found.sealed_size,
+            available_shards: found.available.into_iter().map(|i| i as u32).collect(),
+            bytes: found.bytes.unwrap_or_default(),
+            expires_at_unix_ms: found.expires_at.timestamp_millis(),
+        }))
+    }
+}
+
 pub struct GrpcGeneralComputeArtifactService {
     state: Arc<NodepoolState>,
 }
@@ -3373,6 +3717,51 @@ impl GeneralComputeArtifactService for GrpcGeneralComputeArtifactService {
     /// shared repository predicate, but returns only immutable manifest
     /// metadata and no bytes. The reply is not a lease: each later P2P or CAS
     /// fetch must still pass the live gates on its own.
+    async fn list_task_outputs(
+        &self,
+        request: Request<hivemind_proto::ListTaskOutputsRequest>,
+    ) -> Result<Response<hivemind_proto::ListTaskOutputsResponse>, Status> {
+        let req = request.into_inner();
+        if !is_safe_task_id(&req.task_id) {
+            return Err(Status::invalid_argument("Invalid task_id"));
+        }
+        let claims = self
+            .state
+            .auth
+            .validate_session(&req.token)
+            .await
+            .map_err(crate::public_errors::session_status)?;
+        // Only the task's owner may see what it kept. A missing task and a
+        // foreign task answer identically, so ids cannot be probed.
+        let owned = matches!(
+            self.state.scheduler.get_task(&req.task_id).await,
+            Ok(Some(task)) if task.owner == claims.sub
+        );
+        if !owned {
+            return Err(Status::not_found("task not found"));
+        }
+        let outputs = self
+            .state
+            .scheduler
+            .task_output_artifacts(&req.task_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = %req.task_id, error = %error, "task outputs are unavailable");
+                Status::internal("task outputs are unavailable")
+            })?;
+        Ok(Response::new(hivemind_proto::ListTaskOutputsResponse {
+            outputs: outputs
+                .into_iter()
+                .map(|output| hivemind_proto::TaskOutputInfo {
+                    name: output.name,
+                    sha256: output.sha256,
+                    size_bytes: output.size_bytes as i64,
+                    holder_count: output.holder_worker_ids.len() as u32,
+                })
+                .collect(),
+        }))
+    }
+
     async fn authorize_hcode_chunk(
         &self,
         request: Request<hivemind_proto::HcodeArtifactChunkDownload>,
@@ -3416,7 +3805,7 @@ impl GeneralComputeArtifactService for GrpcGeneralComputeArtifactService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let task = self
             .state
             .scheduler
@@ -3500,7 +3889,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         self.create_task_for_owner(&claims.sub, req).await
     }
 
@@ -3514,7 +3903,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if req.task_ids.len() > 100 || req.task_ids.iter().any(|id| !is_safe_task_id(id)) {
             return Err(Status::invalid_argument(
                 "Provide at most 100 valid task IDs",
@@ -3559,7 +3948,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         match self.state.scheduler.get_task(&req.task_id).await {
             Ok(Some(t)) => {
                 if t.owner != claims.sub {
@@ -3723,7 +4112,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         self.stop_task_for_owner(&claims.sub, &req.task_id).await
     }
 
@@ -3740,7 +4129,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         match self.state.scheduler.get_task(&req.task_id).await {
             Ok(Some(t)) => {
                 if t.owner != claims.sub {
@@ -3775,7 +4164,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(task) = self
             .state
             .scheduler
@@ -3947,7 +4336,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminBillingOverviewResponse {
                 success: false,
@@ -3986,7 +4375,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminArtifactOverviewResponse {
                 success: false,
@@ -4022,7 +4411,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(CleanupAdminArtifactsResponse {
                 success: false,
@@ -4074,7 +4463,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminSchedulingCacheMetricsResponse {
                 success: false,
@@ -4128,7 +4517,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(GetAdminSchedulingCacheAlertResponse {
                 success: false,
@@ -4199,7 +4588,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminSchedulingCacheAnomaliesResponse {
                 success: false,
@@ -4245,7 +4634,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker = self
             .state
             .node_manager
@@ -4311,7 +4700,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(UpdateWorkerTrustControlResponse {
                 success: false,
@@ -4361,7 +4750,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminWorkerTrustResponse {
                 success: false,
@@ -4422,7 +4811,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if !is_admin(&claims.sub) {
             return Ok(Response::new(ListAdminAuditLogsResponse {
                 success: false,
@@ -4468,7 +4857,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if validate_quote_resources(
             req.cpu_score,
             req.gpu_score,
@@ -4514,47 +4903,14 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let pool = &self.state.scheduler.database().pool;
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_cpt), 0)::BIGINT
-             FROM ledger_entries
-             WHERE status = 'settled'
-               AND (kind = 'provider_credit' OR kind ~ '^consensus_provider_credit_[0-9]+$')
-               AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
-                    SELECT worker_id FROM worker_nodes WHERE username = $1
-               )))",
-        )
-        .bind(&claims.sub)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-        let limit = req.limit.clamp(1, 100);
-        #[derive(sqlx::FromRow)]
-        struct EarningsRow {
-            task_id: String,
-            payer_user: String,
-            provider_worker_id: Option<String>,
-            amount_cpt: i64,
-            status: String,
-            created_at: chrono::DateTime<chrono::Utc>,
-        }
-        let rows: Vec<EarningsRow> = sqlx::query_as(
-            "SELECT task_id, payer_user, provider_worker_id, amount_cpt, status, created_at
-             FROM ledger_entries
-             WHERE status = 'settled'
-               AND (kind = 'provider_credit' OR kind ~ '^consensus_provider_credit_[0-9]+$')
-               AND (provider_user = $1 OR (provider_user IS NULL AND provider_worker_id IN (
-                    SELECT worker_id FROM worker_nodes WHERE username = $1
-               )))
-             ORDER BY created_at DESC
-             LIMIT $2",
-        )
-        .bind(&claims.sub)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        let total = crate::earnings::total(pool, &claims.sub)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let rows = crate::earnings::recent(pool, &claims.sub, req.limit.clamp(1, 100))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(GetProviderEarningsResponse {
             success: true,
             status_message: "OK".into(),
@@ -4584,7 +4940,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let worker_id = req.worker_id.trim();
         if worker_id.is_empty() {
             return Err(Status::invalid_argument("worker_id is required"));
@@ -4693,7 +5049,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(worker) = self
             .state
             .node_manager
@@ -4734,7 +5090,7 @@ impl MasterNodeService for GrpcMasterNodeService {
             .auth
             .validate_session(&req.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid token"))?;
+            .map_err(crate::public_errors::session_status)?;
         let Some(current) = self
             .state
             .node_manager
@@ -5026,7 +5382,7 @@ async fn task_info_from_task(pool: &sqlx::PgPool, task: Task) -> Result<TaskInfo
             (SELECT provider_user
              FROM ledger_entries
              WHERE task_id = $1
-               AND (kind = 'provider_credit' OR kind LIKE 'consensus_provider_credit_%')
+               AND (kind IN ('provider_credit', 'llm_provider_credit') OR kind LIKE 'consensus_provider_credit_%')
                AND status = 'settled'
                AND provider_user IS NOT NULL
              ORDER BY created_at DESC
@@ -5446,17 +5802,20 @@ fn quote_breakdown(
 }
 
 // Admin helpers
-fn is_admin(sub: &str) -> bool {
-    std::env::var("HIVEMIND_ADMIN_USERS")
-        .ok()
-        .map(|users| {
-            users
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .any(|s| s == sub)
-        })
-        .unwrap_or(false)
+pub(crate) fn is_admin(sub: &str) -> bool {
+    admin_list_contains(
+        &std::env::var("HIVEMIND_ADMIN_USERS").unwrap_or_default(),
+        sub,
+    )
+}
+
+/// Whether `sub` is one of the comma-separated administrator names in `users`.
+pub(crate) fn admin_list_contains(users: &str, sub: &str) -> bool {
+    users
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| s == sub)
 }
 
 fn resource_usage_is_finite(usage: &hivemind_proto::ResourceUsage) -> bool {
@@ -5591,7 +5950,22 @@ fn worker_stop_credentials(
     })
 }
 
+/// How long a user who cancels a task waits for a Worker to answer. The cancellation is already recorded.
+const WORKER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn request_worker_stop(
+    task: &Task,
+    token: &str,
+    attempt_id: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> WorkerStopDispatch {
+    let stop = send_worker_stop(task, token, attempt_id, idempotency_key);
+    tokio::time::timeout(WORKER_STOP_TIMEOUT, stop)
+        .await
+        .unwrap_or_else(|_| WorkerStopDispatch::NotConfirmed("the Worker did not answer".into()))
+}
+
+async fn send_worker_stop(
     task: &Task,
     token: &str,
     attempt_id: Option<&str>,
@@ -5667,7 +6041,7 @@ async fn request_worker_stop(
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("hcode_artifact_tests.rs");
 
     use super::*;
@@ -5688,18 +6062,30 @@ mod tests {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    fn grpc_db_lock() -> Arc<tokio::sync::Mutex<()>> {
+    #[tokio::test]
+    async fn a_worker_that_never_answers_does_not_hold_up_a_cancellation() {
+        // It accepts the connection and stays silent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut task = make_task("silent-worker", "owner");
+        task.worker_ip = Some(listener.local_addr().unwrap().to_string());
+        let started = tokio::time::Instant::now();
+        let stop = super::request_worker_stop(&task, "token", None, None).await;
+        assert!(matches!(stop, super::WorkerStopDispatch::NotConfirmed(_)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    pub(crate) fn grpc_db_lock() -> Arc<tokio::sync::Mutex<()>> {
         static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
         LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    struct AdminUsersEnvGuard {
+    pub(crate) struct AdminUsersEnvGuard {
         previous: Option<std::ffi::OsString>,
     }
 
     impl AdminUsersEnvGuard {
-        fn set(value: &str) -> Self {
+        pub(crate) fn set(value: &str) -> Self {
             let previous = std::env::var_os("HIVEMIND_ADMIN_USERS");
             std::env::set_var("HIVEMIND_ADMIN_USERS", value);
             Self { previous }
@@ -5852,10 +6238,11 @@ mod tests {
     #[test]
     fn public_capability_report_parser_requires_bounded_canonical_reports() {
         let model = hivemind_models::WorkerCapabilityReport::public_managed_dsl();
-        let canonical = model.capabilities_json().unwrap();
+        let (canonical, newer) = model.split_capabilities_json().unwrap();
         let proto = WorkerCapabilityReport {
             protocol_version: model.protocol_version,
             capabilities_json: canonical.clone(),
+            newer_capabilities_json: newer,
             ready: model.ready,
             readiness_reason: model.readiness_reason.clone(),
         };
@@ -5871,6 +6258,7 @@ mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "not-json".into(),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -5882,6 +6270,7 @@ mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: format!(" {canonical}"),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -5893,6 +6282,7 @@ mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version + 1,
                 capabilities_json: canonical.clone(),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -5904,6 +6294,7 @@ mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "[]".into(),
+                newer_capabilities_json: String::new(),
                 ready: false,
                 readiness_reason: "initializing".into(),
             }),
@@ -5915,6 +6306,7 @@ mod tests {
             Some(WorkerCapabilityReport {
                 protocol_version: model.protocol_version,
                 capabilities_json: "[]".into(),
+                newer_capabilities_json: String::new(),
                 ready: false,
                 readiness_reason: String::new(),
             }),
@@ -5927,6 +6319,7 @@ mod tests {
                 protocol_version: model.protocol_version,
                 capabilities_json: "x"
                     .repeat(hivemind_models::WORKER_CAPABILITY_REPORT_MAX_BYTES + 1),
+                newer_capabilities_json: String::new(),
                 ready: true,
                 readiness_reason: String::new(),
             }),
@@ -6271,7 +6664,8 @@ mod tests {
         );
     }
 
-    fn valid_general_compute_request() -> general_compute_runtime::GeneralComputeRequest {
+    pub(crate) fn valid_general_compute_request() -> general_compute_runtime::GeneralComputeRequest
+    {
         let mut request = general_compute_runtime::GeneralComputeRequest {
             execution_id: "execution-1".into(),
             attempt_id: "attempt-1".into(),
@@ -6297,7 +6691,7 @@ mod tests {
         request
     }
 
-    fn valid_managed_gpu_request(
+    pub(crate) fn valid_managed_gpu_request(
         task_id: &str,
     ) -> general_compute_runtime::managed_gpu::ManagedGpuRequest {
         let image_digest =
@@ -6833,6 +7227,213 @@ mod tests {
         cleanup(&service.state.scheduler, &task_id, &owner).await;
     }
 
+    /// The whole sealed-storage path over real gRPC: the computing Worker seals and
+    /// uploads, five storing Workers keep one shard each, and the owner gets the
+    /// shards back from any three of them and is the only one able to decrypt.
+    #[tokio::test]
+    async fn sealed_output_travels_to_storage_workers_and_back_to_its_owner() {
+        use hivemind_output_storage::{erasure, seal};
+        use hivemind_proto::{
+            output_storage_service_client::OutputStorageServiceClient,
+            output_storage_service_server::OutputStorageServiceServer, FetchOutputRequest,
+        };
+        use hivemind_task_scheduler::output_storage::{PlacementRequest, ShardDigest};
+        use hivemind_worker_executor::output_agent::{run_once, seal_claims, ShardStore};
+
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let Some((master, task_id, _other_token, owner)) = test_service().await else {
+            return;
+        };
+        let state = master.state.clone();
+        let pool = state.scheduler.database().pool.clone();
+        let nodes = GrpcNodeManagerService::new(state.clone());
+        let owner_token = token_for(&state.auth, &owner);
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'h', 1000)
+             ON CONFLICT (username) DO UPDATE SET balance = 1000",
+        )
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Other tests may leave Workers behind; only these six may be chosen.
+        sqlx::query("UPDATE worker_nodes SET provider_enabled = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let workers: Vec<String> = (0..6)
+            .map(|n| format!("sealed-{n}-{}", uuid::Uuid::new_v4().simple()))
+            .collect();
+        for worker in &workers {
+            register_report_worker(&nodes, &owner, worker).await;
+        }
+        let computer = workers[0].clone();
+        sqlx::query(
+            "UPDATE worker_nodes SET registered_at = NOW() - INTERVAL '2 days',
+                 provider_enabled = (worker_id <> $2) WHERE worker_id = ANY($1)",
+        )
+        .bind(&workers)
+        .bind(&computer)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let owner_secret = [21u8; 32];
+        let plain: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let dirs: Vec<_> = workers
+            .iter()
+            .map(|_| tempfile::tempdir().unwrap())
+            .collect();
+        let stores: Vec<_> = dirs
+            .iter()
+            .map(|d| ShardStore::open(d.path(), 16 * 1024 * 1024).unwrap())
+            .collect();
+        let claims = seal_claims(
+            &[hivemind_proto::OutputArtifactClaim {
+                name: "weights".into(),
+                sha256: general_compute_runtime::sha256_digest(&plain),
+                size_bytes: plain.len() as u64,
+                shard_sha256: Vec::new(),
+            }],
+            &seal::public_key(&owner_secret),
+            &[4; 32],
+            &task_id,
+            &stores[0],
+            |_| Some(plain.clone()),
+        )
+        .unwrap();
+        let claim = &claims[0];
+        output_storage(&state)
+            .place(&PlacementRequest {
+                task_id: task_id.clone(),
+                name: claim.name.clone(),
+                sealed_sha256: claim.sha256.clone(),
+                sealed_size: claim.size_bytes as i64,
+                shards: claim
+                    .shard_sha256
+                    .iter()
+                    .map(|sha256| ShardDigest {
+                        sha256: sha256.clone(),
+                        size_bytes: (claim.size_bytes as i64 + 2) / 3,
+                    })
+                    .collect(),
+                retention_secs: 3600,
+                holders: vec![computer.clone()],
+            })
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(OutputStorageServiceServer::new(
+                    GrpcOutputStorageService::new(state.clone()),
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = OutputStorageServiceClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        // One pass lets the computer upload, the next lets the keepers store.
+        for _ in 0..2 {
+            for (worker, store) in workers.iter().zip(&stores) {
+                run_once(&mut client, &owner_token, worker, store)
+                    .await
+                    .unwrap();
+            }
+        }
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM output_shards s JOIN output_objects o ON o.id = s.object_id
+             WHERE o.task_id = $1 AND s.state = 'stored'",
+        )
+        .bind(&task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 5, "every shard is kept by its Worker");
+
+        let fetch = |index: Option<u32>| FetchOutputRequest {
+            token: owner_token.clone(),
+            task_id: task_id.clone(),
+            name: "weights".into(),
+            shard_index: index,
+        };
+        // Asking makes the keepers send their shards back.
+        let asked = client.fetch_output(fetch(None)).await.unwrap().into_inner();
+        assert!(asked.available_shards.is_empty());
+        // Only three keepers answer: two Workers being offline is tolerated.
+        for (worker, store) in workers.iter().zip(&stores).skip(3) {
+            run_once(&mut client, &owner_token, worker, store)
+                .await
+                .unwrap();
+        }
+        let ready = client.fetch_output(fetch(None)).await.unwrap().into_inner();
+        assert_eq!(ready.available_shards.len(), 3);
+        let mut shards = Vec::new();
+        for index in &ready.available_shards {
+            let got = client
+                .fetch_output(fetch(Some(*index)))
+                .await
+                .unwrap()
+                .into_inner();
+            shards.push(erasure::Shard {
+                index: *index as u8,
+                bytes: got.bytes,
+            });
+        }
+        let sealed = erasure::decode(&shards, 3, 5, ready.sealed_size as usize).unwrap();
+        assert_eq!(
+            general_compute_runtime::sha256_digest(&sealed),
+            ready.sealed_sha256
+        );
+        assert_eq!(
+            seal::open(&owner_secret, &task_id, "weights", &sealed).unwrap(),
+            plain
+        );
+        server.abort();
+        cleanup(&state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_may_list_task_outputs() {
+        let Some((master, task_id, other_token, owner)) = test_service().await else {
+            return;
+        };
+        let service = GrpcGeneralComputeArtifactService::new(master.state.clone());
+        let list = |token: String, id: String| {
+            service.list_task_outputs(Request::new(hivemind_proto::ListTaskOutputsRequest {
+                token,
+                task_id: id,
+            }))
+        };
+
+        // A task without a certificate keeps nothing, which is a valid answer.
+        let own = list(token_for(&service.state.auth, &owner), task_id.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(own.outputs.is_empty());
+
+        // Another account, a missing task and a bad token never learn more than "not found".
+        let foreign = list(other_token, task_id.clone()).await.unwrap_err();
+        assert_eq!(foreign.code(), tonic::Code::NotFound);
+        let missing = list(
+            token_for(&service.state.auth, &owner),
+            "no-such-task".into(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        let bad = list("not-a-token".into(), task_id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), tonic::Code::Unauthenticated);
+
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
+    }
+
     #[tokio::test]
     async fn artifact_chunk_upload_rejects_terminal_tasks() {
         let Some((master, task_id, _other_token, owner)) = test_service().await else {
@@ -6874,6 +7475,9 @@ mod tests {
         let rejected_task_id = format!("grpc-runtime-bypass-{}", uuid::Uuid::new_v4());
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: rejected_task_id.clone(),
                 torrent: "{}".into(),
                 requirements: Some(ProtoResourceSpec::default()),
@@ -6892,6 +7496,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -6917,6 +7522,9 @@ mod tests {
             let rejected_task_id = format!("grpc-retired-{runtime}-{}", uuid::Uuid::new_v4());
             let response = service
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_retention_secs: 0,
+                    output_salt: Vec::new(),
                     task_id: rejected_task_id,
                     torrent: "{}".into(),
                     requirements: Some(ProtoResourceSpec::default()),
@@ -6935,6 +7543,7 @@ mod tests {
                     managed_consensus_version: 0,
                     managed_replica_count: 0,
                     managed_quorum: 0,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()
@@ -8479,6 +9088,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guessing_a_password_stops_for_sign_in_and_for_a_password_change() {
+        let lock = grpc_db_lock();
+        let _lock_guard = lock.lock().await;
+        let (service, task_id, _other_token, owner) = test_service()
+            .await
+            .expect("isolated test database required");
+        let user_service = GrpcUserService::new(service.state.clone());
+        let pool = service.state.scheduler.database().pool.clone();
+        let username = format!("guessed-{}", uuid::Uuid::new_v4());
+        account::create_unverified_user(
+            &pool,
+            &username,
+            &bcrypt::hash("the-password", 4).unwrap(),
+            &format!("{username}@example.com"),
+        )
+        .await
+        .unwrap();
+        let signed_in = login_response(&user_service, &username, "the-password").await;
+        assert!(signed_in.success, "{}", signed_in.status_message);
+
+        for _ in 0..10 {
+            let wrong = login_response(&user_service, &username, "a-guess").await;
+            assert_eq!(wrong.status_message, "Invalid credentials");
+        }
+        let refused = login_response(&user_service, &username, "the-password").await;
+        assert!(!refused.success);
+        assert!(refused.status_message.contains("Too many wrong passwords"));
+        let change = user_service
+            .change_password(Request::new(ChangePasswordRequest {
+                token: signed_in.token.clone(),
+                current_password: "the-password".into(),
+                new_password: "another-password".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!change.success);
+        assert!(change.status_message.contains("Too many wrong passwords"));
+        // The session that is already open goes on.
+        assert!(service
+            .state
+            .auth
+            .validate_session(&signed_in.token)
+            .await
+            .is_ok());
+
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
     async fn an_inflight_password_change_cannot_overwrite_a_committed_reset() {
         let lock = grpc_db_lock();
         let _lock_guard = lock.lock().await;
@@ -8900,6 +9559,9 @@ mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: ".".into(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -8929,6 +9591,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -8986,6 +9649,9 @@ mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: invalid_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9015,6 +9681,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9054,6 +9721,9 @@ mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: broke_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9083,6 +9753,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9122,6 +9793,9 @@ mod tests {
 
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: funded_task_id.clone(),
                 torrent: "btih:test-input".into(),
                 requirements: Some(ProtoResourceSpec {
@@ -9151,6 +9825,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9189,6 +9864,9 @@ mod tests {
         let manifest = serde_json::to_vec(&request).unwrap();
         let response = service
             .upload_task(Request::new(UploadTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_retention_secs: 0,
+                output_salt: Vec::new(),
                 task_id: gpu_task_id.clone(),
                 torrent: String::new(),
                 requirements: Some(ProtoResourceSpec::default()),
@@ -9207,6 +9885,7 @@ mod tests {
                 managed_consensus_version: 0,
                 managed_replica_count: 0,
                 managed_quorum: 0,
+                p2p_artifacts: false,
             }))
             .await
             .unwrap()
@@ -9261,6 +9940,9 @@ mod tests {
             let request = valid_managed_gpu_request(&gpu_task_id);
             let response = service
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_retention_secs: 0,
+                    output_salt: Vec::new(),
                     task_id: gpu_task_id.clone(),
                     torrent: torrent.into(),
                     requirements: Some(ProtoResourceSpec::default()),
@@ -9280,6 +9962,7 @@ mod tests {
                     managed_consensus_version: 0,
                     managed_replica_count: 0,
                     managed_quorum: 0,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()
@@ -9474,13 +10157,15 @@ mod tests {
         let node_service = GrpcNodeManagerService::new(master_service.state.clone());
         let owner_token = token_for(&master_service.state.auth, &owner);
         let report = hivemind_models::WorkerCapabilityReport::public_managed_dsl();
-        let capabilities_json = report.capabilities_json().unwrap();
+        let (capabilities_json, newer_capabilities_json) =
+            report.split_capabilities_json().unwrap();
 
         let response = node_service
             .register_worker_node(Request::new(RegisterWorkerNodeRequest {
                 capability_report: Some(WorkerCapabilityReport {
                     protocol_version: report.protocol_version,
                     capabilities_json: capabilities_json.clone(),
+                    newer_capabilities_json,
                     ready: report.ready,
                     readiness_reason: report.readiness_reason.clone(),
                 }),
@@ -9527,7 +10212,7 @@ mod tests {
         assert!(stored.managed_dsl_capabilities_json.is_none());
         assert_eq!(
             stored.dynamic_capabilities_json.as_deref(),
-            Some(capabilities_json.as_str())
+            Some(report.capabilities_json().unwrap().as_str())
         );
         assert!(stored.dynamic_capabilities_digest.is_some());
         assert!(stored.dynamic_admission_ready);
@@ -9947,6 +10632,65 @@ mod tests {
 
         cleanup_report_worker(&master_service, &worker_id).await;
         cleanup(&master_service.state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn register_worker_node_refuses_a_lan_address_in_strict_overlay_mode() {
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let mut config = HivemindConfig::for_test();
+        config.vpn.external_overlay_mode = hivemind_config::ExternalOverlayMode::Strict;
+        let (master_service, task_id, _other_token, owner) =
+            match test_service_with_config_and_owner(config, None).await {
+                Some(parts) => parts,
+                None => return,
+            };
+        let node_service = GrpcNodeManagerService::new(master_service.state.clone());
+        let worker_id = format!("grpc-strict-lan-{task_id}");
+        let owner_token = token_for(&master_service.state.auth, &owner);
+
+        let response = node_service
+            .register_worker_node(Request::new(RegisterWorkerNodeRequest {
+                capability_report: None,
+                benchmark_report: None,
+                resource_observation: None,
+                username: owner.clone(),
+                worker_id: worker_id.clone(),
+                ip: "172.16.100.148:50053".into(),
+                resources: Some(ProtoResourceSpec {
+                    cpu_cores: 4,
+                    memory_mb: 16 * 1024,
+                    gpu_count: 0,
+                    gpu_name: String::new(),
+                    vram_mb: 0,
+                    cpu_score: 200,
+                    gpu_score: 0,
+                    storage_total_gb: 500,
+                    storage_available_gb: 250,
+                    score_suite: None,
+                }),
+                location: "local".into(),
+                token: owner_token,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(!response.success);
+        assert!(
+            response
+                .status_message
+                .starts_with("Worker address refused"),
+            "unexpected refusal: {}",
+            response.status_message
+        );
+        let stored = master_service
+            .state
+            .node_manager
+            .get_worker(&worker_id)
+            .await
+            .unwrap();
+        assert!(stored.is_none(), "a refused Worker is not stored");
     }
 
     #[tokio::test]
@@ -10648,6 +11392,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.status, TaskStatus::Cancelled);
+        cleanup(&service.state.scheduler, &task_id, &owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_stop_task_on_a_finished_task_says_so_instead_of_a_storage_error() {
+        let lock = grpc_db_lock();
+        let _guard = lock.lock().await;
+        let (service, task_id, _other_token, owner) = match test_service().await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let owner_token = token_for(&service.state.auth, &owner);
+        sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE task_id = $1")
+            .bind(&task_id)
+            .execute(&service.state.scheduler.database().pool)
+            .await
+            .expect("completion is recorded");
+
+        let response = service
+            .stop_task(Request::new(StopTaskRequest {
+                token: owner_token,
+                task_id: task_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(!response.success);
+        assert_eq!(
+            response.status_message,
+            "Task has already finished (status: COMPLETED)"
+        );
         cleanup(&service.state.scheduler, &task_id, &owner).await;
     }
 
@@ -12092,6 +12868,13 @@ mod tests {
                 400,
                 "settled",
             ),
+            (
+                "output_storage_provider_credit",
+                Some(worker_id.as_str()),
+                Some(owner.as_str()),
+                50,
+                "settled",
+            ),
         ];
         for (index, (kind, provider_worker_id, provider_user, amount, status)) in
             rows.into_iter().enumerate()
@@ -12124,8 +12907,8 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(owner_response.success);
-        assert_eq!(owner_response.total_earned_cpt, 100);
-        assert_eq!(owner_response.entries.len(), 4);
+        assert_eq!(owner_response.total_earned_cpt, 150);
+        assert_eq!(owner_response.entries.len(), 5);
         assert!(owner_response
             .entries
             .iter()
@@ -12136,7 +12919,7 @@ mod tests {
             .map(|entry| entry.amount_cpt)
             .collect::<Vec<_>>();
         owner_amounts.sort_unstable();
-        assert_eq!(owner_amounts, vec![10, 20, 30, 40]);
+        assert_eq!(owner_amounts, vec![10, 20, 30, 40, 50]);
         assert_eq!(
             owner_response
                 .entries

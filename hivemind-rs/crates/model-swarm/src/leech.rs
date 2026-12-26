@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::metainfo::Metainfo;
+use crate::throttle::Throttle;
 use crate::wire::{self, BlockRef, Handshake, Message, WireError, BLOCK_LEN};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -52,6 +53,9 @@ pub struct DownloadOptions {
     pub pipeline_depth: usize,
     /// Pieces claimed concurrently on a single peer connection (clamped to 1..=8).
     pub concurrent_pieces_per_peer: usize,
+    /// Most bytes per second this download takes from its peers, across all connections. `None` is
+    /// no limit.
+    pub max_bytes_per_sec: Option<u64>,
 }
 
 impl Default for DownloadOptions {
@@ -68,6 +72,7 @@ impl Default for DownloadOptions {
             idle_wait: Duration::from_secs(3),
             pipeline_depth: 32,
             concurrent_pieces_per_peer: 2,
+            max_bytes_per_sec: None,
         }
     }
 }
@@ -84,6 +89,8 @@ pub struct DownloadReport {
     pub peers_connected: usize,
     /// First failures per peer, for diagnosis. Capped at 16 entries.
     pub peer_errors: Vec<String>,
+    /// Bytes of verified pieces that each peer sent.
+    pub sources: Vec<(SocketAddr, u64)>,
 }
 
 /// Reasons a download does not finish.
@@ -108,6 +115,7 @@ struct State {
     rejected: usize,
     connected: usize,
     peer_errors: Vec<String>,
+    sources: HashMap<SocketAddr, u64>,
 }
 
 struct Shared {
@@ -115,6 +123,7 @@ struct Shared {
     options: DownloadOptions,
     state: Mutex<State>,
     file: tokio::sync::Mutex<File>,
+    throttle: Throttle,
 }
 
 impl Shared {
@@ -197,12 +206,52 @@ pub async fn download(
         return Err(DownloadError::DestinationExists);
     }
     let part = part_path(destination);
+    let report = fetch_into(metainfo, peers, &part, options, None).await?;
+    tokio::fs::rename(&part, destination).await?;
+    Ok(report)
+}
+
+/// Downloads only the pieces that cover `ranges` of the file described by `metainfo`, into the sparse file `path`.
+///
+/// Every piece is verified before it is written, and pieces already there are kept, so a later call can ask for
+/// more. The rest of the file reads as zeros, so the caller must not use bytes outside `ranges`.
+pub async fn download_ranges(
+    metainfo: &Metainfo,
+    peers: &[SocketAddr],
+    path: &Path,
+    ranges: &[std::ops::Range<u64>],
+    options: DownloadOptions,
+) -> Result<DownloadReport, DownloadError> {
+    let mut wanted = vec![false; metainfo.piece_count()];
+    let piece = u64::from(metainfo.piece_length().max(1));
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
+        if range.end > metainfo.length() {
+            return Err(DownloadError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a range ends after the file",
+            )));
+        }
+        let first = (range.start / piece) as usize;
+        let last = ((range.end - 1) / piece) as usize;
+        wanted[first..=last].fill(true);
+    }
+    fetch_into(metainfo, peers, path, options, Some(&wanted)).await
+}
+
+/// Brings `part` to hold every verified piece, or every `wanted` one.
+async fn fetch_into(
+    metainfo: &Metainfo,
+    peers: &[SocketAddr],
+    part: &Path,
+    options: DownloadOptions,
+    wanted: Option<&[bool]>,
+) -> Result<DownloadReport, DownloadError> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&part)
+        .open(part)
         .await?;
     let count = metainfo.piece_count();
     let mut done = vec![false; count];
@@ -210,31 +259,44 @@ pub async fn download(
 
     let existing_len = file.metadata().await?.len();
     if existing_len == metainfo.length() && metainfo.length() > 0 {
-        resumed_pieces = verify_existing_part(&mut file, metainfo, &mut done).await?;
+        resumed_pieces = verify_existing_part(&mut file, metainfo, &mut done, wanted).await?;
     } else {
         file.set_len(0).await?;
         file.set_len(metainfo.length()).await?;
     }
 
-    let remaining = count - resumed_pieces;
+    // Pieces nobody asked for count as done, so no peer is asked for them.
+    let mut pieces = count;
+    let mut bytes = metainfo.length();
+    if let Some(wanted) = wanted {
+        for (index, slot) in done.iter_mut().enumerate() {
+            if !wanted[index] {
+                *slot = true;
+                pieces -= 1;
+                bytes -= u64::from(metainfo.piece_size(index).unwrap_or(0));
+            }
+        }
+    }
+    let remaining = pieces - resumed_pieces;
     if remaining == 0 {
         file.flush().await?;
         file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&part, destination).await?;
         return Ok(DownloadReport {
-            pieces: count,
+            pieces,
             resumed_pieces,
-            bytes: metainfo.length(),
+            bytes,
             rejected_pieces: 0,
             peers_connected: 0,
             peer_errors: Vec::new(),
+            sources: Vec::new(),
         });
     }
 
+    let throttle = Throttle::new(options.max_bytes_per_sec);
     let shared = Arc::new(Shared {
         metainfo: metainfo.clone(),
         options,
+        throttle,
         state: Mutex::new(State {
             done,
             claimed: vec![false; count],
@@ -242,6 +304,7 @@ pub async fn download(
             rejected: 0,
             connected: 0,
             peer_errors: Vec::new(),
+            sources: HashMap::new(),
         }),
         file: tokio::sync::Mutex::new(file),
     });
@@ -266,29 +329,32 @@ pub async fn download(
     }
     file.flush().await?;
     file.sync_all().await?;
-    drop(file);
-    tokio::fs::rename(&part, destination).await?;
     Ok(DownloadReport {
-        pieces: count,
+        pieces,
         resumed_pieces,
-        bytes: metainfo.length(),
+        bytes,
         rejected_pieces: state.rejected,
         peers_connected: state.connected,
         peer_errors: state.peer_errors,
+        sources: state.sources.into_iter().collect(),
     })
 }
 
 /// Scans an existing `.part` file of matching length and marks pieces whose
 /// SHA-1 digest already matches the metainfo. Unverified pieces stay `false`
-/// and will be fetched and overwritten.
+/// and will be fetched and overwritten. Pieces that are not `wanted` are skipped.
 async fn verify_existing_part(
     file: &mut File,
     metainfo: &Metainfo,
     done: &mut [bool],
+    wanted: Option<&[bool]>,
 ) -> io::Result<usize> {
     let mut verified = 0usize;
     let mut buffer = Vec::new();
     for (index, slot) in done.iter_mut().enumerate() {
+        if wanted.is_some_and(|wanted| !wanted[index]) {
+            continue;
+        }
         let Some(size) = metainfo.piece_size(index) else {
             break;
         };
@@ -445,7 +511,9 @@ async fn peer_session(shared: &Shared, addr: SocketAddr) -> Result<(), WireError
                     if finished {
                         let completed = active.remove(&piece_idx).ok_or(WireError::Malformed)?;
                         order.retain(|&idx| idx != piece_idx);
-                        if let Err(error) = store_piece(shared, piece_idx, completed.data).await {
+                        if let Err(error) =
+                            store_piece(shared, addr, piece_idx, completed.data).await
+                        {
                             shared.lock().claimed[piece_idx] = false;
                             return Err(error);
                         }
@@ -542,7 +610,12 @@ fn claim_piece(shared: &Shared, have: &[bool]) -> Option<usize> {
     Some(index)
 }
 
-async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(), WireError> {
+async fn store_piece(
+    shared: &Shared,
+    from: SocketAddr,
+    index: usize,
+    data: Vec<u8>,
+) -> Result<(), WireError> {
     let expected = shared
         .metainfo
         .piece_hash(index)
@@ -553,6 +626,7 @@ async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(),
         state.rejected += 1;
         return Err(WireError::BadPiece);
     }
+    shared.throttle.pass(data.len()).await;
     {
         let mut file = shared.file.lock().await;
         file.seek(SeekFrom::Start(shared.metainfo.piece_offset(index)))
@@ -563,6 +637,7 @@ async fn store_piece(shared: &Shared, index: usize, data: Vec<u8>) -> Result<(),
     state.done[index] = true;
     state.claimed[index] = false;
     state.remaining -= 1;
+    *state.sources.entry(from).or_default() += data.len() as u64;
     Ok(())
 }
 
@@ -582,6 +657,7 @@ mod tests {
             idle_wait: Duration::from_secs(2),
             pipeline_depth: 16,
             concurrent_pieces_per_peer: 2,
+            max_bytes_per_sec: None,
         }
     }
 
@@ -622,6 +698,123 @@ mod tests {
         assert_eq!(report.rejected_pieces, 0);
         assert_eq!(std::fs::read(&destination).expect("read"), original);
         assert!(!part_path(&destination).exists(), "no .part file remains");
+    }
+
+    /// Only the pieces under the asked ranges arrive; a later call for more ranges keeps the ones already there.
+    #[tokio::test]
+    async fn ranges_fetch_only_their_own_pieces_and_add_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let piece = BLOCK_LEN as usize;
+        let original = content(5 * piece + 5_000, 11);
+        let source = dir.path().join("model.gguf");
+        std::fs::write(&source, &original).expect("write");
+        let metainfo = Metainfo::from_file(&source, BLOCK_LEN).expect("metainfo");
+        let addr = spawn_seed(metainfo.clone(), source.clone()).await;
+
+        let sparse = dir.path().join("ranges.bin");
+        // Inside the first piece, and across the third and fourth.
+        let first = [10..20, (3 * piece as u64 - 5)..(3 * piece as u64 + 5)];
+        download_ranges(&metainfo, &[addr], &sparse, &first, fast_options())
+            .await
+            .expect("first ranges");
+        let got = std::fs::read(&sparse).expect("read");
+        assert_eq!(got[..piece], original[..piece]);
+        assert_eq!(got[2 * piece..4 * piece], original[2 * piece..4 * piece]);
+        assert!(
+            got[piece..2 * piece].iter().all(|byte| *byte == 0),
+            "a piece outside the ranges must not be fetched"
+        );
+
+        let end = original.len() as u64;
+        let report = download_ranges(
+            &metainfo,
+            &[addr],
+            &sparse,
+            &[0..1, end - 1..end],
+            fast_options(),
+        )
+        .await
+        .expect("more ranges");
+        assert_eq!(
+            report.resumed_pieces, 1,
+            "the first piece was already there"
+        );
+        let got = std::fs::read(&sparse).expect("read");
+        assert_eq!(got[5 * piece..], original[5 * piece..]);
+        assert_eq!(got[2 * piece..4 * piece], original[2 * piece..4 * piece]);
+    }
+
+    /// Starts a seed that sends at most `max_bytes_per_sec` bytes a second.
+    async fn spawn_limited_seed(
+        metainfo: Metainfo,
+        file: std::path::PathBuf,
+        max_bytes_per_sec: u64,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let seed = SeedServer::with_upload_limit(
+            metainfo,
+            file,
+            [2; 20],
+            DEFAULT_MAX_CONNECTIONS,
+            Some(max_bytes_per_sec),
+        )
+        .expect("seed");
+        tokio::spawn(async move {
+            let _ = seed.serve(listener).await;
+        });
+        addr
+    }
+
+    /// A 54,152-byte file at 16 KiB a second: the first 16 KiB is burst, and the rest waits about
+    /// 2.3 seconds. The limit must hold the transfer back, and the bytes must still match.
+    #[tokio::test]
+    async fn a_download_limit_holds_the_transfer_back_and_still_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = content(3 * BLOCK_LEN as usize + 5_000, 9);
+        let source = dir.path().join("model.gguf");
+        std::fs::write(&source, &original).expect("write");
+        let metainfo = Metainfo::from_file(&source, BLOCK_LEN).expect("metainfo");
+        let addr = spawn_seed(metainfo.clone(), source.clone()).await;
+
+        let destination = dir.path().join("out").join("model.gguf");
+        std::fs::create_dir_all(destination.parent().expect("parent")).expect("mkdir");
+        let options = DownloadOptions {
+            max_bytes_per_sec: Some(16 * 1024),
+            ..fast_options()
+        };
+        let started = Instant::now();
+        download(&metainfo, &[addr], &destination, options)
+            .await
+            .expect("download");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the download limit must hold the transfer back"
+        );
+        assert_eq!(std::fs::read(&destination).expect("read"), original);
+    }
+
+    /// The same limit on the seed side: the bytes served are paced, and the download still matches.
+    #[tokio::test]
+    async fn an_upload_limit_paces_the_seed_and_the_download_still_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = content(3 * BLOCK_LEN as usize + 5_000, 11);
+        let source = dir.path().join("model.gguf");
+        std::fs::write(&source, &original).expect("write");
+        let metainfo = Metainfo::from_file(&source, BLOCK_LEN).expect("metainfo");
+        let addr = spawn_limited_seed(metainfo.clone(), source.clone(), 16 * 1024).await;
+
+        let destination = dir.path().join("out").join("model.gguf");
+        std::fs::create_dir_all(destination.parent().expect("parent")).expect("mkdir");
+        let started = Instant::now();
+        download(&metainfo, &[addr], &destination, fast_options())
+            .await
+            .expect("download");
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the upload limit must pace the seed"
+        );
+        assert_eq!(std::fs::read(&destination).expect("read"), original);
     }
 
     #[tokio::test]

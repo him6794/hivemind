@@ -112,12 +112,8 @@ fn fingerprint(pipeline: &PipelineFile, base: &Path) -> Result<(String, Vec<Stri
         }
         let mut items = Vec::new();
         for (i, item) in stage.items.iter().enumerate() {
-            let source = std::fs::read_to_string(resolve(base, &item.source)).map_err(|e| {
-                anyhow!("stage {} item {} source {}: {e}", s + 1, i + 1, item.source)
-            })?;
-            if source.trim().is_empty() {
-                bail!("stage {} item {} source is empty", s + 1, i + 1);
-            }
+            let source = read_program(&resolve(base, &item.source))
+                .map_err(|e| anyhow!("stage {} item {}: {e}", s + 1, i + 1))?;
             let mut artifacts = BTreeMap::new();
             for (name, path) in &item.artifacts {
                 let bytes = std::fs::read(resolve(base, path))
@@ -467,7 +463,7 @@ impl Runner<'_> {
             })
             .collect();
         let prepared = PreparedArtifacts::prepare(&input, &specs).await?;
-        let source = tokio::fs::read_to_string(resolve(&self.base, &item.source)).await?;
+        let source = read_program(&resolve(&self.base, &item.source))?;
         let artifacts = prepared
             .as_ref()
             .map(PreparedArtifacts::content_hashes)
@@ -481,6 +477,10 @@ impl Runner<'_> {
         let mut body = quote_body(self.command);
         body.insert("task_id".into(), attempt.task_id.clone().into());
         body.insert("max_cpt".into(), attempt.max_cpt.into());
+        body.insert(
+            "runtime".into(),
+            super::super::check::runtime_of(&source).into(),
+        );
         body.insert("task_source".into(), source.into());
         body.insert(
             "torrent".into(),

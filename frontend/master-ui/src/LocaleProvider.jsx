@@ -42,6 +42,7 @@ export function LocaleProvider({ children }) {
   }, [adapter]);
   useEffect(() => {
     document.documentElement.lang = localeTag(locale);
+    document.title = resolveMessage(locale, 'Hivemind | Master Console');
   }, [locale]);
   const t = useCallback((entry, params) => resolveMessage(locale, entry, params), [locale]);
   const value = useMemo(() => ({ locale, setLocale, t, preferenceError, saveState }), [locale, setLocale, t, preferenceError, saveState]);

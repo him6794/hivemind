@@ -10,6 +10,9 @@ use std::time::Duration;
 
 const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// The tag of every Master and Worker node; `deploy/headscale/policy.hujson` grants access by it.
+pub const CLIENT_TAG: &str = "tag:hm-client";
+
 /// A secret and stable ID returned together by the trusted issuance endpoint.
 /// The ID must never be substituted with a value supplied by the enrolling peer.
 pub struct IdentifiedPreAuthKey {
@@ -208,6 +211,7 @@ impl HeadscaleClient {
                 self.api_url("preauthkey")?,
                 Some(serde_json::json!({
                     "user": user_id.to_string(),
+                    "aclTags": [CLIENT_TAG],
                     "reusable": false,
                     "ephemeral": true,
                     "expiration": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
@@ -331,6 +335,8 @@ impl HeadscaleClient {
                 "user": user_id.to_string(),
                 "reusable": reusable,
                 "ephemeral": ephemeral,
+                // Every client shares one Headscale user, so the access policy tells them apart by tag.
+                "aclTags": [CLIENT_TAG],
                 "expiration": (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
             })),
         )

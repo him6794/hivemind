@@ -47,6 +47,18 @@ pub struct HcodeArtifactChunkAuthorization {
     pub chunk_size_bytes: i64,
 }
 
+/// A tensor a task kept with `save_tensor`, as the quorum agreed on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutputArtifact {
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    /// Workers whose replicas reported exactly these bytes. They are the only
+    /// sources Nodepool has evidence for.
+    pub shard_sha256: Vec<String>,
+    pub holder_worker_ids: Vec<String>,
+}
+
 pub(crate) enum HcodeChunkRead {
     Bytes,
     Metadata,
@@ -83,6 +95,32 @@ pub(crate) fn hcode_artifact_chunk_sql(mode: HcodeChunkRead) -> String {
         ),
     };
     let chunk_limit = general_compute_runtime::hcode_artifacts::CHUNK_BYTES;
+    // A verifier re-running a certified task reads the same inputs while its reservation lasts. Peer leases are
+    // not extended to it.
+    let spot_check = if matches!(mode, HcodeChunkRead::PeerLease) {
+        String::new()
+    } else {
+        format!(
+            " UNION ALL {select}
+         FROM tasks t
+         JOIN managed_spot_checks s ON s.task_id = t.task_id
+         JOIN general_compute_artifacts f ON f.task_id = t.task_id
+         JOIN general_compute_artifact_manifest_chunks m
+           ON m.task_id = f.task_id AND m.artifact_id = f.artifact_id
+         {chunk_join}
+         WHERE t.task_id = $1 AND t.owner = $2 AND t.runtime = 'hcode'
+           AND s.sampled AND s.verdict IS NULL AND s.verifier = $3
+           AND s.claimed_at > NOW() - INTERVAL '{} minutes'
+           AND s.execution_id = $4 AND s.worker_attempt_id = $5 AND s.request_digest = $6
+           AND $7 = 'managed-consensus-v1:' || replace(t.id::text, '-', '')
+           AND f.artifact_id = $8 AND m.offset_bytes = $9
+           AND s.round_id = $10 AND s.replica_id = $11 AND $12 = 1 AND $13::bigint = 1
+           AND (f.transport_mode = 'p2p' OR (f.complete AND f.availability_status = 'available'))
+           AND f.expires_at > NOW()
+           AND m.size_bytes <= {chunk_limit}{chunk_gate}",
+            crate::spot_checks::CLAIM_TIMEOUT_MINUTES
+        )
+    };
     format!(
         "{select}
          FROM tasks t
@@ -102,8 +140,9 @@ pub(crate) fn hcode_artifact_chunk_sql(mode: HcodeChunkRead) -> String {
            AND f.artifact_id = $8 AND m.offset_bytes = $9
            AND a.round_id = $10 AND r.replica_id = $11 AND $12 = 1
            AND $13::bigint = 1
-           AND f.complete AND f.availability_status = 'available' AND f.expires_at > NOW()
-           AND m.size_bytes <= {chunk_limit}{chunk_gate}"
+           AND (f.transport_mode = 'p2p' OR (f.complete AND f.availability_status = 'available'))
+           AND f.expires_at > NOW()
+           AND m.size_bytes <= {chunk_limit}{chunk_gate}{spot_check}"
     )
 }
 
@@ -975,13 +1014,16 @@ fn classify_managed_v1_replica_evidence(
             || result.output_bytes != result.output.len() as u64
             || replica.output_bytes != i64::try_from(result.output_bytes).ok()
             || replica.result_digest.as_deref() != Some(result_digest.as_str())
-            || result.runtime != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+            || !hivemind_models::is_usage_settled(Some(&result.runtime))
+            || Some(result.runtime.as_str()) != task.runtime.as_deref().map(str::trim)
             || result.backend_id != expected_backend
             || result.semantics_manifest_sha256 != expected_semantics
             || result.source_sha256 != expected_source_digest
             || result.input_sha256 != expected_input_digest
             || !usage_matches
             || usage_units > replica_allowance_cpt
+            || hivemind_proto::validate_output_artifact_claims(&result.output_artifacts).is_err()
+            || (!completed && !result.output_artifacts.is_empty())
         {
             reject_managed_v1_evidence(
                 &mut valid,
@@ -1221,9 +1263,7 @@ async fn settle_managed_v1_hold_without_certificate(
     let Some(task) = task else {
         return Ok(false);
     };
-    if task.runtime.as_deref().map(str::trim)
-        != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-    {
+    if !hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         return Ok(false);
     }
     let attempt = sqlx::query_as::<_, ManagedConsensusAttempt>(
@@ -1350,8 +1390,8 @@ async fn settle_managed_v1_hold_without_certificate(
 }
 
 fn managed_consensus_backend_id(task_runtime: Option<&str>, backend_id: Option<&str>) -> String {
-    if task_runtime.map(str::trim) == Some("hcode") {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task_runtime) {
+        return identity.0.to_owned();
     }
     backend_id
         .filter(|backend_id| !backend_id.trim().is_empty())
@@ -1371,8 +1411,8 @@ fn managed_consensus_semantics_digest(
     task_runtime: Option<&str>,
     semantics_digest: Option<&str>,
 ) -> String {
-    if task_runtime.map(str::trim) == Some("hcode") {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_SEMANTICS_DIGEST.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task_runtime) {
+        return identity.1.to_owned();
     }
     semantics_digest
         .filter(|digest| !digest.trim().is_empty())
@@ -1508,7 +1548,7 @@ impl TaskRepository {
         };
         if !matches!(
             runtime.as_deref().map(str::trim),
-            Some("hcode") | Some("production_sandboxed_dsl")
+            Some("hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             anyhow::bail!("managed consensus policy requires an active managed DSL runtime");
         }
@@ -1824,9 +1864,7 @@ impl TaskRepository {
         if certificate.binding.task_id != task_id {
             anyhow::bail!("managed consensus certificate task binding is invalid");
         }
-        let marked = if certificate.binding.runtime
-            == general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
-        {
+        let marked = if hivemind_models::is_usage_settled(Some(&certificate.binding.runtime)) {
             self.complete_managed_consensus_v1(certificate, output, false, true, Some(attempt_id))
                 .await?
         } else {
@@ -2115,9 +2153,7 @@ impl TaskRepository {
             }
             if attempt_state == "quorum_stop_pending" && try_quorum_certificate {
                 tx.commit().await?;
-                if runtime.as_deref()
-                    == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-                {
+                if hivemind_models::is_usage_settled(runtime.as_deref()) {
                     if let Some((certificate, output)) = self
                         .load_managed_consensus_pending_certificate(task_id, attempt_id)
                         .await?
@@ -2158,8 +2194,7 @@ impl TaskRepository {
                 "cancelled"
             } else if attempt_state == "quorum_stop_pending"
                 && task_status == "COMPLETED"
-                && runtime.as_deref()
-                    != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
+                && !hivemind_models::is_usage_settled(runtime.as_deref())
             {
                 "quorum_reached"
             } else if attempt_state == "quorum_stop_pending" {
@@ -2301,7 +2336,7 @@ impl TaskRepository {
              WHERE h.attempt_id = $1 AND h.state = 'held'
                AND h.replica_count = a.replica_count AND a.mode = 'enforce'
                AND a.state IN ('dispatching', 'running')
-               AND t.runtime = 'hcode'
+               AND t.runtime IN ('hcode', 'wasm-wasi-v1')
                AND t.managed_consensus_attempt_id = a.id
                AND t.status IN ('ASSIGNED', 'RUNNING')",
         )
@@ -2338,9 +2373,8 @@ impl TaskRepository {
             .map_err(|error| anyhow::anyhow!("invalid managed consensus policy: {error}"))?;
         // Enforce-mode hcode dispatches a quorum up front and adds replicas on demand.
         // Every other managed attempt dispatches its full replica set.
-        let lazy_v1 = mode == "enforce"
-            && task.runtime.as_deref().map(str::trim)
-                == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let lazy_v1 =
+            mode == "enforce" && hivemind_models::is_usage_settled(task.runtime.as_deref());
         let minimum = if lazy_v1 {
             usize::from(policy.required_quorum)
         } else {
@@ -2356,7 +2390,7 @@ impl TaskRepository {
         }
         if !matches!(
             task.runtime.as_deref().map(str::trim),
-            Some("hcode") | Some("production_sandboxed_dsl")
+            Some("hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             anyhow::bail!("managed consensus requires an active managed DSL runtime");
         }
@@ -2410,8 +2444,7 @@ impl TaskRepository {
             tx.commit().await?;
             return Ok(None);
         }
-        let managed_v1_task = persisted_runtime.as_deref().map(str::trim)
-            == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let managed_v1_task = hivemind_models::is_usage_settled(persisted_runtime.as_deref());
         if task.owner != persisted_owner
             || task.max_cpt != persisted_max_cpt
             || task.runtime != persisted_runtime
@@ -2421,7 +2454,7 @@ impl TaskRepository {
         let managed_v1_enforce = managed_v1_task && mode == "enforce";
         let v1_hold = if managed_v1_enforce {
             if persisted_max_cpt <= 0 {
-                anyhow::bail!("hcode requires a positive max_cpt");
+                anyhow::bail!("the task requires a positive max_cpt");
             }
             let prior_enforce_attempt_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
@@ -2669,8 +2702,7 @@ impl TaskRepository {
             return Ok(None);
         };
         if !matches!(status.as_str(), "ASSIGNED" | "RUNNING")
-            || runtime.as_deref().map(str::trim)
-                != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
+            || !hivemind_models::is_usage_settled(runtime.as_deref())
             || current_attempt_id != Some(attempt_id)
         {
             tx.commit().await?;
@@ -2809,6 +2841,119 @@ impl TaskRepository {
         )))
     }
 
+    /// Gives a replica that never reached its Worker to `worker`, in the same row: the attempt keeps
+    /// its replica count, its hold and its deadline, so nothing can be paid twice.
+    ///
+    /// Returns `None` without side effects when the replica may have been sent, the attempt is no
+    /// longer active, its deadline passed, or the attempt already uses this Worker or its owner.
+    /// A Worker without a free slot is an error, so the caller tries the next one.
+    pub(crate) async fn reassign_undelivered_replica(
+        &self,
+        undelivered: &ManagedConsensusAssignment,
+        worker: &WorkerNode,
+        owner_rule: crate::scheduler::OwnerRule,
+    ) -> Result<Option<ManagedConsensusAssignment>> {
+        let owner = worker.username.trim();
+        if worker.worker_id.trim().is_empty() || owner.is_empty() || worker.ip.trim().is_empty() {
+            return Ok(None);
+        }
+        let attempt_id = undelivered.attempt_id;
+        let mut tx = self.pool.begin().await?;
+        // Task before attempt before replica, as every other consensus transaction locks them.
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM tasks WHERE managed_consensus_attempt_id = $1 FOR UPDATE",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(active.as_deref(), Some("ASSIGNED" | "RUNNING")) {
+            return Ok(None);
+        }
+        let open: Option<bool> = sqlx::query_scalar(
+            "SELECT state IN ('dispatching', 'running') AND deadline > NOW()
+             FROM managed_consensus_attempts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open != Some(true) {
+            return Ok(None);
+        }
+        let (never_sent, worker_assigned, owner_assigned): (bool, bool, bool) = sqlx::query_as(
+            "SELECT COALESCE(BOOL_OR(replica_id = $2 AND worker_id = $3 AND state = 'assigned'), FALSE),
+                    COALESCE(BOOL_OR(worker_id = $4), FALSE),
+                    COALESCE(BOOL_OR(TRIM(provider_user) = $5 AND replica_id <> $2), FALSE)
+             FROM managed_consensus_replicas WHERE attempt_id = $1",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&undelivered.worker_id)
+        .bind(&worker.worker_id)
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !never_sent
+            || worker_assigned
+            || (owner_rule == crate::scheduler::OwnerRule::Distinct && owner_assigned)
+        {
+            return Ok(None);
+        }
+        ensure_consensus_worker_slot(&mut tx, &worker.worker_id).await?;
+        sqlx::query(
+            "DELETE FROM managed_consensus_worker_reservations
+             WHERE attempt_id = $1 AND worker_id = $2",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.worker_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO managed_consensus_worker_reservations (attempt_id, worker_id)
+             VALUES ($1, $2)",
+        )
+        .bind(attempt_id)
+        .bind(&worker.worker_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE managed_consensus_replicas
+             SET worker_id = $3, worker_ip = $4, provider_user = $5, assigned_at = NOW()
+             WHERE attempt_id = $1 AND replica_id = $2",
+        )
+        .bind(attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&worker.worker_id)
+        .bind(&worker.ip)
+        .bind(&worker.username)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ManagedConsensusAssignment {
+            worker_id: worker.worker_id.clone(),
+            worker_ip: worker.ip.clone(),
+            ..undelivered.clone()
+        }))
+    }
+
+    /// Closes a replica that never reached its Worker, so nobody has to confirm a stop. Returns
+    /// `false` when it may have been sent; the Worker then still has to confirm.
+    pub(crate) async fn close_undelivered_replica(
+        &self,
+        undelivered: &ManagedConsensusAssignment,
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE managed_consensus_replicas
+             SET state = 'stopped', rejection_reason = 'the task never reached the Worker'
+             WHERE attempt_id = $1 AND replica_id = $2 AND worker_id = $3 AND state = 'assigned'",
+        )
+        .bind(undelivered.attempt_id)
+        .bind(&undelivered.replica_id)
+        .bind(&undelivered.worker_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn record_managed_consensus_observation(
         &self,
@@ -2880,7 +3025,7 @@ impl TaskRepository {
             anyhow::bail!("managed consensus observation belongs to a stale task attempt");
         }
         let expected_runtime = task_runtime.as_deref().unwrap_or_default();
-        if expected_runtime == "hcode" {
+        if hivemind_models::is_usage_settled(Some(expected_runtime)) {
             if result.runtime != expected_runtime {
                 anyhow::bail!("managed consensus result runtime does not match the task");
             }
@@ -3086,10 +3231,13 @@ impl TaskRepository {
         Ok(ManagedConsensusObservationOutcome::Recorded)
     }
 
+    /// Records that `worker_id` is about to receive the replica. Call it with an open connection
+    /// and before the request is sent: a replica still `assigned` was then never sent to anyone.
     pub(crate) async fn mark_managed_consensus_replica_running(
         &self,
         attempt_id: Uuid,
         replica_id: &str,
+        worker_id: &str,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let current: Option<(String, Option<Uuid>)> = sqlx::query_as(
@@ -3137,11 +3285,12 @@ impl TaskRepository {
         let updated = sqlx::query(
             "UPDATE managed_consensus_replicas
              SET state = 'running'
-             WHERE attempt_id = $1 AND replica_id = $2
+             WHERE attempt_id = $1 AND replica_id = $2 AND worker_id = $3
                AND state IN ('assigned', 'running')",
         )
         .bind(attempt_id)
         .bind(replica_id)
+        .bind(worker_id)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -3225,8 +3374,7 @@ impl TaskRepository {
             tx.commit().await?;
             return Ok(None);
         };
-        let managed_v1_retry_disabled = task_runtime.as_deref().map(str::trim)
-            == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION);
+        let managed_v1_retry_disabled = hivemind_models::is_usage_settled(task_runtime.as_deref());
         let effective_retry_limit = if managed_v1_retry_disabled {
             0
         } else {
@@ -3713,10 +3861,8 @@ impl TaskRepository {
                 "managed v1 consensus settlement replay does not match the terminal task"
             );
         }
-        if task.runtime.as_deref().map(str::trim)
-            != Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION)
-        {
-            anyhow::bail!("managed v1 settlement requires a hcode task");
+        if !hivemind_models::is_usage_settled(task.runtime.as_deref()) {
+            anyhow::bail!("managed v1 settlement requires a task settled by usage");
         }
         let attempt = sqlx::query_as::<_, ManagedConsensusAttempt>(
             "SELECT id, task_id, execution_id, round_id, request_digest,
@@ -3783,8 +3929,7 @@ impl TaskRepository {
                 .as_bytes(),
         );
         if certificate.binding.idempotency_key != expected_idempotency_key
-            || certificate.binding.runtime
-                != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+            || Some(certificate.binding.runtime.as_str()) != task.runtime.as_deref().map(str::trim)
             || certificate.binding.backend_id
                 != managed_consensus_backend_id(
                     task.runtime.as_deref(),
@@ -3944,7 +4089,7 @@ impl TaskRepository {
                     || replica.output_bytes != i64::try_from(result.output_bytes).ok()
                     || replica.result_digest.as_deref() != Some(result_digest.as_str())
                     || result.result_digest != output_digest
-                    || result.runtime != general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION
+                    || result.runtime != certificate.binding.runtime
                     || result.backend_id != certificate.binding.backend_id
                     || result.semantics_manifest_sha256 != certificate.binding.semantics_digest
                     || result.source_sha256 != certificate.binding.source_digest
@@ -4379,7 +4524,7 @@ impl TaskRepository {
                 "managed consensus certificate protocol, digest, or output binding is invalid"
             );
         }
-        if certificate.binding.runtime == general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION {
+        if hivemind_models::is_usage_settled(Some(&certificate.binding.runtime)) {
             if !stops_confirmed {
                 anyhow::bail!("managed v1 cannot settle before all Worker stops are confirmed");
             }
@@ -4975,6 +5120,24 @@ impl TaskRepository {
                 );
             }
         }
+        if runtime == Some(hivemind_wasm_runtime::RUNTIME) {
+            let source = task.task_source.as_deref().unwrap_or_default();
+            hivemind_wasm_runtime::decode_module(source)?;
+            let input = task.torrent_source.as_deref().unwrap_or_default();
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                anyhow::bail!("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if task.max_cpt <= 0
+                || task.general_compute_manifest_json.is_some()
+                || task.managed_gpu_manifest_json.is_some()
+                || task.managed_dsl_backend_id.is_some()
+                || task.managed_dsl_semantics_manifest_sha256.is_some()
+            {
+                anyhow::bail!("wasm-wasi-v1 needs a budget and takes no manifest");
+            }
+        }
         if runtime == Some(general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION) {
             let source = task
                 .task_source
@@ -5080,7 +5243,10 @@ impl TaskRepository {
             let reserved: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT
                  FROM general_compute_artifacts a JOIN tasks t ON t.task_id = a.task_id
-                 WHERE t.owner = $1 AND (a.expires_at IS NULL OR a.expires_at > NOW())",
+                 WHERE t.owner = $1 AND (a.expires_at IS NULL OR a.expires_at > NOW())
+                   AND (t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                        OR EXISTS (SELECT 1 FROM general_compute_artifact_chunks c
+                                   WHERE c.task_id = a.task_id AND c.artifact_id = a.artifact_id))",
             )
             .bind(&task.owner)
             .fetch_one(&mut *tx)
@@ -5266,6 +5432,7 @@ impl TaskRepository {
         else {
             return Ok(true);
         };
+        let peer_served = self.hcode_task_uses_p2p(&task.task_id).await?;
         for artifact in inputs.artifacts {
             if !self
                 .general_compute_artifact_coordinates_match(
@@ -5282,12 +5449,131 @@ impl TaskRepository {
             if !self
                 .general_compute_artifact_state(&task.task_id, &artifact.artifact_id)
                 .await?
-                .is_some_and(|state| state.complete && state.availability_status == "available")
+                .is_some_and(|state| {
+                    // Nodepool never receives a peer-served file, so its live sources stand in
+                    // for the upload. They are checked below.
+                    (peer_served && state.availability_status != "expired")
+                        || (state.complete && state.availability_status == "available")
+                })
             {
                 return Ok(false);
             }
         }
-        Ok(true)
+        self.hcode_p2p_sources_live(&task.task_id).await
+    }
+
+    /// True when every p2p artifact of the task has a live, probed source.
+    /// Central-mode artifacts impose no source requirement.
+    pub async fn hcode_p2p_sources_live(&self, task_id: &str) -> Result<bool> {
+        let available = crate::hcode_probes::available_sources_sql();
+        let sql = format!(
+            "SELECT NOT EXISTS (
+                SELECT 1 FROM general_compute_artifacts a
+                WHERE a.task_id = $1 AND a.transport_mode = 'p2p'
+                  AND NOT EXISTS (SELECT 1 FROM ({available}) live WHERE live.artifact_row_id = a.id)
+            )"
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(task_id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// The tensors a task kept, as certified by its consensus quorum.
+    ///
+    /// Claims are part of every replica's result digest, so replicas that
+    /// disagree on them never share a quorum. This reads the certificate's
+    /// participants and returns their common claims. If persisted evidence
+    /// ever disagrees it is an error rather than a guess. A task with no
+    /// certificate has no output artifacts.
+    pub async fn task_output_artifacts(&self, task_id: &str) -> Result<Vec<TaskOutputArtifact>> {
+        let certificate: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT attempt_id, participant_replica_ids
+             FROM managed_consensus_certificates WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((attempt_id, replica_ids)) = certificate else {
+            return Ok(Vec::new());
+        };
+        let replica_ids: Vec<String> = serde_json::from_value(replica_ids)?;
+        let mut agreed: Option<Vec<hivemind_proto::OutputArtifactClaim>> = None;
+        let mut holders = Vec::new();
+        for replica_id in &replica_ids {
+            let row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT worker_id, result_json FROM managed_consensus_replicas
+                 WHERE attempt_id = $1 AND replica_id = $2
+                   AND state = 'reported' AND success IS TRUE",
+            )
+            .bind(attempt_id)
+            .bind(replica_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((worker_id, Some(result_json))) = row else {
+                anyhow::bail!("certified replica {replica_id} has no reported result");
+            };
+            let result = hivemind_proto::ManagedConsensusResult::decode(result_json.as_slice())?;
+            hivemind_proto::validate_output_artifact_claims(&result.output_artifacts)
+                .map_err(anyhow::Error::msg)?;
+            match &agreed {
+                None => agreed = Some(result.output_artifacts),
+                Some(first) if *first == result.output_artifacts => {}
+                Some(_) => anyhow::bail!("certified replicas disagree on output artifacts"),
+            }
+            holders.push(worker_id);
+        }
+        holders.sort();
+        Ok(agreed
+            .unwrap_or_default()
+            .into_iter()
+            .map(|claim| TaskOutputArtifact {
+                name: claim.name,
+                sha256: claim.sha256,
+                size_bytes: claim.size_bytes,
+                shard_sha256: claim.shard_sha256,
+                holder_worker_ids: holders.clone(),
+            })
+            .collect())
+    }
+
+    /// The key and salt the task's owner asked its outputs to be sealed with.
+    pub async fn task_output_key(&self, task_id: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(sqlx::query_as(
+            "SELECT k.recipient_key, k.salt FROM task_output_keys k
+             JOIN tasks t ON t.task_id = k.task_id AND t.owner = k.owner
+             WHERE k.task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// True when any tensor artifact of the task is served by peers only.
+    pub async fn hcode_task_uses_p2p(&self, task_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM general_compute_artifacts
+                            WHERE task_id = $1 AND transport_mode = 'p2p')",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Marks the task's artifacts as p2p-only. Allowed only before dispatch, so a
+    /// running task never changes where its bytes come from.
+    pub async fn set_hcode_artifact_transport(&self, task_id: &str, p2p: bool) -> Result<u64> {
+        let mode = if p2p { "p2p" } else { "central" };
+        Ok(sqlx::query(
+            "UPDATE general_compute_artifacts a SET transport_mode = $2, updated_at = NOW()
+             FROM tasks t WHERE t.task_id = a.task_id AND a.task_id = $1
+               AND t.runtime = 'hcode' AND t.status IN ('PENDING', 'QUEUED')",
+        )
+        .bind(task_id)
+        .bind(mode)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     /// Read only a persisted chunk for a live, authenticated replica. Callers
@@ -5841,6 +6127,19 @@ impl TaskRepository {
         .bind(artifact_id)
         .execute(&mut *tx)
         .await?;
+        // An owner whose machine Workers cannot reach may upload every file instead. The task
+        // then stops waiting for a peer source.
+        sqlx::query(
+            "UPDATE general_compute_artifacts a SET transport_mode = 'central', updated_at = NOW()
+             FROM tasks t
+             WHERE t.task_id = a.task_id AND a.task_id = $1 AND a.transport_mode = 'p2p'
+               AND t.status IN ('PENDING', 'QUEUED')
+               AND NOT EXISTS (SELECT 1 FROM general_compute_artifacts other
+                               WHERE other.task_id = a.task_id AND NOT other.complete)",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6006,6 +6305,132 @@ impl TaskRepository {
                 ))
             })
             .collect()
+    }
+
+    /// Deletes staged input bytes that are no longer needed: when they expire, or once their task has ended.
+    /// Nodepool holds these only until delivery. Inputs of an `hcode` task stay ten minutes more, for replicas
+    /// that are still stopping, and while a spot check of the task is due.
+    ///
+    /// A general-compute manifest can carry files inline, so those leave it at the same time. That waits ten
+    /// minutes after the task ended, because a Worker repeating its last result is matched by the manifest.
+    pub async fn purge_staged_inputs(&self) -> Result<u64> {
+        let mut removed = self.strip_inline_manifests().await? + self.strip_programs().await?;
+        for table in [
+            "general_compute_artifact_chunks",
+            "general_compute_artifact_sources",
+        ] {
+            removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} c USING tasks t
+                 WHERE t.task_id = c.task_id
+                   AND (EXISTS (SELECT 1 FROM general_compute_artifacts a
+                                WHERE a.task_id = c.task_id AND a.artifact_id = c.artifact_id
+                                  AND a.expires_at <= NOW())
+                        OR (t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                            AND (t.runtime IS DISTINCT FROM 'hcode'
+                                 OR (COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+                                     AND NOT EXISTS (SELECT 1 FROM managed_consensus_attempts m
+                                                     WHERE m.task_id = t.task_id AND m.completed_at IS NULL)
+                                     AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s
+                                                     WHERE s.task_id = t.task_id AND s.sampled
+                                                       AND s.verdict IS NULL)))))"
+            )))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        }
+        Ok(removed)
+    }
+
+    /// Removes inline files from the manifests of ended tasks.
+    ///
+    /// The digests, sizes and the original request digest stay, so the record still names what ran. The manifest
+    /// no longer matches that request digest, so it can never be run again.
+    async fn strip_inline_manifests(&self) -> Result<u64> {
+        let mut removed = 0;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let task: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT t.task_id, t.general_compute_manifest_json FROM tasks t
+                 WHERE t.general_compute_manifest_json IS NOT NULL AND NOT t.manifest_stripped
+                   AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                   AND COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+                 LIMIT 1 FOR UPDATE OF t SKIP LOCKED",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((task_id, manifest)) = task else {
+                return Ok(removed);
+            };
+            // A manifest that cannot be read cannot be trusted to hold no files, so it is dropped whole.
+            let stripped = manifest
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<GeneralComputeRequest>(bytes).ok())
+                .map(|mut request| {
+                    request.source_artifact.inline_bytes = None;
+                    for artifact in &mut request.input_artifacts {
+                        artifact.inline_bytes = None;
+                    }
+                    serde_json::to_vec(&request)
+                })
+                .transpose()?;
+            // A pipeline recognises its task by the digest of the stored manifest.
+            sqlx::query(
+                "UPDATE job_items SET node_manifest_sha256 = encode(sha256($2), 'hex')
+                 WHERE task_id = $1 AND node_manifest_sha256 = encode(sha256($3), 'hex')",
+            )
+            .bind(&task_id)
+            .bind(&stripped)
+            .bind(&manifest)
+            .execute(&mut *tx)
+            .await?;
+            removed += sqlx::query(
+                "UPDATE tasks SET general_compute_manifest_json = $2, manifest_stripped = TRUE
+                 WHERE task_id = $1",
+            )
+            .bind(&task_id)
+            .bind(&stripped)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+        }
+    }
+
+    /// Replaces the compiled programs of ended tasks by their digests. The program is a file, unlike the source of an
+    /// `hcode` task, and nothing runs it again once its replicas have stopped and its spot check is over.
+    async fn strip_programs(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let digest = "'sha256:' || encode(sha256(convert_to(PROGRAM, 'UTF8')), 'hex')";
+        let tasks = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "UPDATE tasks t SET task_source = {}
+             WHERE t.runtime = 'wasm-wasi-v1' AND t.task_source NOT LIKE 'sha256:%'
+               AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+               AND COALESCE(t.completed_at, t.last_update) <= NOW() - INTERVAL '10 minutes'
+               AND NOT EXISTS (SELECT 1 FROM managed_consensus_attempts a
+                               WHERE a.task_id = t.task_id AND a.completed_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM managed_spot_checks s
+                               WHERE s.task_id = t.task_id AND s.sampled AND s.verdict IS NULL
+                                 AND s.created_at > NOW() - INTERVAL '7 days')
+             RETURNING t.task_id",
+            digest.replace("PROGRAM", "t.task_source")
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        // A pipeline recognises its task by the program, so both change together. A step that never ran has no task.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE job_items i SET node_source = {}
+             WHERE i.node_runtime = 'wasm-wasi-v1' AND i.node_source NOT LIKE 'sha256:%'
+               AND (i.task_id = ANY($1)
+                    OR (NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = i.task_id)
+                        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = i.job_id
+                                    AND j.state NOT IN ('running', 'cancelling'))))",
+            digest.replace("PROGRAM", "i.node_source")
+        )))
+        .bind(&tasks)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(tasks.len() as u64)
     }
 
     pub async fn find_by_task_id(&self, task_id: &str) -> Result<Option<Task>> {
@@ -6259,22 +6684,30 @@ impl TaskRepository {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query_as::<_, Task>(
+        // A p2p artifact needs a live, probed source on top of the usual checks;
+        // when none is live the task waits instead of reading Nodepool bytes.
+        let available = crate::hcode_probes::available_sources_sql();
+        let sql = format!(
             "SELECT * FROM tasks
              WHERE status IN ('PENDING', 'QUEUED')
                AND NOT EXISTS (
                    SELECT 1 FROM general_compute_artifacts a
                    WHERE a.task_id = tasks.task_id AND tasks.runtime = 'hcode'
-                     AND (NOT a.complete OR a.availability_status <> 'available' OR a.expires_at <= NOW())
+                     AND (a.expires_at <= NOW()
+                          OR (a.transport_mode = 'central'
+                              AND (NOT a.complete OR a.availability_status <> 'available'))
+                          OR (a.transport_mode = 'p2p' AND NOT EXISTS (
+                              SELECT 1 FROM ({available}) live WHERE live.artifact_row_id = a.id)))
                )
                AND retry_count >= 0
                AND max_retries >= 0
                AND retry_count <= max_retries
-             ORDER BY priority DESC, created_at ASC LIMIT 100",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(Into::into)
+             ORDER BY priority DESC, created_at ASC LIMIT 100"
+        );
+        sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn update_status(
@@ -8232,7 +8665,7 @@ impl TaskRepository {
                 .await?;
         let managed_runtime = matches!(
             runtime.as_deref().map(str::trim),
-            Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+            Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         );
         let consensus_required: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -10729,6 +11162,76 @@ mod tests {
             schema.starts_with("hm_test_"),
             "task repository DB tests must use an isolated schema, got {schema}"
         );
+        fixture.cleanup().await.ok();
+    }
+
+    async fn plain_task(repo: &TaskRepository, status: &str) -> String {
+        let owner = format!("plain-owner-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 0)")
+            .bind(&owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let task_id = format!("plain-task-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO tasks (task_id, owner, status) VALUES ($1, $2, $3)")
+            .bind(&task_id)
+            .bind(&owner)
+            .bind(status)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        task_id
+    }
+
+    /// Cancelling and failing move only live tasks. A task that already ended keeps its
+    /// final state, and a repeated request is refused instead of rewriting history.
+    #[tokio::test]
+    async fn cancel_and_fail_move_only_live_tasks_to_a_final_state() {
+        let (pool, fixture) = match pool("cancel_and_fail_move_only_live_tasks").await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let repo = TaskRepository::new(pool);
+
+        for live in ["PENDING", "QUEUED", "ASSIGNED", "RUNNING"] {
+            let cancelled_id = plain_task(&repo, live).await;
+            let cancelled = repo.cancel(&cancelled_id).await.unwrap();
+            assert_eq!(cancelled.status, TaskStatus::Cancelled, "{live}");
+            assert!(cancelled.completed_at.is_some(), "{live}");
+            assert!(
+                repo.cancel(&cancelled_id).await.is_err(),
+                "cancelling twice, {live}"
+            );
+            assert!(
+                repo.fail(&cancelled_id, "late").await.is_err(),
+                "failing a cancelled task"
+            );
+
+            let failed_id = plain_task(&repo, live).await;
+            let failed = repo.fail(&failed_id, "worker lost").await.unwrap();
+            assert_eq!(failed.status, TaskStatus::Failed, "{live}");
+            assert_eq!(failed.status_message.as_deref(), Some("worker lost"));
+            assert!(failed.completed_at.is_some(), "{live}");
+            assert!(
+                repo.cancel(&failed_id).await.is_err(),
+                "cancelling a failed task"
+            );
+        }
+
+        for done in ["COMPLETED", "FAILED", "CANCELLED"] {
+            let id = plain_task(&repo, done).await;
+            assert!(repo.cancel(&id).await.is_err(), "cancel {done}");
+            assert!(repo.fail(&id, "again").await.is_err(), "fail {done}");
+            let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
+                .bind(&id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+            assert_eq!(status, done, "a finished task keeps its state");
+        }
+
+        assert!(repo.cancel("no-such-task").await.is_err());
+        assert!(repo.fail("no-such-task", "x").await.is_err());
         fixture.cleanup().await.ok();
     }
 
@@ -15259,11 +15762,19 @@ mod tests {
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             assert_eq!(
@@ -15515,9 +16026,13 @@ mod tests {
         let binding = crate::dispatcher::managed_consensus_binding(&task, &attempt);
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
-            repo.mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
-                .await
-                .unwrap();
+            repo.mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignment.replica_id,
+                &assignment.worker_id,
+            )
+            .await
+            .unwrap();
             repo.record_managed_consensus_observation(
                 &task.task_id,
                 attempt.id,
@@ -16031,7 +16546,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-valid-vote".to_vec();
@@ -16122,6 +16641,217 @@ mod tests {
             ("settled", 0, held_total)
         );
         assert_eq!(billing, "hcode-billing-v3-failed-no-charge");
+        fixture.cleanup().await.ok();
+    }
+
+    /// A completed v1 result carrying output claims, as a Worker would report it.
+    fn result_with_claims(
+        task: &Task,
+        output: &[u8],
+        claims: Vec<hivemind_proto::OutputArtifactClaim>,
+    ) -> hivemind_proto::ManagedConsensusResult {
+        hivemind_proto::ManagedConsensusResult {
+            protocol_version: 1,
+            status: "completed".into(),
+            output: output.to_vec(),
+            usage_units: 30,
+            executed_ops: 30,
+            output_bytes: output.len() as u64,
+            runtime: "hcode".into(),
+            backend_id: hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.into(),
+            semantics_manifest_sha256:
+                hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_SEMANTICS_DIGEST.into(),
+            source_sha256: hivemind_managed_consensus::digest_hex(
+                task.task_source.as_deref().unwrap().as_bytes(),
+            ),
+            input_sha256: hivemind_managed_consensus::digest_hex(
+                task.torrent_source.as_deref().unwrap().as_bytes(),
+            ),
+            result_digest: hivemind_managed_consensus::digest_hex(output),
+            output_artifacts: claims,
+            ..hivemind_proto::ManagedConsensusResult::default()
+        }
+    }
+
+    /// Output artifacts come from the certified quorum only. Both certified replicas report
+    /// the same claims, so both Workers are listed as holders. A task without a certificate
+    /// has none, and replicas that disagree are an error rather than a guess.
+    #[tokio::test]
+    async fn output_artifacts_are_read_from_the_certified_quorum() {
+        let (p, fixture) = match pool("task_repository_output_artifacts").await {
+            Some(parts) => parts,
+            None => return,
+        };
+        let repo = TaskRepository::new(p);
+        let (task, workers) = persisted_count_fixture(&repo, "output-artifacts").await;
+        assert!(
+            repo.task_output_artifacts(&task.task_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no certificate, no output artifacts"
+        );
+        let (attempt, assignments) = repo
+            .create_managed_consensus_attempt(&task, &workers, 3, 2, 120, "enforce")
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = |name: &str, hex: char| hivemind_proto::OutputArtifactClaim {
+            shard_sha256: vec![format!("sha256:{}", "e".repeat(64)); 5],
+            name: name.into(),
+            sha256: format!("sha256:{}", hex.to_string().repeat(64)),
+            size_bytes: 48,
+        };
+        let output = b"ok".to_vec();
+        let agreed = vec![claim("a", 'a'), claim("b", 'b')];
+        for (index, claims) in [(0, agreed.clone()), (1, agreed.clone())] {
+            let assignment = &assignments[index];
+            assert!(repo
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
+                .await
+                .unwrap());
+            let result = result_with_claims(&task, &output, claims);
+            repo.record_managed_consensus_observation(
+                &task.task_id,
+                attempt.id,
+                &attempt.round_id,
+                &assignment.replica_id,
+                &assignment.worker_id,
+                true,
+                &hivemind_proto::managed_consensus_result_digest(&result),
+                output.len() as i64,
+                &result.encode_to_vec(),
+                30,
+                30,
+            )
+            .await
+            .unwrap();
+        }
+        let participants = [&assignments[0], &assignments[1]];
+        sqlx::query(
+            "INSERT INTO managed_consensus_certificates
+                (task_id, attempt_id, execution_id, round_id, protocol_version,
+                 request_digest, result_digest, output_bytes, quorum, matching_votes,
+                 participant_worker_ids, participant_replica_ids, certificate_digest)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, 2, 2, 2, $7, $8, $9)",
+        )
+        .bind(&task.task_id)
+        .bind(attempt.id)
+        .bind(&attempt.execution_id)
+        .bind(&attempt.round_id)
+        .bind(&attempt.request_digest)
+        .bind(format!("sha256:{}", "c".repeat(64)))
+        .bind(serde_json::json!(participants
+            .iter()
+            .map(|a| &a.worker_id)
+            .collect::<Vec<_>>()))
+        .bind(serde_json::json!(participants
+            .iter()
+            .map(|a| &a.replica_id)
+            .collect::<Vec<_>>()))
+        .bind(format!("sha256:{}", "d".repeat(64)))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        let artifacts = repo.task_output_artifacts(&task.task_id).await.unwrap();
+        let mut expected_holders = vec![
+            assignments[0].worker_id.clone(),
+            assignments[1].worker_id.clone(),
+        ];
+        expected_holders.sort();
+        assert_eq!(
+            artifacts
+                .iter()
+                .map(|a| (a.name.as_str(), a.size_bytes))
+                .collect::<Vec<_>>(),
+            [("a", 48), ("b", 48)]
+        );
+        assert!(artifacts
+            .iter()
+            .all(|a| a.holder_worker_ids == expected_holders));
+
+        // A task that asked for storage is placed once from its certificate.
+        sqlx::query("UPDATE users SET balance = 1000 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        for n in 0..5 {
+            sqlx::query(
+                "INSERT INTO worker_nodes (worker_id, username, ip, storage_available_gb, registered_at)
+                 VALUES ($1, 'provider', '127.0.0.1', 10, NOW() - INTERVAL '2 days')",
+            )
+            .bind(format!("keeper-{n}-{}", task.task_id))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+        let storage = crate::output_storage::OutputStorage::new(repo.pool.clone(), 40);
+        assert_eq!(
+            storage.place_certified(&repo).await.unwrap(),
+            0,
+            "no key, nothing stored"
+        );
+        storage
+            .set_task_key(&task.task_id, &task.owner, &[1; 32], &[2; 32], 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.task_output_key(&task.task_id).await.unwrap(),
+            Some((vec![1; 32], vec![2; 32]))
+        );
+        // Without money the reason is kept for the owner, and a later pass succeeds.
+        sqlx::query("UPDATE users SET balance = 0 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0);
+        let why = storage
+            .why_missing(&task.owner, &task.task_id, "a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("insufficient balance"), "{why}");
+        sqlx::query("UPDATE users SET balance = 1000 WHERE username = $1")
+            .bind(&task.owner)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 2);
+        assert_eq!(storage.place_certified(&repo).await.unwrap(), 0);
+        let stored = storage
+            .locate(&task.owner, &task.task_id, "a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.shards.len(), 5);
+        // Two outputs under 1 MiB for seven days at 40.
+        let balance: i64 = sqlx::query_scalar("SELECT balance FROM users WHERE username = $1")
+            .bind(&task.owner)
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+        assert_eq!(balance, 1000 - 2 * 280);
+
+        // Persisted evidence that disagrees must surface as an error.
+        let other = result_with_claims(&task, &output, vec![claim("a", 'f')]);
+        sqlx::query(
+            "UPDATE managed_consensus_replicas SET result_json = $1
+             WHERE attempt_id = $2 AND replica_id = $3",
+        )
+        .bind(other.encode_to_vec())
+        .bind(attempt.id)
+        .bind(&assignments[1].replica_id)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert!(repo.task_output_artifacts(&task.task_id).await.is_err());
         fixture.cleanup().await.ok();
     }
 
@@ -16337,7 +17067,11 @@ mod tests {
             100
         );
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-vote".to_vec();
@@ -16584,7 +17318,11 @@ mod tests {
         let mut observations = Vec::new();
         for assignment in assignments.iter().take(2) {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             repo.record_managed_consensus_observation(
@@ -16631,7 +17369,11 @@ mod tests {
         let nonparticipant_digest =
             hivemind_proto::managed_consensus_result_digest(&nonparticipant_result);
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &nonparticipant.replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &nonparticipant.replica_id,
+                &nonparticipant.worker_id
+            )
             .await
             .unwrap());
         repo.record_managed_consensus_observation(
@@ -16855,7 +17597,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(repo
-            .mark_managed_consensus_replica_running(attempt.id, &assignments[0].replica_id)
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &assignments[0].replica_id,
+                &assignments[0].worker_id
+            )
             .await
             .unwrap());
         let output = b"one-valid-vote".to_vec();
@@ -17487,7 +18233,11 @@ mod tests {
             let mut observations = Vec::new();
             for assignment in assignments.iter().take(2) {
                 assert!(repo
-                    .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                    .mark_managed_consensus_replica_running(
+                        attempt.id,
+                        &assignment.replica_id,
+                        &assignment.worker_id
+                    )
                     .await
                     .unwrap());
                 repo.record_managed_consensus_observation(
@@ -18250,6 +19000,222 @@ mod tests {
             .await
             .unwrap();
         (task_id, request)
+    }
+
+    #[tokio::test]
+    async fn an_ended_task_keeps_its_manifest_but_not_the_files_in_it() {
+        let Some((p, fixture)) = pool("manifest_strip").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        let (task_id, request) =
+            create_assigned_general_compute_task(&repo, "strip", "strip-worker").await;
+        let stored = || async {
+            let task = repo.find_by_task_id(&task_id).await.unwrap().unwrap();
+            serde_json::from_slice::<GeneralComputeRequest>(
+                task.general_compute_manifest_json.as_deref().unwrap(),
+            )
+            .unwrap()
+        };
+        let end = |age: &'static str| {
+            let pool = repo.pool.clone();
+            let task_id = task_id.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() - $2::interval
+                     WHERE task_id = $1",
+                )
+                .bind(task_id)
+                .bind(age)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let digest = |request: &GeneralComputeRequest| {
+            general_compute_runtime::sha256_digest(&serde_json::to_vec(request).unwrap())
+                .trim_start_matches("sha256:")
+                .to_string()
+        };
+        sqlx::query(
+            "WITH j AS (INSERT INTO jobs (owner, name, source, state, item_count, per_item_max_cpt,
+                                          replica_count, job_max_cpt)
+                        VALUES ('o', 'n', '', 'completed', 1, 1, 3, 1) RETURNING id)
+             INSERT INTO job_items (job_id, item_index, task_id, input_json, state, node_manifest_sha256)
+             SELECT id, 0, $1, 'null', 'completed', $2 FROM j",
+        )
+        .bind(&task_id)
+        .bind(digest(&stored().await))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+
+        // A running task and one that just ended keep their files.
+        repo.purge_staged_inputs().await.unwrap();
+        end("1 minute").await;
+        repo.purge_staged_inputs().await.unwrap();
+        assert!(stored().await.source_artifact.inline_bytes.is_some());
+
+        end("11 minutes").await;
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 1);
+        let kept = stored().await;
+        assert!(kept.source_artifact.inline_bytes.is_none());
+        assert_eq!(kept.source_artifact.sha256, request.source_artifact.sha256);
+        assert_eq!(kept.request_digest, request.request_digest);
+        assert!(kept.validate().is_err(), "it can never be run again");
+        let node: String =
+            sqlx::query_scalar("SELECT node_manifest_sha256 FROM job_items WHERE task_id = $1")
+                .bind(&task_id)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            node,
+            digest(&kept),
+            "the pipeline still recognises its task"
+        );
+        let sources: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM general_compute_artifact_sources")
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(sources, 0);
+        assert_eq!(repo.purge_staged_inputs().await.unwrap(), 0);
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wasm_attempt_gives_each_worker_its_share_of_the_held_budget() {
+        let Some((p, fixture)) = pool("wasm_allowance").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        let mut workers = Vec::new();
+        for index in 0..4 {
+            let user = format!("wasm-user-{index}");
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, balance) VALUES ($1, 'hash', 1000)",
+            )
+            .bind(&user)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+            if index > 0 {
+                let id = format!("wasm-worker-{index}");
+                insert_worker(&repo.pool, &id, &user).await;
+                let mut worker = make_worker_node(&id, &format!("10.0.7.{index}"));
+                worker.username = user;
+                workers.push(worker);
+            }
+        }
+        let mut task = make_task("wasm-allowance", "wasm-user-0");
+        task.runtime = Some(hivemind_wasm_runtime::RUNTIME.into());
+        task.task_source = Some("AGFzbQEAAAA=".into());
+        task.torrent_source = Some("{}".into());
+        task.deterministic = true;
+        task.max_cpt = 330;
+        let task = repo.create(&task).await.unwrap();
+        let (attempt, _) = repo
+            .create_managed_consensus_attempt(&task, &workers, 3, 2, 120, "enforce")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            repo.managed_v1_replica_allowance_for_attempt(attempt.id)
+                .await
+                .unwrap(),
+            100
+        );
+        fixture.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_wasm_task_keeps_the_digest_of_its_program_only() {
+        const PROGRAM: &str = "AGFzbQEAAAA=";
+        let Some((p, fixture)) = pool("wasm_strip").await else {
+            return;
+        };
+        let repo = TaskRepository { pool: p };
+        sqlx::query("INSERT INTO users (username, password_hash, balance) VALUES ('wasm-owner', 'hash', 1000)")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        let task = |id: &str, source: &str| {
+            let mut task = make_task(id, "wasm-owner");
+            task.runtime = Some(hivemind_wasm_runtime::RUNTIME.into());
+            task.task_source = Some(source.into());
+            task.torrent_source = Some("[1]".into());
+            task.max_cpt = 100;
+            task
+        };
+        assert!(repo.create(&task("text", "return 1;")).await.is_err());
+        let mut bad_input = task("input", PROGRAM);
+        bad_input.torrent_source = Some("not json".into());
+        assert!(repo.create(&bad_input).await.is_err());
+        for id in ["ended", "running", "sampled"] {
+            repo.create(&task(id, PROGRAM)).await.unwrap();
+        }
+        // The step after it never ran, so it has a program and no task.
+        sqlx::query(
+            "WITH j AS (INSERT INTO jobs (owner, name, source, state, item_count, per_item_max_cpt,
+                                          replica_count, job_max_cpt)
+                        VALUES ('wasm-owner', 'n', '', 'failed', 2, 1, 3, 2) RETURNING id)
+             INSERT INTO job_items (job_id, item_index, task_id, input_json, state, node_runtime, node_source)
+             SELECT id, item, task, 'null', 'failed', 'wasm-wasi-v1', $1
+             FROM j, (VALUES (0, 'ended'), (1, 'never-made')) AS items (item, task)",
+        )
+        .bind(PROGRAM)
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO managed_spot_checks (task_id, sampled) VALUES ('sampled', TRUE)")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() - INTERVAL '11 minutes'
+             WHERE task_id <> 'running'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        let source = |id: &'static str| {
+            let repo = &repo;
+            async move {
+                let task = repo.find_by_task_id(id).await.unwrap().unwrap();
+                task.task_source.unwrap()
+            }
+        };
+
+        let digest = format!(
+            "sha256:{}",
+            hivemind_managed_consensus::digest_hex(PROGRAM.as_bytes())
+                .trim_start_matches("sha256:")
+        );
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(source("ended").await, digest);
+        assert_eq!(source("running").await, PROGRAM);
+        assert_eq!(source("sampled").await, PROGRAM, "its check still needs it");
+        let steps: Vec<String> =
+            sqlx::query_scalar("SELECT node_source FROM job_items ORDER BY item_index")
+                .fetch_all(&repo.pool)
+                .await
+                .unwrap();
+        assert_eq!(steps, [digest.clone(), digest.clone()]);
+
+        sqlx::query("UPDATE managed_spot_checks SET verdict = 'verified', checked_at = NOW()")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(source("sampled").await, digest);
+        repo.purge_staged_inputs().await.unwrap();
+        assert_eq!(
+            source("ended").await,
+            digest,
+            "a digest is not hashed again"
+        );
+        fixture.cleanup().await.unwrap();
     }
 
     fn inline_general_compute_request(unique: &str, bytes: &[u8]) -> GeneralComputeRequest {

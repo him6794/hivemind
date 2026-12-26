@@ -1,7 +1,9 @@
 pub mod dispatcher;
 pub mod hcode_probes;
 pub mod hcode_read_leases;
+pub mod output_storage;
 pub mod scheduler;
+pub mod spot_checks;
 pub mod task_repository;
 
 use anyhow::Result;
@@ -48,6 +50,11 @@ impl TaskScheduler {
         self.repo.create(task).await
     }
 
+    /// Marks the task's tensor artifacts p2p-only; see `TaskRepository`.
+    pub async fn set_hcode_artifact_transport(&self, task_id: &str, p2p: bool) -> Result<u64> {
+        self.repo.set_hcode_artifact_transport(task_id, p2p).await
+    }
+
     pub async fn get_task(&self, task_id: &str) -> Result<Option<Task>> {
         self.repo.find_by_task_id(task_id).await
     }
@@ -80,6 +87,13 @@ impl TaskScheduler {
         task_id: &str,
     ) -> Result<Option<task_repository::ManagedConsensusAttempt>> {
         self.repo.managed_consensus_attempt_for_task(task_id).await
+    }
+
+    pub async fn task_output_artifacts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<task_repository::TaskOutputArtifact>> {
+        self.repo.task_output_artifacts(task_id).await
     }
 
     pub async fn managed_consensus_policy(

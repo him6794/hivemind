@@ -2,8 +2,7 @@ use general_compute_runtime::production::ManagedDslBackendRegistration;
 use general_compute_runtime::{
     managed_gpu::{ManagedGpuRequest, MANAGED_GPU_RUNTIME_VERSION},
     CapabilityMatrix, GeneralComputeRequest, TrustedWorkerCapabilityRegistration,
-    GENERAL_COMPUTE_RUNTIME_VERSION, MANAGED_DSL_RUNTIME_VERSION, MANAGED_DSL_V1_RUNTIME_VERSION,
-    MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
+    GENERAL_COMPUTE_RUNTIME_VERSION, MANAGED_DSL_RUNTIME_VERSION,
 };
 
 use hivemind_models::{
@@ -80,12 +79,14 @@ pub fn worker_supports_managed_dsl_request(
                     requested_backend_id.is_none_or(str::is_empty)
                         && requested_semantics_manifest_sha256.is_none_or(str::is_empty)
                 }
-                "hcode" => {
+                "hcode" | hivemind_wasm_runtime::RUNTIME => {
                     requested_backend_id.is_none_or(str::is_empty)
                         && requested_semantics_manifest_sha256.is_none_or(str::is_empty)
-                        && capability.backend_id == MANAGED_DSL_V1_RUNTIME_VERSION
-                        && capability.semantics_manifest_sha256
-                            == MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256
+                        && hivemind_models::usage_settled_identity(Some(runtime))
+                            == Some((
+                                capability.backend_id.as_str(),
+                                capability.semantics_manifest_sha256.as_str(),
+                            ))
                 }
                 "production_sandboxed_dsl" => {
                     requested_backend_id.is_some_and(|backend_id| {
@@ -225,13 +226,15 @@ fn accepts_task(w: &WorkerNode, task: &Task, allow_busy: bool) -> bool {
     };
 
     let general_compute_compatible = match task.runtime.as_deref().map(str::trim) {
-        Some("hcode") | Some("production_sandboxed_dsl") => worker_supports_managed_dsl_request(
-            managed_dsl_snapshot_for_worker(w),
-            task.runtime.as_deref().unwrap_or_default(),
-            task.managed_dsl_backend_id.as_deref(),
-            task.managed_dsl_semantics_manifest_sha256.as_deref(),
-            task.max_cpt,
-        ),
+        Some("hcode" | "production_sandboxed_dsl" | hivemind_wasm_runtime::RUNTIME) => {
+            worker_supports_managed_dsl_request(
+                managed_dsl_snapshot_for_worker(w),
+                task.runtime.as_deref().unwrap_or_default(),
+                task.managed_dsl_backend_id.as_deref(),
+                task.managed_dsl_semantics_manifest_sha256.as_deref(),
+                task.max_cpt,
+            )
+        }
         Some(GENERAL_COMPUTE_RUNTIME_VERSION) => task
             .general_compute_manifest_json
             .as_deref()

@@ -117,9 +117,9 @@ New-Item -ItemType Directory -Force -Path $packagedUi | Out-Null
 Copy-Item -Path (Join-Path $masterUiDist "*") -Destination $packagedUi -Recurse -Force
 
 $readme = @'
-# Hivemind Windows Master WebView Test Bundle
+# Hivemind Windows Master
 
-This is a local x64 MSVC test bundle, not a signed production release. It contains the Master binary, its isolated WebView helper, and the Master UI.
+This is the x64 MSVC build of Hivemind Master. It is not code-signed yet, so Windows SmartScreen may show a warning. The package contains the Master binary, its isolated WebView helper, and the Master UI.
 
 1. Start `hivemind-master.exe` and sign in to the Master UI with your Hivemind account.
 2. On the first authenticated login, Master automatically requests one-time VPN enrollment from the configured Website API, joins the overlay, and waits for Nodepool readiness before enabling task operations.
@@ -140,4 +140,4 @@ Get-ChildItem -LiteralPath $out -File -Recurse | Sort-Object FullName | ForEach-
     $checksumLines += "$hash *$relativePath"
 }
 $checksumLines | Set-Content -LiteralPath (Join-Path $out "SHA256SUMS") -Encoding ASCII
-Write-Host "Windows Master WebView test bundle written to $out"
+Write-Host "Windows Master package written to $out"

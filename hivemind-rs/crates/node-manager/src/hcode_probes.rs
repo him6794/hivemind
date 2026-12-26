@@ -129,7 +129,7 @@ impl GrpcHcodeArtifactProbeService {
             vpn,
             signer,
             verifier,
-            concurrent: Semaphore::new(8),
+            concurrent: Semaphore::new(64),
             #[cfg(test)]
             peer_url: None,
         })
@@ -192,7 +192,7 @@ impl HcodeArtifactProbeService for GrpcHcodeArtifactProbeService {
             .vpn
             .authenticate_vpn_owner(&request.token)
             .await
-            .map_err(|_| Status::unauthenticated("active account authorization required"))?;
+            .map_err(crate::public_errors::session_status)?;
         let _permit = self
             .concurrent
             .try_acquire()

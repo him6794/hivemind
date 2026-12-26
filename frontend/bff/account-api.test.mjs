@@ -86,9 +86,13 @@ test('the account allowlist lists every route under /api/ and nothing else', () 
       '/api/reset-password',
       '/api/forgot-username',
       '/api/check-email',
+      '/api/worker-approve',
+      '/api/worker-exchange',
+      '/api/master-approve',
+      '/api/master-exchange',
     ])
   );
-  assert.equal(ACCOUNT_API_PATHS.length, 14);
+  assert.equal(ACCOUNT_API_PATHS.length, 18);
   assert.ok(Object.isFrozen(ACCOUNT_API_PATHS));
 });
 
@@ -214,6 +218,29 @@ test('register verifies the captcha, then forwards username, password and trimme
       request: { username: 'alice', password: 'correct horse', email: 'Alice@Example.com' },
     },
   ]);
+});
+
+test('registration says what happened to the verification email', async () => {
+  const cases = [
+    ['Account created. Check your email to verify it.', 'Registration successful. Check your email to verify the account.', 'sent'],
+    [
+      'Account created, but email verification is turned off on this server. Contact the operator to receive the welcome credit.',
+      'Account created. Email verification is turned off on this server, so the account cannot transfer CPT until the operator verifies it.',
+      'off',
+    ],
+    [
+      'Account created, but the verification email could not be sent. Sign in and use Resend verification.',
+      'Account created, but the verification email could not be sent. Sign in and use Resend verification.',
+      'failed',
+    ],
+  ];
+  for (const [serviceMessage, expected, verificationMail] of cases) {
+    const { api } = makeApi({ replies: { RegisterUser: { success: true, status_message: serviceMessage } } });
+    const result = await send(api, jsonRequest('/api/register', VALID_REGISTRATION));
+    assert.equal(result.status, 201);
+    assert.equal(result.body.message, expected);
+    assert.equal(result.body.verificationMail, verificationMail);
+  }
 });
 
 test('a failed captcha stops registration before Nodepool is called', async () => {

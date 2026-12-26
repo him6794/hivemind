@@ -245,12 +245,12 @@ Windows package 提供登入、註冊與本機 closed-DSL 啟動流程。
 Rust Website API HTTPS origin。該 API 必須提供：
 
 ```text
-POST /api/login
 POST /api/vpn/config
 ```
 
 其中 `/api/vpn/config` 必須是受保護的 authenticated route；不能假設官方 Next BFF
-本身就是 VPN-config service。
+本身就是 VPN-config service。Master／Worker 的密碼登入只由 Nodepool 驗證，密碼不會送到官網；
+VPN 由官網授權取得的 JWT 來 enroll。
 
 本機 UI 或 launcher 會將使用者的 bearer JWT 傳給 Website API。一次性的
 Headscale key 只在 process memory 中使用。以下資料不得回傳到 browser

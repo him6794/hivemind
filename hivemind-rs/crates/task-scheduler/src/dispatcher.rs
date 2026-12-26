@@ -5,9 +5,6 @@ use general_compute_runtime::managed_gpu::{
     ManagedGpuCapability, ManagedGpuRequest, ManagedGpuResult, ManagedGpuStatus,
     MANAGED_GPU_RUNTIME_VERSION,
 };
-use general_compute_runtime::{
-    MANAGED_DSL_V1_RUNTIME_VERSION, MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
-};
 use hivemind_auth::worker_execution::{WorkerExecutionIdentity, WorkerExecutionSigner};
 use hivemind_client_core::{SessionError, SessionTask, SharedSessionRegistry};
 use hivemind_config::{ManagedConsensusConfig, ManagedConsensusRolloutMode};
@@ -16,6 +13,7 @@ use hivemind_managed_consensus::{
     digest_hex, evaluate_quorum, ConsensusBinding, ConsensusObservation, QuorumPolicy,
     CONSENSUS_PROTOCOL_VERSION,
 };
+use hivemind_models::worker_address::WorkerAddressPolicy;
 use hivemind_models::{Claims, Task, TaskStatus, WorkerNode};
 use hivemind_proto::{
     general_compute_chunk_service_client::GeneralComputeChunkServiceClient,
@@ -107,6 +105,7 @@ pub struct Dispatcher {
     managed_consensus_max_result_bytes: usize,
     managed_consensus_owner_rule: scheduler::OwnerRule,
     session_registry: Option<SharedSessionRegistry>,
+    worker_address_policy: WorkerAddressPolicy,
 }
 
 struct WorkerExecutionOptions {
@@ -147,6 +146,25 @@ fn classify_managed_task_dispatch(
     ManagedTaskDispatchMode::AwaitingPolicy
 }
 
+/// The workers whose registered address the policy allows.
+fn allowed_worker_list(policy: &WorkerAddressPolicy, workers: &[WorkerNode]) -> Vec<WorkerNode> {
+    workers
+        .iter()
+        .filter(|worker| match policy.check(&worker.ip) {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::debug!(
+                    worker_id = %worker.worker_id,
+                    %reason,
+                    "skipping a Worker whose address Nodepool may not dial"
+                );
+                false
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 fn eligible_managed_consensus_workers(workers: &[WorkerNode]) -> Vec<WorkerNode> {
     workers
         .iter()
@@ -159,7 +177,7 @@ fn eligible_managed_consensus_workers(workers: &[WorkerNode]) -> Vec<WorkerNode>
 
 fn managed_consensus_selection_task(task: &Task, replica_count: u16) -> Result<Task> {
     let mut selection_task = task.clone();
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         selection_task.max_cpt = managed_v1_total_budget_hold(task.max_cpt, replica_count)?.0;
     }
     Ok(selection_task)
@@ -188,6 +206,7 @@ impl Dispatcher {
             managed_consensus_max_result_bytes: 256 * 1024,
             managed_consensus_owner_rule: scheduler::OwnerRule::Distinct,
             session_registry: None,
+            worker_address_policy: WorkerAddressPolicy::local(),
         }
     }
 
@@ -215,6 +234,18 @@ impl Dispatcher {
             scheduler::OwnerRule::Shared
         };
         self
+    }
+
+    /// Sets which Worker addresses this dispatcher may send work to.
+    pub fn with_worker_address_policy(mut self, policy: WorkerAddressPolicy) -> Self {
+        self.worker_address_policy = policy;
+        self
+    }
+
+    /// Drops workers whose registered address Nodepool may not dial, so a refused address
+    /// never receives a task payload.
+    fn address_allowed_workers(&self, workers: &[WorkerNode]) -> Vec<WorkerNode> {
+        allowed_worker_list(&self.worker_address_policy, workers)
     }
 
     pub fn with_session_registry(mut self, session_registry: SharedSessionRegistry) -> Self {
@@ -295,15 +326,11 @@ impl Dispatcher {
                 .await?;
             return Ok(None);
         };
-        let spare_workers = if initial < policy.replica_count {
-            let selected_ids: HashSet<String> = selected
-                .iter()
-                .map(|worker| worker.worker_id.clone())
-                .collect();
-            spare_consensus_workers(candidates, &selected_ids)
-        } else {
-            Vec::new()
-        };
+        let selected_ids: HashSet<String> = selected
+            .iter()
+            .map(|worker| worker.worker_id.clone())
+            .collect();
+        let spare_workers = spare_consensus_workers(candidates, &selected_ids);
         let Some((attempt, assignments)) = self
             .repo
             .create_managed_consensus_attempt(
@@ -610,6 +637,8 @@ impl Dispatcher {
     }
 
     pub async fn dispatch_pending(&self, workers: &[WorkerNode]) -> Result<u64> {
+        let allowed = self.address_allowed_workers(workers);
+        let workers = allowed.as_slice();
         let terminalized = self.repo.terminalize_exhausted_pending().await?;
         if terminalized > 0 {
             warn!(
@@ -665,7 +694,8 @@ impl Dispatcher {
                 terminalized
             );
         }
-        let workers = self.registered_workers().await?;
+        let registered = self.registered_workers().await?;
+        let workers = self.address_allowed_workers(&registered);
         let mut available_workers = self.repo.trusted_workers(&workers).await?;
         let pending = self.repo.find_pending().await?;
         let mut dispatched = 0u64;
@@ -1345,29 +1375,26 @@ impl Dispatcher {
                 .repo
                 .managed_consensus_assignments_for_attempt(attempt.id)
                 .await?;
-            // A restart keeps escalation available: spares are rebuilt from the
-            // same trusted pool that dispatch uses, minus replicas already assigned.
-            let spare_workers =
-                if replicas.len() < usize::try_from(attempt.replica_count).unwrap_or(0) {
-                    let assigned: HashSet<String> = replicas
-                        .iter()
-                        .map(|replica| replica.worker_id.clone())
-                        .collect();
-                    let registered = self.registered_workers().await?;
-                    let trusted = self.repo.trusted_workers(&registered).await?;
-                    let selection_task = managed_consensus_selection_task(
-                        &task,
-                        u16::try_from(attempt.replica_count).unwrap_or(0),
-                    )?;
-                    let pool = scheduler::eligible_for_task(
-                        &selection_task,
-                        &eligible_managed_consensus_workers(&trusted),
-                        true,
-                    );
-                    spare_consensus_workers(pool, &assigned)
-                } else {
-                    Vec::new()
-                };
+            // A restart keeps spares available: they are rebuilt from the same trusted
+            // pool that dispatch uses, minus replicas already assigned.
+            let assigned: HashSet<String> = replicas
+                .iter()
+                .map(|replica| replica.worker_id.clone())
+                .collect();
+            let registered = self.registered_workers().await?;
+            let trusted = self.repo.trusted_workers(&registered).await?;
+            let selection_task = managed_consensus_selection_task(
+                &task,
+                u16::try_from(attempt.replica_count).unwrap_or(0),
+            )?;
+            let spare_workers = spare_consensus_workers(
+                scheduler::eligible_for_task(
+                    &selection_task,
+                    &eligible_managed_consensus_workers(&trusted),
+                    true,
+                ),
+                &assigned,
+            );
             let escalation = ManagedConsensusEscalation {
                 dispatched: replicas.len(),
                 spare_workers,
@@ -1525,7 +1552,7 @@ fn build_execute_task_request_with_credentials(task: &Task, token: String) -> Ex
         token,
         managed_budget_units: if matches!(
             runtime,
-            Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+            Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
         ) {
             task.max_cpt.max(0)
         } else {
@@ -1606,6 +1633,9 @@ fn build_execute_task_request_with_credentials(task: &Task, token: String) -> Ex
         consensus_round_id: String::new(),
         replica_id: String::new(),
         consensus_protocol_version: 0,
+        p2p_artifacts: false,
+        output_recipient_key: Vec::new(),
+        output_salt: Vec::new(),
     }
 }
 
@@ -1720,7 +1750,7 @@ fn managed_gpu_manifest_is_valid(manifest: &[u8]) -> bool {
 /// negative task limit is treated as zero so it can only fail closed, never
 /// grant an unbounded retry budget.
 fn effective_retry_limit(task: &Task, dispatcher_limit: i32) -> i32 {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         // There is no funded platform account for retries. Never create a
         // second owner-paid managed-function attempt after a no-quorum result.
         return 0;
@@ -2008,7 +2038,7 @@ fn worker_session_execution_token_with_lifetime(
 fn is_managed_runtime(runtime: Option<&str>) -> bool {
     matches!(
         runtime,
-        Some("managed-function-v0") | Some("hcode") | Some("production_sandboxed_dsl")
+        Some("managed-function-v0" | "hcode" | "production_sandboxed_dsl" | "wasm-wasi-v1")
     )
 }
 
@@ -2377,9 +2407,11 @@ async fn drain_managed_consensus_workers(
     workers: &mut tokio::task::JoinSet<(String, Result<Option<ManagedConsensusVote>>)>,
     drain: Duration,
     tally: &mut ManagedConsensusTally,
+    mut never_sent: HashSet<String>,
 ) -> Result<()> {
     let drain_deadline = tokio::time::Instant::now() + drain;
-    while !workers.is_empty() {
+    // A replica that was never sent has no reply to wait for: it may still be trying to connect.
+    while workers.len() > never_sent.len() {
         let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -2388,6 +2420,9 @@ async fn drain_managed_consensus_workers(
         let Some(joined) = joined.ok().flatten() else {
             break;
         };
+        if let Ok((replica_id, _)) = &joined {
+            never_sent.remove(replica_id);
+        }
         match joined {
             Ok((replica_id, Ok(Some(vote)))) => {
                 match record_managed_consensus_vote(repo, task, attempt, vote).await {
@@ -2721,7 +2756,7 @@ fn initial_replica_count(
     quorum: u16,
     initial_replicas: Option<u16>,
 ) -> u16 {
-    if mode == "enforce" && runtime.map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if mode == "enforce" && hivemind_models::is_usage_settled(runtime) {
         initial_replicas
             .unwrap_or(replica_count)
             .max(quorum)
@@ -2839,6 +2874,46 @@ async fn add_managed_consensus_spare(
                 worker_id = %worker.worker_id,
                 error = %error,
                 "managed consensus escalation could not add a Worker"
+            ),
+        }
+    }
+    None
+}
+
+/// The connection to the Worker never opened, so no byte of the task was sent on it.
+#[derive(Debug, thiserror::Error)]
+#[error("the task did not reach the Worker: {0:#}")]
+struct WorkerNotReached(anyhow::Error);
+
+/// Gives a replica that never reached its Worker to the next spare that can take it. Like an
+/// escalation it consumes the spares it tries, but it adds no replica and keeps the deadline.
+async fn reassign_undelivered_replica(
+    repo: &TaskRepository,
+    task: &Task,
+    undelivered: &ManagedConsensusAssignment,
+    escalation: &mut ManagedConsensusEscalation,
+) -> Option<ManagedConsensusAssignment> {
+    while let Some(worker) = escalation.spare_workers.pop() {
+        match repo
+            .reassign_undelivered_replica(undelivered, &worker, escalation.owner_rule)
+            .await
+        {
+            Ok(Some(assignment)) => {
+                info!(
+                    task_id = %task.task_id,
+                    replica_id = %assignment.replica_id,
+                    unreached = %undelivered.worker_id,
+                    worker_id = %assignment.worker_id,
+                    "replica moved to another Worker because the first was never reached"
+                );
+                return Some(assignment);
+            }
+            Ok(None) => {}
+            Err(error) => warn!(
+                task_id = %task.task_id,
+                worker_id = %worker.worker_id,
+                error = %error,
+                "a spare Worker could not take over an undelivered replica"
             ),
         }
     }
@@ -3077,8 +3152,9 @@ async fn execute_managed_consensus_attempt(
                     observations.push(vote.observation);
                     if let Ok(certificate) = evaluate_quorum(&binding, policy, &observations) {
                         let mut stops_confirmed = true;
+                        let mut never_sent = HashSet::new();
                         for assignment in pending_assignments.values() {
-                            if let Err(error) = stop_and_record_managed_consensus_assignment(
+                            match stop_and_record_managed_consensus_assignment(
                                 &repo,
                                 &private_key_pem,
                                 &task,
@@ -3086,13 +3162,19 @@ async fn execute_managed_consensus_attempt(
                             )
                             .await
                             {
-                                stops_confirmed = false;
-                                warn!(
-                                    task_id = %task.task_id,
-                                    worker_id = %assignment.worker_id,
-                                    error = %error,
-                                    "managed consensus stop after quorum was not confirmed"
-                                );
+                                Ok(StoppedReplica::Confirmed) => {}
+                                Ok(StoppedReplica::NeverSent) => {
+                                    never_sent.insert(assignment.replica_id.clone());
+                                }
+                                Err(error) => {
+                                    stops_confirmed = false;
+                                    warn!(
+                                        task_id = %task.task_id,
+                                        worker_id = %assignment.worker_id,
+                                        error = %error,
+                                        "managed consensus stop after quorum was not confirmed"
+                                    );
+                                }
                             }
                         }
                         drain_managed_consensus_workers(
@@ -3102,6 +3184,7 @@ async fn execute_managed_consensus_attempt(
                             &mut workers,
                             Duration::from_secs(escalation.drain_secs),
                             &mut tally,
+                            never_sent,
                         )
                         .await?;
                         let output = outputs
@@ -3155,6 +3238,29 @@ async fn execute_managed_consensus_attempt(
                     error = %error,
                     "managed consensus replica failed"
                 );
+                // Only a replica that provably never left may run elsewhere: any other failure
+                // can hide a Worker that is still computing it.
+                if error.is::<WorkerNotReached>() {
+                    let Some(undelivered) = pending_assignments.get(&replica_id).cloned() else {
+                        continue;
+                    };
+                    if let Some(assignment) =
+                        reassign_undelivered_replica(&repo, &task, &undelivered, &mut escalation)
+                            .await
+                    {
+                        pending_assignments.insert(replica_id, assignment.clone());
+                        spawn_managed_consensus_replica(
+                            &mut workers,
+                            &repo,
+                            &task,
+                            assignment,
+                            &private_key_pem,
+                            execution_options(deadline),
+                        );
+                    } else if repo.close_undelivered_replica(&undelivered).await? {
+                        pending_assignments.remove(&replica_id);
+                    }
+                }
             }
             Err(error) => {
                 warn!(
@@ -3167,18 +3273,29 @@ async fn execute_managed_consensus_attempt(
     }
 
     let mut stops_confirmed = true;
+    let mut never_sent = HashSet::new();
     for assignment in pending_assignments.values() {
-        if let Err(error) =
-            stop_and_record_managed_consensus_assignment(&repo, &private_key_pem, &task, assignment)
-                .await
+        match stop_and_record_managed_consensus_assignment(
+            &repo,
+            &private_key_pem,
+            &task,
+            assignment,
+        )
+        .await
         {
-            stops_confirmed = false;
-            warn!(
-                task_id = %task.task_id,
-                worker_id = %assignment.worker_id,
-                error = %error,
-                "managed consensus timeout stop was not confirmed"
-            );
+            Ok(StoppedReplica::Confirmed) => {}
+            Ok(StoppedReplica::NeverSent) => {
+                never_sent.insert(assignment.replica_id.clone());
+            }
+            Err(error) => {
+                stops_confirmed = false;
+                warn!(
+                    task_id = %task.task_id,
+                    worker_id = %assignment.worker_id,
+                    error = %error,
+                    "managed consensus timeout stop was not confirmed"
+                );
+            }
         }
     }
     drain_managed_consensus_workers(
@@ -3188,6 +3305,7 @@ async fn execute_managed_consensus_attempt(
         &mut workers,
         Duration::from_secs(escalation.drain_secs),
         &mut tally,
+        never_sent,
     )
     .await?;
     workers.abort_all();
@@ -3306,6 +3424,52 @@ fn is_plain_failure_code(code: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
 }
 
+/// Runs a certified task once more on a verifier Worker. It takes the same request path as a replica, but its
+/// answer is returned to the caller and never enters consensus or settlement.
+pub(crate) async fn execute_spot_check(
+    repo: &TaskRepository,
+    task: &Task,
+    assignment: &ManagedConsensusAssignment,
+    private_key_pem: &str,
+    agreed_usage_units: u64,
+) -> Result<hivemind_proto::ManagedConsensusResult> {
+    let token = worker_execution_consensus_token(private_key_pem, task, assignment)?;
+    let channel = worker_transport_endpoint(&assignment.worker_ip)?
+        .connect()
+        .await?;
+    let mut client = WorkerNodeServiceClient::new(channel)
+        .max_encoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES)
+        .max_decoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES);
+    let mut request = build_execute_task_request_with_credentials(task, token);
+    // Metering is deterministic, so twice what was agreed leaves room and still bounds the run.
+    request.managed_budget_units =
+        i64::try_from(agreed_usage_units.saturating_mul(2).max(1)).unwrap_or(i64::MAX);
+    request.execution_id = assignment.execution_id.clone();
+    request.attempt_id = assignment.worker_attempt_id.clone();
+    request.idempotency_key = managed_consensus_idempotency_key(task);
+    request.request_digest = assignment.request_digest.clone();
+    request.consensus_round_id = assignment.round_id.clone();
+    request.replica_id = assignment.replica_id.clone();
+    request.consensus_protocol_version = CONSENSUS_PROTOCOL_VERSION as u32;
+    request.p2p_artifacts = repo.hcode_task_uses_p2p(&task.task_id).await?;
+    let mut rpc = tonic::Request::new(request);
+    rpc.set_timeout(std::time::Duration::from_secs(
+        crate::spot_checks::CLAIM_TIMEOUT_MINUTES as u64 * 60 - 60,
+    ));
+    let response = client.execute_task(rpc).await?.into_inner();
+    hivemind_proto::validate_managed_consensus_response(&response)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    if response.execution_id != assignment.execution_id
+        || response.attempt_id != assignment.worker_attempt_id
+        || response.replica_id != assignment.replica_id
+    {
+        anyhow::bail!("verifier answered for a different execution");
+    }
+    response
+        .managed_consensus_result
+        .ok_or_else(|| anyhow::anyhow!("verifier returned no managed result"))
+}
+
 async fn execute_managed_consensus_replica(
     repo: Arc<TaskRepository>,
     task: Task,
@@ -3313,20 +3477,28 @@ async fn execute_managed_consensus_replica(
     private_key_pem: String,
     execution_options: ManagedConsensusReplicaExecutionOptions,
 ) -> Result<Option<ManagedConsensusVote>> {
+    let token = worker_execution_consensus_token(&private_key_pem, &task, &assignment)?;
+    let endpoint = worker_transport_endpoint(&assignment.worker_ip).map_err(WorkerNotReached)?;
+    let channel = endpoint
+        .connect()
+        .await
+        .map_err(|error| WorkerNotReached(error.into()))?;
+    // Recorded between connecting and sending, so that `assigned` proves nothing was sent.
     if !repo
-        .mark_managed_consensus_replica_running(assignment.attempt_id, &assignment.replica_id)
+        .mark_managed_consensus_replica_running(
+            assignment.attempt_id,
+            &assignment.replica_id,
+            &assignment.worker_id,
+        )
         .await?
     {
         return Ok(None);
     }
-    let token = worker_execution_consensus_token(&private_key_pem, &task, &assignment)?;
-    let endpoint = worker_transport_endpoint(&assignment.worker_ip)?;
-    let channel = endpoint.connect().await?;
     let mut client = WorkerNodeServiceClient::new(channel)
         .max_encoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES)
         .max_decoding_message_size(WORKER_RPC_MESSAGE_MAX_BYTES);
     let mut request = build_execute_task_request_with_credentials(&task, token);
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
+    if hivemind_models::is_usage_settled(task.runtime.as_deref()) {
         // Enforce-mode Workers receive the persisted escrow allowance. Observe
         // mode creates no hold, but still uses an equal share of the task cap.
         request.managed_budget_units = if execution_options.enforce {
@@ -3343,6 +3515,13 @@ async fn execute_managed_consensus_replica(
     request.consensus_round_id = assignment.round_id.clone();
     request.replica_id = assignment.replica_id.clone();
     request.consensus_protocol_version = CONSENSUS_PROTOCOL_VERSION as u32;
+    if task.runtime.as_deref().map(str::trim) == Some("hcode") {
+        request.p2p_artifacts = repo.hcode_task_uses_p2p(&task.task_id).await?;
+        if let Some((key, salt)) = repo.task_output_key(&task.task_id).await? {
+            request.output_recipient_key = key;
+            request.output_salt = salt;
+        }
+    }
     let rpc_timeout = execution_options
         .deadline
         .signed_duration_since(chrono::Utc::now())
@@ -3477,12 +3656,23 @@ async fn stop_managed_consensus_replica(
     stop_managed_consensus_assignment(private_key_pem, task, &assignment).await
 }
 
+enum StoppedReplica {
+    /// The Worker confirmed that it no longer runs the replica.
+    Confirmed,
+    /// The replica was closed before it was sent, so no reply can come.
+    NeverSent,
+}
+
 async fn stop_and_record_managed_consensus_assignment(
     repo: &TaskRepository,
     private_key_pem: &str,
     task: &Task,
     assignment: &ManagedConsensusAssignment,
-) -> Result<()> {
+) -> Result<StoppedReplica> {
+    // Closing a replica nobody was sent yet also keeps it from being sent from now on.
+    if repo.close_undelivered_replica(assignment).await? {
+        return Ok(StoppedReplica::NeverSent);
+    }
     stop_managed_consensus_assignment(private_key_pem, task, assignment).await?;
     if !repo
         .mark_managed_consensus_replica_stop_confirmed(
@@ -3497,7 +3687,7 @@ async fn stop_and_record_managed_consensus_assignment(
             assignment.replica_id
         );
     }
-    Ok(())
+    Ok(StoppedReplica::Confirmed)
 }
 
 async fn stop_and_record_managed_consensus_replica(
@@ -3525,8 +3715,8 @@ async fn stop_and_record_managed_consensus_replica(
 }
 
 fn managed_consensus_backend_id(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return hivemind_managed_consensus::MANAGED_DSL_V1_DEFAULT_BACKEND_ID.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.0.to_owned();
     }
     task.managed_dsl_backend_id
         .as_deref()
@@ -3544,8 +3734,8 @@ fn managed_consensus_backend_id(task: &Task) -> String {
 }
 
 fn managed_consensus_semantics_digest(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.1.to_owned();
     }
     task.managed_dsl_semantics_manifest_sha256
         .as_deref()
@@ -4858,6 +5048,7 @@ mod tests {
     use super::*;
     use crate::task_repository::MANAGED_CONSENSUS_POLICY_PENDING_MESSAGE;
     use chrono::Utc;
+    use general_compute_runtime::MANAGED_DSL_V1_RUNTIME_VERSION;
 
     #[test]
     fn no_quorum_reason_names_a_failure_only_when_every_answer_shares_one_plain_code() {
@@ -7702,6 +7893,24 @@ mod tests {
             .is_some());
     }
 
+    #[test]
+    fn strict_address_policy_keeps_only_overlay_workers_for_dispatch() {
+        let mut overlay = make_worker("overlay-worker", 4, 8, WorkerStatus::Idle);
+        overlay.ip = "100.64.1.14:50053".into();
+        let mut lan = make_worker("lan-worker", 4, 8, WorkerStatus::Idle);
+        lan.ip = "172.16.100.148:50053".into();
+        let strict = WorkerAddressPolicy::from_settings(true, "100.64.0.0/10");
+        let kept = allowed_worker_list(&strict, &[overlay.clone(), lan.clone()]);
+        assert_eq!(
+            kept.iter()
+                .map(|worker| worker.worker_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["overlay-worker"]
+        );
+        let local = WorkerAddressPolicy::local();
+        assert_eq!(allowed_worker_list(&local, &[overlay, lan]).len(), 2);
+    }
+
     fn make_worker(id: &str, cpu: i32, mem: i32, status: WorkerStatus) -> WorkerNode {
         WorkerNode {
             id: uuid::Uuid::new_v4(),
@@ -8276,7 +8485,11 @@ mod tests {
         let result_digest = hivemind_proto::managed_consensus_result_digest(&result);
         for assignment in &assignments {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             repo.record_managed_consensus_observation(
@@ -8462,7 +8675,11 @@ mod tests {
         // Two replicas agree in time. The third stays assigned, so its stop is a target.
         for assignment in &assignments[..2] {
             assert!(repo
-                .mark_managed_consensus_replica_running(attempt.id, &assignment.replica_id)
+                .mark_managed_consensus_replica_running(
+                    attempt.id,
+                    &assignment.replica_id,
+                    &assignment.worker_id
+                )
                 .await
                 .unwrap());
             repo.record_managed_consensus_observation(
@@ -10198,6 +10415,179 @@ mod tests {
         fixture.cleanup().await.ok();
     }
 
+    /// A registered Worker whose address refuses connections.
+    async fn unreachable_consensus_worker(pool: &sqlx::PgPool, owner: &str) -> WorkerNode {
+        let (mut worker, _stops) =
+            lazy_consensus_worker(pool, owner, b"never", Duration::ZERO).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        worker.ip = closed.local_addr().unwrap().to_string();
+        worker
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_never_reached_its_worker_moves_to_a_spare_and_is_paid_once() {
+        let lock = dispatcher_db_lock();
+        let _guard = lock.lock().await;
+        let Some((db, fixture)) = test_db("dispatcher_undelivered_moves").await else {
+            return;
+        };
+        let repo = Arc::new(TaskRepository::new(db.pool.clone()));
+        let unique = uuid::Uuid::new_v4().to_string();
+        let owner = format!("undelivered-owner-{unique}");
+        lazy_consensus_owner(&db.pool, &owner, 1000).await;
+        let providers: Vec<String> = (0..4)
+            .map(|n| format!("undelivered-{n}-{unique}"))
+            .collect();
+        for provider in &providers {
+            lazy_consensus_owner(&db.pool, provider, 0).await;
+        }
+        // Two of three replicas are out of reach: without a second Worker no quorum can form.
+        let gone_a = unreachable_consensus_worker(&db.pool, &providers[0]).await;
+        let gone_b = unreachable_consensus_worker(&db.pool, &providers[1]).await;
+        let gone_ids = [gone_a.worker_id.clone(), gone_b.worker_id.clone()];
+        let (first, stop_1) =
+            lazy_consensus_worker(&db.pool, &providers[2], b"same-result", Duration::ZERO).await;
+        let (spare, stop_2) =
+            lazy_consensus_worker(&db.pool, &providers[3], b"same-result", Duration::ZERO).await;
+
+        let task_id = format!("undelivered-task-{unique}");
+        let task = lazy_consensus_task(&repo, &owner, &task_id).await;
+        let attempt_id =
+            run_lazy_consensus(&repo, &task, &[gone_a, gone_b, first], vec![spare], 30).await;
+
+        let stored = repo.find_by_task_id(&task_id).await.unwrap().unwrap();
+        assert_eq!(stored.status, TaskStatus::Completed);
+        let rows = replica_providers(&db.pool, attempt_id).await;
+        assert_eq!(rows.len(), 3, "a moved replica stays the same replica");
+        assert!(rows.iter().any(|(_, provider)| provider == &providers[3]));
+        let balances: Vec<i64> = sqlx::query_scalar(
+            "SELECT balance FROM users WHERE username = ANY($1) ORDER BY username",
+        )
+        .bind(&providers)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            &balances[..2],
+            &[0, 0],
+            "Workers never reached earn nothing"
+        );
+        assert_eq!(
+            &balances[2..],
+            &[7, 7],
+            "the two that ran are paid their usage"
+        );
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM managed_consensus_worker_reservations
+             WHERE state = 'active' AND worker_id = ANY($1)",
+        )
+        .bind(gone_ids.to_vec())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(held, 0, "no slot stays reserved on them");
+        drop((stop_1, stop_2));
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn without_a_spare_an_undelivered_replica_fails_the_task_at_once_and_refunds() {
+        let lock = dispatcher_db_lock();
+        let _guard = lock.lock().await;
+        let Some((db, fixture)) = test_db("dispatcher_undelivered_no_spare").await else {
+            return;
+        };
+        let repo = Arc::new(TaskRepository::new(db.pool.clone()));
+        let unique = uuid::Uuid::new_v4().to_string();
+        let owner = format!("undelivered-owner-{unique}");
+        lazy_consensus_owner(&db.pool, &owner, 1000).await;
+        let mut gone = Vec::new();
+        for n in 0..2 {
+            let provider = format!("undelivered-{n}-{unique}");
+            lazy_consensus_owner(&db.pool, &provider, 0).await;
+            gone.push(unreachable_consensus_worker(&db.pool, &provider).await);
+        }
+        let task_id = format!("undelivered-task-{unique}");
+        let task = lazy_consensus_task(&repo, &owner, &task_id).await;
+        run_lazy_consensus(&repo, &task, &gone, Vec::new(), 30).await;
+
+        let stored = repo.find_by_task_id(&task_id).await.unwrap().unwrap();
+        assert_eq!(stored.status, TaskStatus::Failed);
+        let balance: i64 = sqlx::query_scalar("SELECT balance FROM users WHERE username = $1")
+            .bind(&owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(balance, 1000);
+        fixture.cleanup().await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_may_have_been_sent_never_moves() {
+        let lock = dispatcher_db_lock();
+        let _guard = lock.lock().await;
+        let Some((db, fixture)) = test_db("dispatcher_maybe_delivered").await else {
+            return;
+        };
+        let repo = Arc::new(TaskRepository::new(db.pool.clone()));
+        let unique = uuid::Uuid::new_v4().to_string();
+        let owner = format!("delivered-owner-{unique}");
+        lazy_consensus_owner(&db.pool, &owner, 1000).await;
+        let mut workers = Vec::new();
+        for n in 0..4 {
+            let provider = format!("delivered-{n}-{unique}");
+            lazy_consensus_owner(&db.pool, &provider, 0).await;
+            workers.push(unreachable_consensus_worker(&db.pool, &provider).await);
+        }
+        let task_id = format!("delivered-task-{unique}");
+        let task = lazy_consensus_task(&repo, &owner, &task_id).await;
+        let (attempt, assignments) = repo
+            .create_managed_consensus_attempt(&task, &workers[..2], 3, 2, 30, "enforce")
+            .await
+            .unwrap()
+            .unwrap();
+        let (sent, unsent) = (&assignments[0], &assignments[1]);
+        assert!(repo
+            .mark_managed_consensus_replica_running(attempt.id, &sent.replica_id, &sent.worker_id)
+            .await
+            .unwrap());
+        let distinct = scheduler::OwnerRule::Distinct;
+        assert!(repo
+            .reassign_undelivered_replica(sent, &workers[2], distinct)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!repo.close_undelivered_replica(sent).await.unwrap());
+        // A Worker the attempt already uses cannot hold two replicas.
+        assert!(repo
+            .reassign_undelivered_replica(unsent, &workers[0], distinct)
+            .await
+            .unwrap()
+            .is_none());
+
+        let moved = repo
+            .reassign_undelivered_replica(unsent, &workers[2], distinct)
+            .await
+            .unwrap()
+            .expect("nothing was sent yet");
+        assert_eq!(moved.replica_id, unsent.replica_id);
+        // Whoever still holds the old assignment can neither send it nor move it again.
+        assert!(!repo
+            .mark_managed_consensus_replica_running(
+                attempt.id,
+                &unsent.replica_id,
+                &unsent.worker_id
+            )
+            .await
+            .unwrap());
+        assert!(repo
+            .reassign_undelivered_replica(unsent, &workers[3], distinct)
+            .await
+            .unwrap()
+            .is_none());
+        fixture.cleanup().await.ok();
+    }
+
     #[tokio::test]
     async fn lazy_consensus_without_a_free_owner_does_not_downgrade() {
         let lock = dispatcher_db_lock();
@@ -10356,7 +10746,11 @@ mod tests {
             3,
             "observe dispatches every replica"
         );
-        assert!(dispatch.spare_workers.is_empty());
+        assert_eq!(
+            dispatch.spare_workers.len(),
+            1,
+            "a spare stands by for a Worker that cannot be reached"
+        );
         drop(stops);
         fixture.cleanup().await.ok();
     }
@@ -10743,9 +11137,11 @@ mod tests {
                 source_sha256: digest_hex(request.task_source.as_bytes()),
                 input_sha256: digest_hex(request.torrent.as_bytes()),
                 result_digest: digest_hex(&output),
+                usage_units: 7,
+                executed_ops: 7,
                 ..ManagedConsensusResult::default()
             };
-            let result_digest = digest_hex(&result.encode_to_vec());
+            let result_digest = hivemind_proto::managed_consensus_result_digest(&result);
             let response = ExecuteTaskResponse {
                 success: true,
                 status_message: String::from_utf8(output)

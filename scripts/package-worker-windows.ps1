@@ -34,12 +34,30 @@ $rustRoot = Join-Path $repoRoot "hivemind-rs"
 $workerUiRoot = Join-Path $repoRoot "frontend\worker-ui"
 $workerUiDist = Join-Path $workerUiRoot "dist"
 $out = Join-Path $repoRoot $OutputDir
+# The user-facing package holds only what runs. Build-only files (unsigned
+# manifests, provenance) and operator tools are written to a sibling directory.
+$buildOut = "$out-build"
+$operatorOut = Join-Path $buildOut "operator"
 
 if (Test-Path -LiteralPath $out) {
     $existing = @(Get-ChildItem -LiteralPath $out -Force)
     if ($existing.Count -gt 0) {
         throw "Output directory must be empty to avoid replacing an existing Worker installation: $out"
     }
+}
+if (Test-Path -LiteralPath $buildOut) {
+    $existingBuild = @(Get-ChildItem -LiteralPath $buildOut -Force)
+    if ($existingBuild.Count -gt 0) {
+        throw "Build metadata directory must be empty: $buildOut"
+    }
+}
+
+# The package version must be the workspace version, so the label on the
+# installer always matches the binaries inside it.
+$workspaceCargo = Get-Content -LiteralPath (Join-Path $rustRoot "Cargo.toml") -Raw
+$workspaceVersion = [regex]::Match($workspaceCargo, '(?ms)^\[workspace\.package\]\s+version\s*=\s*"([^"]+)"').Groups[1].Value
+if ($PackageVersion -ne $workspaceVersion) {
+    throw "PackageVersion '$PackageVersion' does not match the workspace version '$workspaceVersion'. Pass -PackageVersion $workspaceVersion."
 }
 
 if ($Configuration -ne "release" -and $Configuration -ne "debug") {
@@ -156,6 +174,7 @@ if (!(Test-Path -LiteralPath (Join-Path $workerUiDist "index.html"))) {
 }
 
 New-Item -ItemType Directory -Force -Path $out | Out-Null
+New-Item -ItemType Directory -Force -Path $operatorOut | Out-Null
 $staleAllInOneBinary = Join-Path $out "hivemind-bin.exe"
 if (Test-Path -LiteralPath $staleAllInOneBinary) {
     Remove-Item -Force -LiteralPath $staleAllInOneBinary
@@ -248,7 +267,7 @@ $provenance = [ordered]@{
         $null
     }
 }
-$provenance | ConvertTo-Json | Set-Content -Encoding ASCII (Join-Path $out "native-dependency-provenance.json")
+$provenance | ConvertTo-Json | Set-Content -Encoding ASCII (Join-Path $buildOut "native-dependency-provenance.json")
 
 $envTemplate = @"
 # Hivemind Windows worker configuration
@@ -302,7 +321,7 @@ EXECUTOR_NETWORK_EGRESS_TARGETS=127.0.0.1
 TORRENT_ALLOW_LOCAL_TASK_ARTIFACTS=false
 TORRENT_TASK_ARTIFACT_BASE_URL=
 "@
-$envTemplate | Set-Content -Encoding ASCII (Join-Path $out ".env.worker.example")
+$envTemplate | Set-Content -Encoding ASCII (Join-Path $operatorOut ".env.worker.example")
 
 $launcher = @'
 $ErrorActionPreference = "Stop"
@@ -521,7 +540,7 @@ if ($workerExitCode -ne 0) {
     exit $workerExitCode
 }
 '@
-$launcher | Set-Content -Encoding ASCII (Join-Path $out "start-worker.ps1")
+$launcher | Set-Content -Encoding ASCII (Join-Path $operatorOut "start-worker.ps1")
 
 # Single-quoted here-string on purpose: this text is Markdown, and in a
 # double-quoted here-string PowerShell eats every backtick as an escape
@@ -533,18 +552,14 @@ $readme = @'
 2. Sign in with your Hivemind account. On the first authenticated login, the Worker automatically obtains one-time VPN enrollment, joins the network, waits for Nodepool readiness, and registers this machine.
 3. Keep the Worker process running while you want this machine to receive jobs. Closing the native window offers Cancel, Keep in background, and Quit. Keep in background retains the Worker runtime; reopen it from its tray icon. Starting the EXE again restores the existing native window, including from another extracted directory, instead of starting another backend. Instances are scoped to the Windows sign-in session, role, and configured UI port; different UI ports remain independent. Confirmed Quit stops the Worker runtime. Without WebView2, the system browser has no native tray or close confirmation; closing its page leaves the Worker running. Reopen `http://127.0.0.1:18080/` (or your configured control address) in your browser if needed. No `.env` file, terminal command, port choice, `JWT_SECRET`, manually fixed Nodepool IP, or reusable VPN key setup is needed.
 
-For a private deployment or unattended startup, `.env.worker.example` and `start-worker.ps1` are available as optional advanced settings. The normal sign-in flow does not store your password, server key, or reusable VPN key.
-
-`manifest.unsigned.json` and `update-manifest.unsigned.json` are build inputs only. They are not update authorities; release publication requires a root-verified keyset and an independently signed manifest.
-
-The Worker runs on a suitable local Windows host. Orange Pi is reserved for Nodepool, Website API, Headscale, PostgreSQL, and Redis; do not deploy this Worker package there.
+The normal sign-in flow does not store your password, server key, or reusable VPN key.
 '@
 $readme | Set-Content -Encoding ASCII (Join-Path $out "README.md")
 
 $shaFile = Join-Path $out "SHA256SUMS"
-$manifestFile = Join-Path $out "manifest.unsigned.json"
-$legacyManifestFile = Join-Path $out "manifest.json"
-$updateManifestFile = Join-Path $out "update-manifest.unsigned.json"
+$manifestFile = Join-Path $buildOut "manifest.unsigned.json"
+$legacyManifestFile = Join-Path $buildOut "manifest.json"
+$updateManifestFile = Join-Path $buildOut "update-manifest.unsigned.json"
 foreach ($metadataPath in @($shaFile, $manifestFile, $legacyManifestFile, $updateManifestFile)) {
     if (Test-Path -LiteralPath $metadataPath) {
         Remove-Item -Force -LiteralPath $metadataPath
@@ -586,9 +601,6 @@ foreach ($optionalPackageFile in @(
         (Join-Path $out "libtailscale.dll"),
         (Join-Path $out "vcruntime140.dll"),
         (Join-Path $out "vcruntime140_1.dll"),
-        (Join-Path $out "native-dependency-provenance.json"),
-        (Join-Path $out ".env.worker.example"),
-        (Join-Path $out "start-worker.ps1"),
         (Join-Path $out "README.md")
     )) {
     if (Test-Path -LiteralPath $optionalPackageFile) {
@@ -615,6 +627,7 @@ $packageFiles = @($packageFiles | Sort-Object -Property name)
 
 $manifest = [ordered]@{
     package = "hivemind-windows-worker"
+    version = $PackageVersion
     configuration = $Configuration
     generated_at_utc = (Get-Date).ToUniversalTime().ToString("o")
     git_commit = $gitCommit
@@ -700,3 +713,4 @@ if ($updateMetadataRequested) {
 }
 
 Write-Host "Windows worker package written to $out"
+Write-Host "Build metadata (not part of the user package) written to $buildOut"

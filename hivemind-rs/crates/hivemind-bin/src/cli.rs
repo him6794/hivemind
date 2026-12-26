@@ -5,10 +5,15 @@ use std::time::{Duration, Instant};
 
 #[path = "cli_artifacts.rs"]
 mod artifacts;
+#[path = "cli_spot_check.rs"]
+mod spot_check;
+pub use spot_check::{run_spot_check, SpotCheckCommand};
 #[path = "cli_check.rs"]
 mod check;
 #[path = "cli_model.rs"]
 pub mod model;
+#[path = "cli_output.rs"]
+pub mod output;
 #[path = "cli_pipeline.rs"]
 mod pipeline;
 
@@ -24,7 +29,9 @@ pub enum CliCommand {
     Batch(BatchCommand),
     Check(CheckCommand),
     Pipeline(PipelineCommand),
+    SpotCheck(SpotCheckCommand),
     Model(model::ModelCommand),
+    Output(output::OutputCommand),
 }
 
 /// One function run over many inputs. Inputs come one JSON value per line of `inputs_path`.
@@ -66,6 +73,8 @@ pub struct SubmitCommand {
     pub source_path: String,
     pub input: String,
     pub artifacts: Vec<(String, String)>,
+    /// Whether Workers fetch the files from the Master's machine: always, never, or when it can.
+    pub p2p: Option<bool>,
     pub task_id: String,
     pub cpu_score: Option<i32>,
     pub memory_gb: Option<i32>,
@@ -78,6 +87,12 @@ pub struct SubmitCommand {
     pub max_cpt_auto: bool,
     /// Replicas to request. The network default applies when this is `None`.
     pub replicas: Option<u16>,
+    /// Owner key file: saved outputs are sealed to it and kept on the network.
+    pub output_key: Option<String>,
+    /// Days to keep them, at most seven.
+    pub output_days: Option<i64>,
+    /// `name=task-id/output`: an earlier stored output used as an input artifact.
+    pub from_outputs: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +127,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
     if command == "pipeline" {
         return Ok(CliCommand::Pipeline(pipeline::parse_pipeline_args(args)?));
     }
+    if command == "spot-check" {
+        return Ok(CliCommand::SpotCheck(spot_check::parse_spot_check_args(
+            args,
+        )?));
+    }
     if command == "model" {
         return Ok(CliCommand::Model(model::parse_model_args(args)?));
+    }
+    if command == "output" {
+        return Ok(CliCommand::Output(output::parse_output_args(args)?));
     }
 
     if command != "submit" {
@@ -124,7 +147,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         .get(2)
         .ok_or_else(|| {
             anyhow!(
-                "Usage: hivemind submit <function-source> --username <user> --password <pass> [--input <json>] [--artifact <name=path.safetensors>] [--task-id <id>] [--max-cpt <cpt|auto>] [--replicas <2-7>]"
+                "Usage: hivemind submit <function-source> --username <user> --password <pass> [--input <json>] [--artifact <name=path.safetensors>] [--p2p <auto|required|off>] [--task-id <id>] [--max-cpt <cpt|auto>] [--replicas <2-7>]"
             )
         })?
         .clone();
@@ -137,6 +160,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         source_path,
         input: String::new(),
         artifacts: Vec::new(),
+        p2p: None,
         cpu_score: None,
         memory_gb: None,
         gpu_score: None,
@@ -146,6 +170,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
         max_cpt: None,
         max_cpt_auto: false,
         replicas: None,
+        output_key: None,
+        output_days: None,
+        from_outputs: Vec::new(),
     };
 
     let mut i = 3;
@@ -161,6 +188,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
             "--task-id" => submit.task_id = parse_task_id_flag(value)?,
             "--input" => submit.input = value.clone(),
             "--artifact" => submit.artifacts.push(artifacts::parse_spec(value)?),
+            "--p2p" => {
+                submit.p2p = match value.as_str() {
+                    "auto" => None,
+                    "required" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err(anyhow!("--p2p must be auto, required or off")),
+                }
+            }
             "--cpu-score" => submit.cpu_score = Some(parse_i32_flag(flag, value)?),
             "--memory-gb" => submit.memory_gb = Some(parse_i32_flag(flag, value)?),
             "--gpu-score" => submit.gpu_score = Some(parse_i32_flag(flag, value)?),
@@ -176,9 +211,28 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand> {
                 submit.max_cpt_auto = false;
             }
             "--replicas" => submit.replicas = Some(check::parse_replicas(flag, value)?),
+            "--output-key" => submit.output_key = Some(value.clone()),
+            "--output-days" => {
+                let days = parse_i64_flag(flag, value)?;
+                if !(1..=7).contains(&days) {
+                    return Err(anyhow!("--output-days must be between 1 and 7"));
+                }
+                submit.output_days = Some(days);
+            }
+            "--from-output" => submit.from_outputs.push(output::parse_from_output(value)?),
             _ => return Err(anyhow!("unknown submit flag {}", flag)),
         }
         i += 2;
+    }
+    if !submit.from_outputs.is_empty() {
+        if submit.output_key.is_none() {
+            return Err(anyhow!(
+                "--from-output needs --output-key, the key that opens the earlier output"
+            ));
+        }
+        if submit.max_cpt_auto {
+            return Err(anyhow!("--from-output cannot be used with --max-cpt auto"));
+        }
     }
     Ok(CliCommand::Submit(submit))
 }
@@ -397,7 +451,7 @@ fn submit_quote_body(
     source: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
-    body.insert("runtime".into(), "hcode".into());
+    body.insert("runtime".into(), check::runtime_of(source).into());
     body.insert("task_source".into(), source.into());
     body.insert("torrent".into(), submit.input.clone().into());
     if let Some(v) = submit.cpu_score {
@@ -423,11 +477,16 @@ fn submit_quote_body(
 }
 
 pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
-    let task_source = tokio::fs::read_to_string(&submit.source_path)
-        .await
-        .map_err(|e| anyhow!("failed to read {}: {}", submit.source_path, e))?;
-    if task_source.trim().is_empty() {
-        return Err(anyhow!("{} is empty", submit.source_path));
+    let task_source = check::read_program(std::path::Path::new(&submit.source_path))?;
+    if check::runtime_of(&task_source) != "hcode"
+        && (!submit.artifacts.is_empty()
+            || !submit.from_outputs.is_empty()
+            || submit.output_key.is_some()
+            || submit.p2p == Some(true))
+    {
+        return Err(anyhow!(
+            "a WebAssembly program takes its data in --input and returns text; the tensor file options are for hcode"
+        ));
     }
     // `--max-cpt auto` prices the task from a run on this machine. A function that fails
     // there is stopped before anything is sent.
@@ -436,8 +495,6 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
     } else {
         None
     };
-    let prepared = artifacts::PreparedArtifacts::prepare(&submit.input, &submit.artifacts).await?;
-
     let client = reqwest::Client::new();
     let token = login(
         &client,
@@ -446,6 +503,10 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
         &submit.password,
     )
     .await?;
+    let earlier = output::fetch_earlier(&client, &submit, &token).await?;
+    let prepared =
+        artifacts::PreparedArtifacts::prepare_with(&submit.input, &submit.artifacts, earlier)
+            .await?;
 
     let mut max_cpt = submit.max_cpt;
     if let Some(budget) = &local_budget {
@@ -476,11 +537,14 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
     };
     let mut body = serde_json::json!({
         "task_id": submit.task_id,
-        "runtime": "hcode",
+        "runtime": check::runtime_of(&task_source),
         "task_source": task_source,
     });
     if let Some(input) = input {
         body["torrent"] = serde_json::Value::String(input);
+    }
+    if let Some(p2p) = submit.p2p {
+        body["p2p_artifacts"] = serde_json::Value::from(p2p);
     }
     if let Some(v) = submit.cpu_score {
         body["cpu_score"] = serde_json::Value::from(v);
@@ -507,6 +571,15 @@ pub async fn run_submit(submit: SubmitCommand) -> Result<()> {
         // A policy needs both numbers: a replica count with the default quorum can be invalid.
         body["managed_replica_count"] = serde_json::Value::from(replicas);
         body["managed_quorum"] = serde_json::Value::from(check::majority(replicas));
+    }
+
+    if let Some(key_file) = &submit.output_key {
+        let (public_key, salt) = output::submission_fields(key_file)?;
+        body["output_recipient_key"] = serde_json::Value::String(public_key);
+        body["output_salt"] = serde_json::Value::String(salt);
+        if let Some(days) = submit.output_days {
+            body["output_retention_secs"] = serde_json::Value::from(days * 24 * 60 * 60);
+        }
     }
 
     let create_url = format!("{}/api/tasks", submit.api_base);
@@ -1407,7 +1480,7 @@ fn batch_request_body(
     input: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
-    body.insert("runtime".into(), "hcode".into());
+    body.insert("runtime".into(), check::runtime_of(source).into());
     body.insert("task_source".into(), source.into());
     body.insert("torrent".into(), input.into());
     if let Some(v) = command.cpu_score {
@@ -1677,14 +1750,9 @@ fn apply_batch_snapshots(
     }
 }
 
-/// Runs one hcode function over every input line. The total budget is checked before anything is submitted.
+/// Runs one program over every input line. The total budget is checked before anything is submitted.
 pub async fn run_batch(command: BatchCommand) -> Result<()> {
-    let source = tokio::fs::read_to_string(&command.source_path)
-        .await
-        .map_err(|e| anyhow!("failed to read {}: {}", command.source_path, e))?;
-    if source.trim().is_empty() {
-        return Err(anyhow!("{} is empty", command.source_path));
-    }
+    let source = check::read_program(std::path::Path::new(&command.source_path))?;
     let inputs_text = tokio::fs::read_to_string(&command.inputs_path)
         .await
         .map_err(|e| anyhow!("failed to read {}: {}", command.inputs_path, e))?;

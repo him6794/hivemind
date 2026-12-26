@@ -20,7 +20,7 @@ nodepool = [
     "dep:hivemind-task-scheduler",
     "dep:hivemind-vpn-service",
 ]
-worker = ["dep:hivemind-worker-executor", "dep:axum", "dep:tower", "dep:tower-http"]
+worker = ["dep:hivemind-worker-executor", "dep:hivemind-llm-host", "dep:axum", "dep:tower", "dep:tower-http"]
 local-ui = [
     "dep:tauri",
     "dep:tauri-build",
@@ -82,9 +82,14 @@ serde_json.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 hivemind-models = { path = "../models" }
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 hivemind-common = { path = "../common" }
 hivemind-proto = { path = "../proto" }
+hivemind-output-storage = { path = "../output-storage" }
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime", optional = true }
 managed-function-runtime = { path = "../../../executor-rs/crates/managed-function-runtime", optional = true }
 hivemind-config = { path = "../config" }
@@ -97,6 +102,7 @@ hivemind-task-scheduler = { path = "../task-scheduler", optional = true }
 hivemind-master-api = { path = "../master-api", optional = true }
 hivemind-website-api = { path = "../website-api", optional = true }
 hivemind-worker-executor = { path = "../worker-executor", optional = true }
+hivemind-llm-host = { path = "../llm-host", optional = true }
 hivemind-vpn-service = { path = "../vpn-service", optional = true }
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))'.dependencies]
@@ -107,3 +113,6 @@ windows-core = { version = "0.61", optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2", default-features = false, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

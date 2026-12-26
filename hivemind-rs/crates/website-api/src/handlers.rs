@@ -127,6 +127,16 @@ fn is_reserved_admin_username(username: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The HTTP status for a call Nodepool did not answer: a client signs in again on 401 and tries again on 503.
+fn failure_code(status: &tonic::Status) -> StatusCode {
+    match status.code() {
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 pub async fn health_check() -> &'static str {
     "OK"
 }
@@ -154,10 +164,10 @@ pub async fn login(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(LoginResponse {
                 success: false,
-                message: format!("gRPC error: {}", e),
+                message: e.message().to_string(),
                 token: None,
             }),
         ),
@@ -217,10 +227,10 @@ pub async fn register(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(RegisterResponse {
                 success: false,
-                message: format!("gRPC error: {}", e),
+                message: e.message().to_string(),
             }),
         ),
     }
@@ -239,8 +249,8 @@ pub async fn get_balance(
                 balance: resp.balance,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(BalanceResponse {
                 success: false,
                 balance: 0,
@@ -279,10 +289,10 @@ pub async fn transfer_cpt(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(TransferResponse {
                 success: false,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 from_balance: 0,
                 to_balance: 0,
                 transfer_id: String::new(),
@@ -317,10 +327,10 @@ pub async fn issue_vpn_config(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(VpnConfigResponse {
                 success: false,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 login_server: String::new(),
                 auth_key: String::new(),
                 virtual_ip: String::new(),
@@ -382,8 +392,8 @@ pub async fn issue_enrollment_credential(
                 expires_at_unix: 0,
             }),
         ),
-        Err(_error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(EnrollmentCredentialResponse {
                 success: false,
                 message: "enrollment credential service unavailable".into(),
@@ -451,8 +461,8 @@ pub async fn redeem_enrollment_credential(
                 expires_at_unix: 0,
             }),
         ),
-        Err(_error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(RedeemEnrollmentResponse {
                 success: false,
                 message: "enrollment credential service unavailable".into(),

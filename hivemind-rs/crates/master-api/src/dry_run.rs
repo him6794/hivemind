@@ -37,16 +37,26 @@ const OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
 pub const MAX_REQUEST_BYTES: usize = (hivemind_proto::MANAGED_TASK_SOURCE_MAX_BYTES
     + hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES)
     * 6
+    + hivemind_wasm_runtime::MAX_SOURCE_BYTES
     + 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct DryRunBody {
     pub task_source: String,
+    /// `hcode` when absent, or `wasm-wasi-v1`.
+    #[serde(default)]
+    pub runtime: Option<String>,
     /// The JSON input, as the submit body carries it.
     #[serde(default)]
     pub torrent: Option<String>,
     #[serde(default)]
     pub managed_replica_count: Option<u32>,
+}
+
+impl DryRunBody {
+    fn runtime(&self) -> &str {
+        self.runtime.as_deref().map_or("hcode", str::trim)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -119,8 +129,11 @@ impl DryRunResponse {
 /// The checks task submission applies to an hcode source, input, and replica
 /// count, so a dry run never accepts what a submit would refuse.
 fn validate(body: &DryRunBody) -> Result<(), &'static str> {
+    if !hivemind_models::is_usage_settled(Some(body.runtime())) {
+        return Err("a dry run needs runtime hcode or wasm-wasi-v1");
+    }
     validate_runtime_contract(&CreateTaskBody {
-        runtime: Some("hcode".into()),
+        runtime: Some(body.runtime().into()),
         task_source: Some(body.task_source.clone()),
         torrent: body.torrent.clone(),
         managed_replica_count: body.managed_replica_count,
@@ -155,7 +168,12 @@ fn replica_count(body: &DryRunBody) -> (u16, &'static str) {
 pub(crate) fn analyze(body: &DryRunBody, limits: DryRunLimits) -> DryRunResponse {
     let (replicas, replica_source) = replica_count(body);
     let input = body.torrent.as_deref().unwrap_or_default();
-    match dry_run(&body.task_source, input, limits) {
+    let outcome = if body.runtime() == hivemind_wasm_runtime::RUNTIME {
+        hivemind_wasm_runtime::dry_run::dry_run(&body.task_source, input, limits)
+    } else {
+        dry_run(&body.task_source, input, limits)
+    };
+    match outcome {
         Ok(report) => {
             let usage = report.receipt.usage_units;
             let (output, truncated) = preview(&report.output);
@@ -258,7 +276,10 @@ pub async fn dry_run_task(
             Json(DryRunResponse::rejected(message)),
         );
     }
-    let (status, response) = run_limited(Arc::clone(slots()), body, DryRunLimits::default()).await;
+    let digest = hivemind_models::usage_settled_identity(Some(body.runtime())).map(|id| id.1);
+    let (status, mut response) =
+        run_limited(Arc::clone(slots()), body, DryRunLimits::default()).await;
+    response.semantics_manifest_sha256 = digest.unwrap_or(response.semantics_manifest_sha256);
     (status, Json(response))
 }
 
@@ -278,6 +299,7 @@ mod tests {
 
     fn body(source: &str, input: &str, replicas: Option<u32>) -> DryRunBody {
         DryRunBody {
+            runtime: None,
             task_source: source.into(),
             torrent: Some(input.into()),
             managed_replica_count: replicas,
@@ -388,6 +410,7 @@ mod tests {
         );
         assert_eq!(
             validate(&DryRunBody {
+                runtime: None,
                 task_source: SUM_LIST.into(),
                 torrent: None,
                 managed_replica_count: None,
@@ -574,6 +597,7 @@ mod tests {
         let mut config = hivemind_config::HivemindConfig::default();
         config.server.nodepool_grpc_endpoint = Some(endpoint.clone());
         let router = crate::routes::create_router(crate::handlers::AppState {
+            file_host: None,
             grpc_client: crate::grpc_client::GrpcClient::new(endpoint),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -626,6 +650,7 @@ mod tests {
         let mut config = hivemind_config::HivemindConfig::default();
         config.server.nodepool_grpc_endpoint = Some(endpoint.clone());
         let router = crate::routes::create_router(crate::handlers::AppState {
+            file_host: None,
             grpc_client: crate::grpc_client::GrpcClient::new(endpoint),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(
@@ -675,6 +700,7 @@ mod tests {
         use crate::handlers::{AppState, TaskSubmitRateLimiter};
 
         let router = crate::routes::create_router(AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

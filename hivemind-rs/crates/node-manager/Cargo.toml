@@ -8,6 +8,8 @@ license.workspace = true
 tokio.workspace = true
 prost.workspace = true
 tonic.workspace = true
+tower-layer.workspace = true
+http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -32,8 +34,14 @@ hivemind-managed-consensus = { path = "../managed-consensus" }
 hivemind-client-core = { path = "../client-core" }
 hivemind-model-catalog = { path = "../model-catalog" }
 hivemind-model-swarm = { path = "../model-swarm" }
+hivemind-llm-verifier = { path = "../llm-verifier" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-stream.workspace = true
 
 [dev-dependencies]
 hivemind-artifact-peer = { path = "../artifact-peer" }
+hivemind-output-storage = { path = "../output-storage" }
+hivemind-worker-executor = { path = "../worker-executor" }
+tempfile.workspace = true

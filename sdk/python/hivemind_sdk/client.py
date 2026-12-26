@@ -7,17 +7,20 @@ printed by this module.
 
 from __future__ import annotations
 
+import base64
 import csv
+import http.client
 import json
 import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 TOKEN_ENV = "HIVEMIND_TOKEN"
 TERMINAL_JOB_STATES = ("completed", "cancelled")
+TERMINAL_TASK_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "OBSERVED")
 _RESOURCE_FIELDS = (
     "cpu_score",
     "gpu_score",
@@ -35,6 +38,39 @@ class HivemindError(Exception):
         super().__init__(f"{status}: {message}" if status else message)
         self.status = status
         self.message = message
+
+
+class AuthError(HivemindError):
+    """The token or the sign-in was refused (HTTP 401 or 403)."""
+
+
+class NotFoundError(HivemindError):
+    """The task, job or token does not exist for this account (HTTP 404)."""
+
+
+class BudgetError(HivemindError):
+    """The cap or the balance cannot cover the request (HTTP 402)."""
+
+
+class ConflictError(HivemindError):
+    """The request conflicts with the item's current state (HTTP 409)."""
+
+
+class WaitTimeout(HivemindError):
+    """A wait ended before the item reached a final state. The item itself is unchanged."""
+
+
+_ERROR_BY_STATUS = {
+    401: AuthError,
+    403: AuthError,
+    404: NotFoundError,
+    402: BudgetError,
+    409: ConflictError,
+}
+
+
+def _error_for(status: int, message: str) -> HivemindError:
+    return _ERROR_BY_STATUS.get(status, HivemindError)(status, message)
 
 
 def _decode(raw: bytes) -> Any:
@@ -79,6 +115,32 @@ class Client:
     def __repr__(self) -> str:
         return f"Client({self._base!r}, token=***)"
 
+    @classmethod
+    def login(cls, base_url: str, username: str, password: str, *, timeout: float = 30.0, **kwargs: Any) -> "Client":
+        """Signs in with an account and returns a client that holds the sign-in token.
+
+        The password is sent once to the Master's login route and is not kept.
+        """
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/api/login",
+            data=json.dumps({"username": username, "password": password}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = _decode(response.read())
+        except urllib.error.HTTPError as error:
+            payload = _decode(error.read())
+            message = payload.get("message") if isinstance(payload, dict) else None
+            raise _error_for(error.code, str(message or error.reason or "sign-in failed")) from None
+        except OSError as error:
+            raise HivemindError(0, f"could not reach {base_url}: {error.__class__.__name__}") from None
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if not token:
+            raise AuthError(401, str((payload or {}).get("message") or "sign-in failed"))
+        return cls(base_url, token, timeout=timeout, **kwargs)
+
     def _request(
         self,
         method: str,
@@ -110,9 +172,41 @@ class Client:
                     message = err_obj.get("message")
                 if not message:
                     message = payload.get("message")
-            raise HivemindError(error.code, str(message or error.reason or "request failed")) from None
-        except OSError as error:
+            raise _error_for(error.code, str(message or error.reason or "request failed")) from None
+        except (OSError, http.client.HTTPException) as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
+
+    def _wait(
+        self,
+        what: str,
+        read: Callable[[], Dict[str, Any]],
+        state_field: str,
+        final_states: Sequence[str],
+        poll_seconds: float,
+        timeout_seconds: float,
+    ) -> Dict[str, Any]:
+        """Calls `read` until the item is in a final state.
+
+        The item goes on while the Master or Nodepool cannot answer, so the wait goes on too. The first read has to
+        succeed: a wrong address is reported at once.
+        """
+        deadline = self._clock() + timeout_seconds
+        item: Optional[Dict[str, Any]] = None
+        while True:
+            try:
+                item = read()
+            except HivemindError as error:
+                temporary = error.status == 0 or error.status == 429 or error.status >= 500
+                if item is None or not temporary or self._clock() >= deadline:
+                    raise
+            else:
+                if str(item.get(state_field, "")).lower() in {state.lower() for state in final_states}:
+                    return item
+                if self._clock() >= deadline:
+                    raise WaitTimeout(
+                        0, f"{what} is still {item.get(state_field)} after {timeout_seconds:g} seconds"
+                    )
+            self._sleep(poll_seconds)
 
     # Tasks, one function run each.
 
@@ -166,6 +260,33 @@ class Client:
                 return task
         return None
 
+    def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        """Asks for one task to stop. A task that already finished raises `ConflictError`."""
+        return self._request("POST", f"/api/tasks/{_path_id(task_id)}/stop")
+
+    def wait_for_task(
+        self,
+        task_id: str,
+        *,
+        poll_seconds: float = 2.0,
+        timeout_seconds: float = 3600.0,
+    ) -> Dict[str, Any]:
+        """Polls until the task reaches a final state and returns its record.
+
+        Raises `NotFoundError` when the account has no such task, and `WaitTimeout` when the time runs out. A
+        Master that cannot be reached for a while does not end the wait.
+        """
+
+        def read() -> Dict[str, Any]:
+            task = self.task(task_id)
+            if task is None:
+                raise NotFoundError(404, f"no task {task_id}")
+            return task
+
+        return self._wait(
+            f"task {task_id}", read, "status", TERMINAL_TASK_STATES, poll_seconds, timeout_seconds
+        )
+
     def task_log(self, task_id: str) -> str:
         """All of the task's output."""
         payload = self._request("GET", f"/api/tasks/{urllib.parse.quote(task_id, safe='')}/log")
@@ -182,11 +303,15 @@ class Client:
         job_max_cpt: Optional[int] = None,
         name: str = "",
         replicas: Optional[int] = None,
+        reduce_source: Optional[str] = None,
         **resources: Any,
     ) -> Dict[str, Any]:
         """Creates a job. Each input is a JSON value. Returns the job's id and its total cap.
 
-        `job_max_cpt` caps the whole job and defaults to `per_item_max_cpt` times the number of inputs.
+        `job_max_cpt` caps the whole job and defaults to `per_item_max_cpt` times the number of items.
+        `reduce_source` adds a last task that runs after every input completed, over their outputs as a JSON
+        array in input order. It is one more item under the same caps. If any input does not complete, it is
+        cancelled and never runs.
         """
         body: Dict[str, Any] = {
             "name": name,
@@ -198,6 +323,8 @@ class Client:
             body["job_max_cpt"] = job_max_cpt
         if replicas is not None:
             body["replica_count"] = replicas
+        if reduce_source is not None:
+            body["reduce_source"] = reduce_source
         body.update(_resources(resources))
         return self._request("POST", "/api/jobs", body)
 
@@ -243,18 +370,19 @@ class Client:
         poll_seconds: float = 5.0,
         timeout_seconds: float = 3600.0,
     ) -> Dict[str, Any]:
-        """Polls until the job completes or is cancelled, then returns its final state."""
-        deadline = self._clock() + timeout_seconds
-        while True:
-            job = self.job(job_id)
-            if job.get("state") in TERMINAL_JOB_STATES:
-                return job
-            if self._clock() >= deadline:
-                raise HivemindError(
-                    0,
-                    f"job {job_id} is still {job.get('state')} after {timeout_seconds:g} seconds",
-                )
-            self._sleep(poll_seconds)
+        """Polls until the job completes or is cancelled, then returns its final state.
+
+        Also waits for a pipeline, by its `pipeline_id`. A Master that cannot be reached for a while does not end
+        the wait.
+        """
+        return self._wait(
+            f"job {job_id}",
+            lambda: self.job(job_id),
+            "state",
+            TERMINAL_JOB_STATES,
+            poll_seconds,
+            timeout_seconds,
+        )
 
     def claim_allowance(self) -> Dict[str, Any]:
         """Claims the daily CPT allowance if the network offers one: once in every 24 hours per account."""
@@ -342,14 +470,24 @@ class Client:
         *,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Sequence[str]] = None,
         routing: Optional[Mapping[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """Streams SSE chunks from `POST /v1/chat/completions` with `stream=true`."""
+        """Streams SSE chunks from `POST /v1/chat/completions` with `stream=true`.
+
+        An answer that breaks off raises `HivemindError` after the chunks that did arrive. Closing the generator
+        stops the model, and the rest of the answer is not charged.
+        """
         body: Dict[str, Any] = {"model": model, "messages": list(messages), "stream": True}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         if temperature is not None:
             body["temperature"] = temperature
+        if top_p is not None:
+            body["top_p"] = top_p
+        if stop is not None:
+            body["stop"] = list(stop)
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "text/event-stream",
@@ -372,12 +510,19 @@ class Client:
                     if payload == "[DONE]":
                         return
                     if payload:
-                        yield json.loads(payload)
+                        chunk = json.loads(payload)
+                        failure = chunk.get("error")
+                        if failure:
+                            # The reply began with 200, so the error arrives as an event.
+                            status = 402 if failure.get("code") == "insufficient_quota" else 502
+                            raise _error_for(status, str(failure.get("message") or "the answer failed"))
+                        yield chunk
+            raise HivemindError(0, "the connection closed before the answer was complete")
         except urllib.error.HTTPError as error:
             payload = _decode(error.read())
             err_msg = (payload.get("error") or {}).get("message") if isinstance(payload, dict) else None
-            raise HivemindError(error.code, str(err_msg or payload.get("message") or error.reason)) from None
-        except OSError as error:
+            raise _error_for(error.code, str(err_msg or payload.get("message") or error.reason)) from None
+        except (OSError, http.client.HTTPException) as error:
             raise HivemindError(0, f"could not reach {self._base}: {error.__class__.__name__}") from None
 
     # WASM/WASI tasks & DAG pipelines
@@ -385,25 +530,22 @@ class Client:
     def submit_wasm_task(
         self,
         task_id: str,
-        wasm_base64: str,
+        program: Union[bytes, str],
         *,
-        entrypoint: str = "_start",
         input_json: str = "{}",
-        max_fuel: int = 10_000_000,
-        max_memory_pages: int = 256,
         max_cpt: int = 50,
     ) -> Dict[str, Any]:
-        """Submits a bounded WASM/WASI general-compute task."""
+        """Submits a WebAssembly program built for wasm32-wasip1, as bytes or as base64 text.
+
+        The program reads `input_json` from standard input and prints its result. `max_cpt` bounds what it may use.
+        """
+        if not isinstance(program, str):
+            program = base64.b64encode(program).decode("ascii")
         body = {
             "task_id": task_id,
             "runtime": "wasm-wasi-v1",
-            "task_source": wasm_base64,
-            "torrent": json.dumps({
-                "entrypoint": entrypoint,
-                "input": input_json,
-                "max_fuel": max_fuel,
-                "max_memory_pages": max_memory_pages,
-            }),
+            "task_source": program,
+            "torrent": input_json,
             "max_cpt": max_cpt,
         }
         return self._request("POST", "/api/tasks", body)

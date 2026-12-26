@@ -14,6 +14,11 @@
 - [Managed consensus state](managed-consensus-state.md)：副本、quorum、attempt fencing、用量驗證與結算。
 - [Operator-pinned ONNX inference](GENERAL_COMPUTE_ONNX.md)：general-compute alpha 的映像、tensor ABI、GPU/provider 綁定與輸出傳輸。
 
+## 客戶端 SDK
+
+- [用 OpenAI 相容的工具連線](OPENAI_API.zh-TW.md)：編輯器外掛、聊天程式與 OpenAI SDK 的設定、支援的欄位與錯誤。
+- [Python](../sdk/python/README.md) 與 [JavaScript／TypeScript](../sdk/js/README.md)：提交任務、批次、管線、等待結果與聊天；都沒有外部相依套件。
+
 ## 建置、介面與測試
 
 - [平台驗證指南](platform-validation-state.md)：單元測試、資料庫、mock、preflight、本機 smoke、外部 VPN、Linux OCI 測試。

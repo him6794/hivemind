@@ -6,8 +6,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # Redis has no password: only this machine may reach the published port.
     ports:
-      - "${REDIS_HOST_PORT:-6379}:6379"
+      - "${DATA_BIND_ADDR:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -26,7 +27,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-hivemind}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     ports:
-      - "${POSTGRES_HOST_PORT:-5432}:5432"
+      - "${DATA_BIND_ADDR:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -93,11 +94,13 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "true"]
-      interval: 30s
+      # The port opens once the schema is up to date. The first start of a new
+      # version can take minutes on a large database, hence the long start period.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/50051"]
+      interval: 5s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 6
+      start_period: 900s
     networks:
       - hivemind-network
     volumes:
@@ -115,7 +118,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to a non-default value}
       NODEPOOL_GRPC_ENDPOINT: nodepool:50051
       MASTER_HTTP_ADDR: 0.0.0.0:8082
-      MASTER_CORS_ALLOWED_ORIGINS: ${MASTER_CORS_ALLOWED_ORIGINS:-}
+      # The UI is served from its own port. An empty list would keep the browser from reading any answer.
+      MASTER_CORS_ALLOWED_ORIGINS: ${MASTER_CORS_ALLOWED_ORIGINS:-http://localhost:${MASTER_UI_HOST_PORT:-3000},http://127.0.0.1:${MASTER_UI_HOST_PORT:-3000}}
+      HIVEMIND_ALLOWED_HOSTS: ${HIVEMIND_ALLOWED_HOSTS:-}
       MASTER_DISABLE_WEBSITE_VPN: ${MASTER_DISABLE_WEBSITE_VPN:-1}
       TORRENT_API_DIR: /app/api/torrents
       TORRENT_BT_DIR: /app/bt_torrents
@@ -126,7 +131,8 @@ services:
     ports:
       - "${MASTER_HTTP_HOST_PORT:-8082}:8082"  # HTTP API (master)
     depends_on:
-      - nodepool
+      nodepool:
+        condition: service_healthy
     networks:
       - hivemind-network
     volumes:
@@ -150,7 +156,8 @@ services:
       WORKER_ADVERTISE_ADDR: worker:50053
       WORKER_CONTROL_HTTP_ADDR: 0.0.0.0:18080
       HIVEMIND_WORKER_STATE_ROOT: /var/lib/hivemind/worker-state
-      WORKER_CONTROL_CORS_ALLOWED_ORIGINS: ${WORKER_CONTROL_CORS_ALLOWED_ORIGINS:-}
+      WORKER_CONTROL_CORS_ALLOWED_ORIGINS: ${WORKER_CONTROL_CORS_ALLOWED_ORIGINS:-http://localhost:${WORKER_UI_HOST_PORT:-3001},http://127.0.0.1:${WORKER_UI_HOST_PORT:-3001}}
+      HIVEMIND_ALLOWED_HOSTS: ${HIVEMIND_ALLOWED_HOSTS:-}
       WORKER_DISABLE_WEBSITE_VPN: ${WORKER_DISABLE_WEBSITE_VPN:-1}
       TORRENT_API_DIR: /app/api/torrents
       TORRENT_BT_DIR: /app/bt_torrents
@@ -164,8 +171,8 @@ services:
       # Production general-compute configuration is deliberately addressed by
       # fixed paths inside the worker. The registry file and pinned runner are
       # operator-owned volume contents; the registry must name absolute
-      # operator-provisioned bundle/rootfs/artifact roots. A missing or
-      # malformed registry leaves production routing disabled (fail closed).
+      # operator-provisioned bundle/rootfs/artifact roots. Without a
+      # registry production routing is off; a malformed one stops the Worker.
       HIVEMIND_GENERAL_COMPUTE_PRODUCTION_BACKENDS: /etc/hivemind/general-compute/backends.json
       HIVEMIND_GENERAL_COMPUTE_CAS_ROOT: /var/lib/hivemind/general-compute/cas
       EXECUTOR_SANDBOX_DIR: /app/sandbox
@@ -175,9 +182,10 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "${WORKER_GRPC_HOST_PORT:-50053}:50053"        # gRPC (worker)
-      - "${WORKER_CONTROL_HOST_PORT:-18080}:18080"     # HTTP API (local worker control)
+      - "${WORKER_CONTROL_BIND_ADDR:-127.0.0.1}:${WORKER_CONTROL_HOST_PORT:-18080}:18080"  # HTTP API (local worker control)
     depends_on:
-      - nodepool
+      nodepool:
+        condition: service_healthy
     networks:
       - hivemind-network
     volumes:

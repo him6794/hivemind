@@ -1,0 +1,46 @@
+name: Dependency advisories
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  push:
+    paths:
+      - '**/Cargo.lock'
+      - '**/package-lock.json'
+      - 'hivemind-rs/.cargo/audit.toml'
+      - '.github/workflows/advisories.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit
+        working-directory: hivemind-rs
+      - run: cargo audit
+        if: always()
+        working-directory: executor-rs
+
+  npm:
+    name: Frontend packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: [frontend, frontend/bff, frontend/master-ui, frontend/worker-ui]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit
+        working-directory: ${{ matrix.directory }}

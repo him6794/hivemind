@@ -10,7 +10,7 @@ export function buildSharingRequest(base, token, settings) {
     }
     options.method = 'POST';
     options.headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify({ mode, idle_seconds, cpu_percent_threshold });
+    options.body = JSON.stringify({ mode, idle_seconds, cpu_percent_threshold, share_public_llm: settings.share_public_llm === true });
   }
   return { url: `${String(base || '').replace(/\/+$/, '')}/api/sharing`, options };
 }

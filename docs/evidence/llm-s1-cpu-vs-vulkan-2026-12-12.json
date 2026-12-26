@@ -1,0 +1,22 @@
+{
+  "same_hardware_cpu_vs_cpu": {
+    "samples": 96,
+    "mean_abs_logprob_diff": 0.0155,
+    "max_abs_logprob_diff": 0.0975,
+    "top_k_hit_rate": 1.0,
+    "outlier_rate": 0.0,
+    "passed": true,
+    "argmax_agreement": 0.9896,
+    "policy": "strict"
+  },
+  "cross_hardware_vulkan_igpu_vs_cpu": {
+    "samples": 96,
+    "mean_abs_logprob_diff": 0.0254,
+    "max_abs_logprob_diff": 0.2306,
+    "top_k_hit_rate": 1.0,
+    "outlier_rate": 0.0,
+    "passed": true,
+    "argmax_agreement": 0.9792,
+    "policy": "cross_hardware_quantized"
+  }
+}

@@ -300,6 +300,8 @@ message WorkerCapabilityReport {
     string capabilities_json = 2;
     bool ready = 3;
     string readiness_reason = 4;
+    // Capabilities that a Nodepool older than them would refuse the whole report for. They follow those above.
+    string newer_capabilities_json = 5;
 }
 
 // ============================================================
@@ -384,6 +386,13 @@ message UploadTaskRequest {
     uint32 managed_consensus_version = 16;
     uint32 managed_replica_count = 17;
     uint32 managed_quorum = 18;
+    // hcode only: tensor artifacts are served by registered peer sources and the
+    // task waits for a live probed source instead of reading Nodepool bytes.
+    bool p2p_artifacts = 19;
+    // Sealed output storage. All three are empty unless the owner asks for it.
+    bytes output_recipient_key = 20; // owner's X25519 public key, 32 bytes
+    bytes output_salt = 21;          // per-task random salt, 32 bytes
+    int64 output_retention_secs = 22; // 0 means the seven-day maximum
 }
 
 message UploadTaskResponse {
@@ -660,6 +669,24 @@ message ExecuteTaskRequest {
     string consensus_round_id = 19; // Nodepool-created managed consensus round
     string replica_id = 20; // Nodepool-created replica assignment identity
     uint32 consensus_protocol_version = 21;
+    // Nodepool-set transport hint for hcode tensor artifacts. When true the Worker
+    // downloads only from authorized peer sources and never asks Nodepool for bytes.
+    bool p2p_artifacts = 22;
+    // When set, saved outputs are sealed to this key before they are reported.
+    bytes output_recipient_key = 23;
+    bytes output_salt = 24;
+}
+
+// One tensor an hcode program kept with save_tensor. It is a claim by the
+// Worker: Nodepool accepts it only when a quorum of replicas reports the same
+// name, digest and size, because the claims are part of the consensus digest.
+message OutputArtifactClaim {
+    string name = 1;
+    string sha256 = 2; // sha256:<64 hex> of the canonical safetensors bytes
+    uint64 size_bytes = 3;
+    // Set only for sealed outputs: digests of the five erasure-coded shards.
+    // sha256 and size_bytes then describe the sealed bytes, not the plaintext.
+    repeated string shard_sha256 = 4;
 }
 
 message ManagedConsensusResult {
@@ -676,6 +703,7 @@ message ManagedConsensusResult {
     string source_sha256 = 11;
     string input_sha256 = 12;
     string result_digest = 13;
+    repeated OutputArtifactClaim output_artifacts = 14; // sorted by name
 }
 
 message ManagedConsensusSummary {
@@ -712,6 +740,7 @@ message ExecuteTaskResponse {
     string consensus_round_id = 16;
     uint32 consensus_protocol_version = 17;
     ExecutionObservation execution_observation = 18;
+    repeated OutputArtifactClaim output_artifacts = 19; // kept tensors; also in the consensus result
 }
 
 // Nodepool -> Worker: authenticated, attempt-bound general-compute artifact
@@ -777,6 +806,25 @@ message GeneralComputeArtifactChunkUploadResponse {
     bool success = 1;
     string status_message = 2;
     int64 accepted_chunks = 3;
+}
+
+// Owner -> Nodepool: the outputs a task's certified quorum agreed to keep.
+// Only the task's owner may list them. The reply carries claims that every
+// participating replica reported identically, never bytes or Worker identities.
+message ListTaskOutputsRequest {
+    string token = 1; // user JWT issued by Nodepool
+    string task_id = 2;
+}
+
+message TaskOutputInfo {
+    string name = 1;
+    string sha256 = 2;
+    int64 size_bytes = 3;
+    uint32 holder_count = 4; // Workers in the certified quorum that stored it
+}
+
+message ListTaskOutputsResponse {
+    repeated TaskOutputInfo outputs = 1;
 }
 
 // Worker -> Nodepool: only a live hcode replica may read its task's inputs.
@@ -1532,6 +1580,7 @@ service GeneralComputeArtifactService {
     rpc UploadChunk(GeneralComputeArtifactChunkUpload) returns (GeneralComputeArtifactChunkUploadResponse);
     rpc DownloadHcodeChunk(HcodeArtifactChunkDownload) returns (HcodeArtifactChunkDownloadResponse);
     rpc AuthorizeHcodeChunk(HcodeArtifactChunkDownload) returns (HcodeArtifactChunkAuthorization);
+    rpc ListTaskOutputs(ListTaskOutputsRequest) returns (ListTaskOutputsResponse);
 }
 
 // Metadata-only owner control. No byte transfer or Worker discovery is enabled
@@ -1590,6 +1639,32 @@ message CreateJobRequest {
     int64 gpu_memory_gb = 11;
     int64 storage_gb = 12;
     int32 host_count = 13;
+    // Optional. When set, one more task runs after every input completed: it takes the
+    // outputs as a JSON array in input order. It counts as the job's last item, so it
+    // shares the job's total cap and the per-item cap. If any input does not complete,
+    // it is cancelled and never runs.
+    string reduce_source = 14;
+    // A pipeline: one task per node, each running after the nodes it depends on. When set,
+    // source, inputs, reduce_source and per_item_max_cpt must be left empty, and a zero
+    // job_max_cpt means the sum of the node caps.
+    repeated JobNode nodes = 15;
+}
+message JobNode {
+    string node_id = 1;
+    string source = 2;
+    // A JSON value, or empty for null. A node with dependencies receives
+    // {"input": <this value>, "deps": {<node_id>: <that node's output>, ...}}.
+    string input = 3;
+    repeated string depends_on = 4;
+    int64 max_cpt = 5;
+    // Empty means hcode. A node may use any runtime a task can be submitted with.
+    string runtime = 6;
+    // Request manifests, used as templates: each task gets its own identifiers and,
+    // with dependencies, their outputs. source and input stay empty for these.
+    bytes general_compute_manifest_json = 7;
+    bytes managed_gpu_manifest_json = 8;
+    string managed_dsl_backend_id = 9;
+    string managed_dsl_semantics_manifest_sha256 = 10;
 }
 message CreateJobResponse {
     bool success = 1;
@@ -1625,6 +1700,8 @@ message JobView {
     string finished_at = 17;
     // Why the job is waiting, if it is, for example "waiting for CPT".
     string note = 18;
+    // True when the last item is the job's reduce step.
+    bool has_reduce = 19;
 }
 message GetJobResponse {
     bool success = 1;
@@ -1658,6 +1735,8 @@ message JobItemView {
     bool output_truncated = 8;
     string status_message = 9;
     int64 input_bytes = 10;
+    // The pipeline node this item runs. Empty for a plain job.
+    string node_id = 11;
 }
 message ListJobItemsResponse {
     bool success = 1;
@@ -1724,6 +1803,10 @@ message OnlineModelInfo {
     bool distributed_complete = 9;
     repeated string available_hardware = 10;
     repeated string available_formats = 11;
+    // The most output a request may ask for, the largest any eligible Worker allows.
+    uint32 max_output_tokens = 12;
+    // The artifact format of the model, such as `gguf`.
+    string artifact_format = 13;
 }
 
 message ListOnlineModelsRequest {
@@ -1755,11 +1838,65 @@ message ReportWorkerModelStatusRequest {
     string trust_tier = 12;
     string lan_endpoint = 13;
     string artifact_format = 14;
+    // Requests the Worker runs at once for this model. Nodepool never dispatches past it.
+    uint32 max_concurrent = 15;
+    // The backend module the model runs in, and the GGUF quantization of the model file.
+    string backend_id = 16;
+    string quantization = 17;
+    // The most output a request may ask for on this Worker, after the memory plan.
+    uint32 max_output_tokens = 18;
+    // The window each request slot holds, in tokens.
+    uint32 context_size = 19;
+    // The Worker user has turned on serving other accounts. Without it only the owner's requests are routed here.
+    bool accepts_public_requests = 20;
 }
 
 message ReportWorkerModelStatusResponse {
     bool success = 1;
     string status_message = 2;
+    // Successful inferences per model over the last seven days, for choosing which models to host first.
+    map<string, uint32> recent_demand = 3;
+}
+
+// Sizes that decide how a model is split, read from its file header.
+message LlmLayerLayout {
+    uint32 layers = 1;
+    // The largest layer, in bytes.
+    uint64 layer_bytes = 2;
+    // Extra bytes for the first and the last part.
+    uint64 head_bytes = 3;
+    uint64 tail_bytes = 4;
+    // Cache for one token in one layer, in bytes.
+    uint64 cache_bytes = 5;
+    uint32 context_length = 6;
+}
+
+message SyncLlmLayersRequest {
+    string token = 1;
+    string worker_id = 2;
+    // The model this Worker was asked to host but cannot hold alone. Empty when there is none.
+    string model_id = 3;
+    LlmLayerLayout layout = 4;
+    // Memory free for layers, counting what its own layers use now.
+    uint64 free_bytes = 5;
+    // Where the account's other Workers reach this one, as host:port.
+    string endpoint = 6;
+    uint32 max_concurrent = 7;
+    // The layers it has loaded and can serve.
+    uint32 ready_start_layer = 8;
+    uint32 ready_end_layer = 9;
+    uint32 ready_context_size = 10;
+}
+
+message SyncLlmLayersResponse {
+    bool success = 1;
+    // Why nothing is assigned, for the Worker page.
+    string status_message = 2;
+    // Layers this Worker should hold. Equal values mean none.
+    uint32 start_layer = 3;
+    uint32 end_layer = 4;
+    uint32 context_size = 5;
+    uint32 max_concurrent = 6;
 }
 
 message LlmChatMessage {
@@ -1816,6 +1953,11 @@ message LlmInferResponse {
     // "private-tier0" or "public-unencrypted-to-worker" or "confidential-tee"
     string data_privacy = 14;
     bool lan_direct = 15;
+    // The GGUF quantization the answer was produced with, and the backend that ran it.
+    string quantization = 16;
+    string backend_id = 17;
+    // The output limit this request was held to on the serving Worker, after the memory plan.
+    uint32 max_output_tokens = 18;
 }
 
 message LlmInferChunk {
@@ -1909,6 +2051,8 @@ service LlmInferenceService {
     rpc ReportWorkerModelStatus(ReportWorkerModelStatusRequest) returns (ReportWorkerModelStatusResponse);
     rpc LlmInfer(LlmInferRequest) returns (LlmInferResponse);
     rpc LlmInferStream(LlmInferRequest) returns (stream LlmInferChunk);
+    // A Worker says which chosen model does not fit it, and learns which layers of it to hold.
+    rpc SyncLlmLayers(SyncLlmLayersRequest) returns (SyncLlmLayersResponse);
     rpc ListAccountDevices(ListAccountDevicesRequest) returns (ListAccountDevicesResponse);
     rpc UpdateDeviceMetadata(UpdateDeviceMetadataRequest) returns (UpdateDeviceMetadataResponse);
     rpc GetPublicNetworkStatus(GetPublicNetworkStatusRequest) returns (GetPublicNetworkStatusResponse);
@@ -1955,4 +2099,306 @@ message GetModelPeersResponse {
 service ModelSwarmTrackerService {
     rpc AnnounceModelPeer(AnnounceModelPeerRequest) returns (AnnounceModelPeerResponse);
     rpc GetModelPeers(GetModelPeersRequest) returns (GetModelPeersResponse);
+    // Names the peers that sent the pieces of a file, after each piece passed its hash.
+    rpc ReportModelDownload(ReportModelDownloadRequest) returns (ReportModelDownloadResponse);
+}
+
+message ModelDownloadSource {
+    // As GetModelPeers listed it.
+    string peer_addr = 1;
+    uint64 bytes = 2;
+}
+
+message ReportModelDownloadRequest {
+    string token = 1;
+    string worker_id = 2;
+    string infohash = 3;
+    repeated ModelDownloadSource sources = 4;
+}
+
+message ReportModelDownloadResponse {
+    // The part of the report that counts for the uploaders.
+    uint64 credited_bytes = 1;
+}
+
+// Nodepool -> Worker: one inference call on a model the Worker hosts. The token
+// is a Nodepool-issued worker-execution token whose task_id is
+// "llm-infer:<request_id>" and whose worker_id names the receiving Worker.
+message WorkerLlmInferRequest {
+    string token = 1;
+    string request_id = 2;
+    string model_id = 3;
+    // Exactly one of messages (rendered with the model's chat template) or prompt.
+    repeated LlmChatMessage messages = 4;
+    string prompt = 5;
+    uint32 max_tokens = 6;
+    float temperature = 7;
+    float top_p = 8;
+    repeated string stop = 9;
+    // The Workers that together hold the model's layers. Empty when this Worker holds the whole model. Several hops
+    // may hold the same layers; the serving Worker moves to another one when a hop fails.
+    repeated LlmLayerHop layer_hops = 10;
+    // Shared layers only: the tokens another Worker already generated and whose text the caller has. The answer goes
+    // on after them, and their text is not sent again.
+    repeated int32 resume_tokens = 11;
+}
+
+// A Worker that holds layers start_layer..end_layer. The token is signed by Nodepool for this request, Worker,
+// range, and endpoint.
+message LlmLayerHop {
+    string worker_id = 1;
+    string endpoint = 2;
+    uint32 start_layer = 3;
+    uint32 end_layer = 4;
+    string token = 5;
+}
+
+message WorkerLlmInferResponse {
+    bool success = 1;
+    string status_message = 2;
+    string request_id = 3;
+    string model_id = 4;
+    string content = 5;
+    // "stop" or "length"
+    string finish_reason = 6;
+    uint32 prompt_tokens = 7;
+    uint32 completion_tokens = 8;
+    string worker_id = 9;
+    // The GGUF quantization the answer was produced with, and the backend that ran it.
+    string quantization = 10;
+    string backend_id = 11;
+    // The Workers that computed the answer, in layer order, when the request named layer hops.
+    repeated string worker_chain = 12;
+}
+
+// One piece of a streamed answer. The last chunk has done set and carries the counts, with any text left.
+message WorkerLlmInferChunk {
+    string delta_content = 1;
+    bool done = 2;
+    string finish_reason = 3;
+    uint32 prompt_tokens = 4;
+    uint32 completion_tokens = 5;
+    string worker_id = 6;
+    // As in WorkerLlmInferResponse, on the final chunk.
+    repeated string worker_chain = 7;
+    // Shared layers only: the generated tokens this chunk adds, which let another Worker go on after it.
+    repeated int32 tokens = 8;
+}
+
+service WorkerLlmService {
+    rpc Infer(WorkerLlmInferRequest) returns (WorkerLlmInferResponse);
+    rpc InferStream(WorkerLlmInferRequest) returns (stream WorkerLlmInferChunk);
+    // Reads how likely this Worker's model finds an answer another Worker gave. Nodepool asks only the verifiers its
+    // operator named.
+    rpc Score(WorkerLlmScoreRequest) returns (WorkerLlmScoreResponse);
+}
+
+message WorkerLlmScoreRequest {
+    string token = 1;
+    string check_id = 2;
+    string model_id = 3;
+    // Exactly one of messages or prompt, as in WorkerLlmInferRequest.
+    repeated LlmChatMessage messages = 4;
+    string prompt = 5;
+    string answer = 6;
+    uint32 max_tokens = 7;
+    // Picks where in a longer answer the second half of the scored tokens is taken. The first half is its start.
+    uint32 offset = 8;
+}
+
+message LlmTokenLogprob {
+    int32 token = 1;
+    float logprob = 2;
+}
+
+message LlmScoredToken {
+    int32 token = 1;
+    // Most likely first. Empty where the model would end the answer.
+    repeated LlmTokenLogprob top = 2;
+}
+
+message WorkerLlmScoreResponse {
+    uint32 answer_tokens = 1;
+    repeated LlmScoredToken tokens = 2;
+}
+
+// Between the Workers of one account that share a model's layers. Hidden states go from each Worker to the next one,
+// and the last Worker sends the sampled tokens straight to the first.
+service LlmLayerService {
+    // The first message opens the run. The call ends when the sender closes it, or fails when this Worker or a
+    // later one does; metadata `x-hivemind-failed-worker` then names the Worker.
+    rpc Run(stream LlmLayerInput) returns (LlmLayerRunSummary);
+    // The tokens the last Worker samples in a run.
+    rpc Results(LlmLayerResultsRequest) returns (stream LlmLayerResult);
+}
+
+message LlmLayerOpen {
+    string request_id = 1;
+    // Differs for each attempt at the same request.
+    string run_id = 2;
+    string model_id = 3;
+    // The receiving Worker first, then the ones after it.
+    repeated LlmLayerHop path = 4;
+    float temperature = 5;
+    float top_p = 6;
+    uint32 seed = 7;
+}
+
+message LlmLayerStates {
+    uint32 position = 1;
+    // The last token of these states gets a sampled successor.
+    bool sample = 2;
+    // Little-endian f32 values, one row per token.
+    bytes hidden = 3;
+}
+
+message LlmLayerInput {
+    oneof input {
+        LlmLayerOpen open = 1;
+        LlmLayerStates states = 2;
+    }
+}
+
+message LlmLayerRunSummary {}
+
+message LlmLayerResultsRequest {
+    string request_id = 1;
+    string run_id = 2;
+    string model_id = 3;
+    // The last Worker of the path.
+    LlmLayerHop hop = 4;
+}
+
+message LlmLayerResult {
+    int32 token = 1;
+}
+
+// Sealed shard transport. Every Worker call is outbound and authenticated with
+// its own token; Nodepool only ever handles ciphertext.
+message StoragePollRequest {
+    string token = 1;
+    string worker_id = 2;
+}
+
+message StorageJob {
+    string kind = 1; // upload | store | return | delete | handover
+    string object_id = 2;
+    uint32 shard_index = 3;
+    string sha256 = 4; // sealed object digest for upload, shard digest otherwise
+    bytes bytes = 5;   // store jobs only
+    // handover only: size of the saved tensor `sha256` names. It goes back whole through PutShard.
+    int64 size_bytes = 6;
+}
+
+message StoragePollResponse {
+    repeated StorageJob jobs = 1;
+}
+
+message PutShardRequest {
+    string token = 1;
+    string worker_id = 2;
+    string object_id = 3;
+    uint32 shard_index = 4;
+    bytes bytes = 5;
+}
+
+message ConfirmShardRequest {
+    string token = 1;
+    string worker_id = 2;
+    string object_id = 3;
+    uint32 shard_index = 4;
+    string sha256 = 5;
+    bool deleted = 6;
+}
+
+message StorageAck {
+    bool accepted = 1;
+}
+
+// Owner retrieval. Asking also asks the storing Workers to send their shards.
+message FetchOutputRequest {
+    string token = 1;
+    string task_id = 2;
+    string name = 3;
+    optional uint32 shard_index = 4; // set to receive that shard's bytes
+}
+
+message FetchOutputResponse {
+    string sealed_sha256 = 1;
+    int64 sealed_size = 2;
+    repeated uint32 available_shards = 3;
+    bytes bytes = 4;
+    int64 expires_at_unix_ms = 5;
+}
+
+service OutputStorageService {
+    rpc Poll(StoragePollRequest) returns (StoragePollResponse);
+    rpc PutShard(PutShardRequest) returns (StorageAck);
+    rpc Confirm(ConfirmShardRequest) returns (StorageAck);
+    rpc FetchOutput(FetchOutputRequest) returns (FetchOutputResponse);
+}
+
+// Administrator-only view of the re-runs of sampled managed tasks. A verdict changes no settlement.
+service SpotCheckService {
+    rpc ListSpotChecks(ListSpotChecksRequest) returns (ListSpotChecksResponse);
+    // Sampled model answers that a verifier Worker scored.
+    rpc ListAnswerChecks(ListAnswerChecksRequest) returns (ListAnswerChecksResponse);
+}
+
+message ListAnswerChecksRequest {
+    string token = 1;
+    uint32 limit = 2;
+}
+
+message AnswerCheckEntry {
+    string request_id = 1;
+    string model_id = 2;
+    string worker_id = 3;
+    // "consistent", "suspicious", or "unverified" with the reason.
+    string verdict = 4;
+    string reason = 5;
+    double mean_excess_gap = 6;
+    uint32 scored_tokens = 7;
+    // Tokens in the answer's text, and the count its Worker reported.
+    uint32 answer_tokens = 8;
+    uint32 claimed_tokens = 9;
+    string verifier = 10;
+    int64 checked_at_unix = 11;
+}
+
+// The last 30 days of one Worker and model. The average separates builds too close to tell apart by one answer.
+message AnswerCheckWorker {
+    string worker_id = 1;
+    string model_id = 2;
+    string quantization = 3;
+    string verifier_quantization = 4;
+    uint32 answers = 5;
+    uint32 suspicious = 6;
+    // Weighted by scored tokens.
+    double mean_excess_gap = 7;
+    uint64 answer_tokens = 8;
+    uint64 claimed_tokens = 9;
+    // The average is above what an honest Worker reaches, over enough answers by a verifier with the same build.
+    bool likely_cheaper_build = 10;
+}
+
+message ListAnswerChecksResponse {
+    repeated AnswerCheckEntry checks = 1;
+    repeated AnswerCheckWorker workers = 2;
+}
+
+message ListSpotChecksRequest {
+    string token = 1;
+    uint32 limit = 2;
+}
+
+message SpotCheckEntry {
+    string task_id = 1;
+    string verdict = 2;
+    string verifier = 3;
+    int64 checked_at_unix = 4;
+}
+
+message ListSpotChecksResponse {
+    repeated SpotCheckEntry checks = 1;
 }

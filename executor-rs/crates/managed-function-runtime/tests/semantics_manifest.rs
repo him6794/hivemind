@@ -295,4 +295,4 @@ fn managed_function_v1_manifest_matches_budget_profile_and_cost_vectors() {
 }
 
 const EXPECTED_V1_MANIFEST_SHA256: &str =
-    "4740939e9ad6dbd2dd0de54c090e63776d114f192bcfd852f0bcd49df7335b5e";
+    "0c31a33e7e7325593a3619f569f15d1b1e5f9cc2b6cd162376de697421ccff02";

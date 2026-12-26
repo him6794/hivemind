@@ -2,6 +2,7 @@
 
 use hivemind_proto::job_service_client::JobServiceClient;
 use hivemind_proto::llm_inference_service_client::LlmInferenceServiceClient;
+use hivemind_proto::output_storage_service_client::OutputStorageServiceClient;
 use hivemind_proto::{
     general_compute_artifact_service_client::GeneralComputeArtifactServiceClient,
     master_node_service_client::MasterNodeServiceClient,
@@ -23,12 +24,13 @@ use hivemind_proto::{
     ListAdminWorkerTrustRequest, ListAdminWorkerTrustResponse, ListApiTokensRequest,
     ListApiTokensResponse, ListJobItemsRequest, ListJobItemsResponse, ListJobsRequest,
     ListJobsResponse, ListWorkersRequest, ListWorkersResponse, LoginRequest, LoginResponse,
-    QuoteTaskRequest, QuoteTaskResponse, RegisterUserRequest, RegisterUserResponse,
-    RegisterWorkerNodeRequest, RemoveWorkerRequest, ResourceSpec as ProtoResourceSpec,
-    RevokeApiTokenRequest, RevokeApiTokenResponse, StatusResponse, StopTaskRequest,
-    StopTaskResponse, TasklogRequest, TasklogResponse, UpdateProviderWorkerSettingsRequest,
-    UpdateProviderWorkerSettingsResponse, UpdateWorkerTrustControlRequest,
-    UpdateWorkerTrustControlResponse, UploadTaskRequest, UploadTaskResponse,
+    LogoutRequest, LogoutResponse, QuoteTaskRequest, QuoteTaskResponse, RegisterUserRequest,
+    RegisterUserResponse, RegisterWorkerNodeRequest, RemoveWorkerRequest,
+    ResourceSpec as ProtoResourceSpec, RevokeApiTokenRequest, RevokeApiTokenResponse,
+    StatusResponse, StopTaskRequest, StopTaskResponse, TasklogRequest, TasklogResponse,
+    UpdateProviderWorkerSettingsRequest, UpdateProviderWorkerSettingsResponse,
+    UpdateWorkerTrustControlRequest, UpdateWorkerTrustControlResponse, UploadTaskRequest,
+    UploadTaskResponse,
 };
 use hivemind_proto::{ClaimDailyAllowanceRequest, ClaimDailyAllowanceResponse};
 use hivemind_proto::{VerifyEmailRequest, VerifyEmailResponse};
@@ -45,11 +47,12 @@ struct ConnectedClients {
     node_mgr: NodeManagerServiceClient<Channel>,
     artifact: GeneralComputeArtifactServiceClient<Channel>,
     job: JobServiceClient<Channel>,
+    output: OutputStorageServiceClient<Channel>,
     llm: LlmInferenceServiceClient<Channel>,
 }
 
 /// The resource and budget fields of a job, as the client sends them.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JobSpec {
     pub per_item_max_cpt: i64,
     pub job_max_cpt: i64,
@@ -60,6 +63,9 @@ pub struct JobSpec {
     pub gpu_memory_gb: i64,
     pub storage_gb: i64,
     pub host_count: i32,
+    /// Empty for a job without a reduce step.
+    pub reduce_source: String,
+    pub nodes: Vec<hivemind_proto::JobNode>,
 }
 
 /// Lazy nodepool gRPC client for user-deployed masters.
@@ -116,6 +122,9 @@ impl GrpcClient {
         let endpoint = hivemind_client_runtime::normalize_nodepool_endpoint(&endpoint);
         let endpoint = Endpoint::from_shared(format!("http://{endpoint}"))?
             .connect_timeout(Duration::from_secs(5))
+            // A request in progress notices when the way to Nodepool is gone.
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10))
             .http2_adaptive_window(true);
         let channel = endpoint.connect().await?;
         // Task package uploads can be large; raise client decode/encode limits.
@@ -126,6 +135,8 @@ impl GrpcClient {
                 .max_decoding_message_size(max_msg)
                 .max_encoding_message_size(max_msg),
             node_mgr: NodeManagerServiceClient::new(channel.clone()),
+            output: OutputStorageServiceClient::new(channel.clone())
+                .max_decoding_message_size(max_msg),
             job: JobServiceClient::new(channel.clone())
                 .max_decoding_message_size(max_msg)
                 .max_encoding_message_size(max_msg),
@@ -145,6 +156,13 @@ impl GrpcClient {
     pub async fn reset(&self) {
         let mut guard = self.inner.lock().await;
         *guard = None;
+    }
+
+    /// Use this endpoint from now on, and keep the connection when it already goes there.
+    pub async fn use_endpoint(&self, endpoint: String) {
+        if *self.endpoint.lock().await != endpoint {
+            self.set_endpoint(endpoint).await;
+        }
     }
 
     /// Update the nodepool endpoint discovered after VPN join and drop any stale channel.
@@ -191,6 +209,7 @@ impl GrpcClient {
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
         if let Err(err) = self.ensure_connected().await {
+            hivemind_client_runtime::distrust_endpoint(hivemind_client_runtime::ClientRole::Master);
             let endpoint = self.endpoint.lock().await.clone();
             return Err(Status::new(
                 Code::Unavailable,
@@ -203,7 +222,12 @@ impl GrpcClient {
                 .clone()
                 .expect("ensure_connected populates the client")
         };
-        f(clients).await
+        let result = f(clients).await;
+        if matches!(&result, Err(status) if status.code() == Code::Unavailable) {
+            hivemind_client_runtime::distrust_endpoint(hivemind_client_runtime::ClientRole::Master);
+            self.reset().await;
+        }
+        result
     }
 
     // ---- UserService ----
@@ -294,6 +318,8 @@ impl GrpcClient {
                     gpu_memory_gb: spec.gpu_memory_gb,
                     storage_gb: spec.storage_gb,
                     host_count: spec.host_count,
+                    reduce_source: spec.reduce_source,
+                    nodes: spec.nodes,
                 }))
                 .await
                 .map(|r| r.into_inner())
@@ -312,6 +338,48 @@ impl GrpcClient {
             clients
                 .job
                 .get_job(Request::new(GetJobRequest { token, job_id }))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
+    pub async fn fetch_output(
+        &mut self,
+        task_id: &str,
+        name: &str,
+        shard_index: Option<u32>,
+        token: &str,
+    ) -> Result<hivemind_proto::FetchOutputResponse, tonic::Status> {
+        let request = hivemind_proto::FetchOutputRequest {
+            token: token.to_string(),
+            task_id: task_id.to_string(),
+            name: name.to_string(),
+            shard_index,
+        };
+        self.with_clients(|mut clients| async move {
+            clients
+                .output
+                .fetch_output(Request::new(request))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
+    pub async fn list_task_outputs(
+        &mut self,
+        task_id: &str,
+        token: &str,
+    ) -> Result<hivemind_proto::ListTaskOutputsResponse, tonic::Status> {
+        let request = hivemind_proto::ListTaskOutputsRequest {
+            token: token.to_string(),
+            task_id: task_id.to_string(),
+        };
+        self.with_clients(|mut clients| async move {
+            clients
+                .artifact
+                .list_task_outputs(Request::new(request))
                 .await
                 .map(|r| r.into_inner())
         })
@@ -408,6 +476,19 @@ impl GrpcClient {
         .await
     }
 
+    /// Ends the sign-in session of this token everywhere.
+    pub async fn logout(&mut self, token: &str) -> Result<LogoutResponse, tonic::Status> {
+        let token = token.to_string();
+        self.with_clients(|mut clients| async move {
+            clients
+                .user
+                .logout(Request::new(LogoutRequest { token }))
+                .await
+                .map(|r| r.into_inner())
+        })
+        .await
+    }
+
     pub async fn list_api_tokens(
         &mut self,
         token: &str,
@@ -477,6 +558,8 @@ impl GrpcClient {
         managed_consensus_version: u32,
         managed_replica_count: u32,
         managed_quorum: u32,
+        p2p_artifacts: bool,
+        output_storage: (Vec<u8>, Vec<u8>, i64),
     ) -> Result<UploadTaskResponse, tonic::Status> {
         let task_id = task_id.to_string();
         let torrent = torrent.to_string();
@@ -493,6 +576,9 @@ impl GrpcClient {
             clients
                 .master
                 .upload_task(Request::new(UploadTaskRequest {
+                    output_recipient_key: output_storage.0,
+                    output_salt: output_storage.1,
+                    output_retention_secs: output_storage.2,
                     task_id,
                     torrent,
                     requirements: Some(requirements),
@@ -511,6 +597,7 @@ impl GrpcClient {
                     managed_consensus_version,
                     managed_replica_count,
                     managed_quorum,
+                    p2p_artifacts,
                 }))
                 .await
                 .map(|r| r.into_inner())

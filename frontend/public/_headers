@@ -7,3 +7,9 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
   Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+
+# Signed update metadata and packages for the Worker's automatic updates. The metadata changes with
+# every release, so it must never come from a cache, or an installed Worker would not see a new
+# release. The headers carry no trust: the Worker accepts these files only when their signatures verify.
+/updates/*
+  Cache-Control: no-store

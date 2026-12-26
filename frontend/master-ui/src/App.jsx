@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -13,10 +13,15 @@ import {
   Send,
   Sun,
   MessageSquare,
+  KeyRound,
+  Layers,
   Workflow,
 } from 'lucide-react';
 import { LlmChatPanel } from './LlmChatPanel.jsx';
-import { PipelinesPanel } from './PipelinesPanel.jsx';
+import { JobsPanel } from './JobsPanel.jsx';
+import { TokensPanel } from './TokensPanel.jsx';
+import { SavedOutputs } from './SavedOutputs.jsx';
+import { PipelineRunCard } from './PipelineRunCard.jsx';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -30,7 +35,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/shadcn-utils';
 import './console.css';
 import { LocaleSelect, useLocale } from './LocaleProvider.jsx';
-import { errorMessage, localeError, message } from './locale.mjs';
+import { errorMessage, failureStatus, localeError, message } from './locale.mjs';
 import { artifactFilenameFromContentDisposition } from './artifactDownloadPolicy.mjs';
 import {
   clearStoredSession,
@@ -38,6 +43,11 @@ import {
   saveStoredSession,
   shouldLogoutForUnauthorizedRequest,
 } from './authSession.mjs';
+import {
+  WEBSITE_SIGN_IN_DISABLED_CODE,
+  parseMasterSignInStart,
+  pollMasterSignIn,
+} from './masterSignIn.mjs';
 import { createTaskId, validateTaskId } from './taskIdPolicy.mjs';
 import {
   isManagedGpuResult,
@@ -55,6 +65,7 @@ import {
   dryRunSignature,
   estimateWarnings,
   interpretDryRun,
+  sendBlockReason,
   suggestedCap,
 } from './dryRunPolicy.mjs';
 import {
@@ -62,6 +73,9 @@ import {
   resourceFields,
   resourcePriceFromQuote,
   resourceQuoteRequest,
+  encodeWasm,
+  runtimeOf,
+  WASM_MAX_BYTES,
 } from './taskRequest.mjs';
 import { OUTPUT_PREVIEW_CHARS, taskOutputFilename, taskOutputView } from './taskOutputView.mjs';
 import { createBalanceRefreshController, parseCptBalance } from './accountBalance.mjs';
@@ -187,7 +201,6 @@ export default function MasterApp() {
   const apiBase = String(import.meta.env.VITE_API_BASE || '').trim().replace(/\/$/, '');
 
   const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
   const [token, setToken] = useState('');
   const [status, setStatus] = useState('Please log in to manage tasks');
   const [startupStatus, setStartupStatus] = useState({ state: 'checking', phase: 'starting' });
@@ -198,6 +211,7 @@ export default function MasterApp() {
   const [loadedTasksToken, setLoadedTasksToken] = useState('');
   const [tasksLoadError, setTasksLoadError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const [signInUrl, setSignInUrl] = useState('');
   const [submitLoading, setSubmitLoading] = useState(false);
   const [logLoading, setLogLoading] = useState(null);
   const [resultLoading, setResultLoading] = useState(null);
@@ -206,12 +220,15 @@ export default function MasterApp() {
   const [lastRefresh, setLastRefresh] = useState(null);
   const [balance, setBalance] = useState(null);
   const [balanceError, setBalanceError] = useState('');
+  // A compiled program chosen as a file. While there is one, it is the program instead of the text.
+  const [wasmProgram, setWasmProgram] = useState(null);
   const [sourceError, setSourceError] = useState(null);
   const vpnReadyToken = useRef('');
   const tokenRef = useRef('');
   const balanceRefresh = useRef(null);
   const startupController = useRef(null);
   const setupController = useRef(null);
+  const signInController = useRef(null);
   const startupEffectEpoch = useRef(0);
   const sessionApplied = useRef(false);
 
@@ -231,7 +248,8 @@ export default function MasterApp() {
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const resourceValues = { cpuScore, gpuScore, memoryGb, gpuMemoryGb, storageGb, hostCount };
   const currentDryRunSignature = useRef('');
-  currentDryRunSignature.current = dryRunSignature(taskSource, taskInput, resourceValues);
+  const program = wasmProgram ? wasmProgram.source : taskSource;
+  currentDryRunSignature.current = dryRunSignature(program, taskInput, resourceValues);
 
   const [tasks, setTasks] = useState([]);
   const [selectedTask, setSelectedTask] = useState('');
@@ -251,6 +269,11 @@ export default function MasterApp() {
       return {};
     }
   }
+
+  // The panels refresh from effects, so they need a function whose identity never changes.
+  const apiRef = useRef(null);
+  const panelApi = useCallback((...args) => apiRef.current(...args), []);
+  apiRef.current = api;
 
   async function api(method, path, body, authToken = token, parentSignal, timeoutMs = API_REQUEST_TIMEOUT_MS) {
     const headers = {};
@@ -289,7 +312,9 @@ export default function MasterApp() {
         if (path === '/api/login' && !authToken) {
           throw localeError('Username or password was not accepted.');
         }
-        if (shouldLogoutForUnauthorizedRequest(authToken, tokenRef.current)) logout();
+        if (shouldLogoutForUnauthorizedRequest(authToken, tokenRef.current)) {
+          logout(failureStatus('Session expired. Please log in again.'));
+        }
         throw localeError('Session expired. Please log in again.');
       }
       if (res.status >= 500) {
@@ -396,7 +421,7 @@ export default function MasterApp() {
         setSetupPhase('');
         setSetupErrorPhase(phase);
         setTasksLoadError(errorMessage(error, phase === 'tasks' ? 'Failed to load tasks' : 'Network connection failed'));
-        setStatus(message('Connection failed: {detail}', { detail: errorMessage(error, 'Please try again.') }));
+        setStatus(failureStatus('Connection failed: {detail}', { detail: errorMessage(error, 'Please try again.') }));
       },
     });
   }
@@ -429,6 +454,9 @@ export default function MasterApp() {
     setStatus(savedSession.token ? 'Session restored' : 'Please log in to manage tasks');
     setSessionReady(true);
   }, [startupStatus.state]);
+
+  // Leaving the page ends a sign-in that is still waiting for the website.
+  useEffect(() => () => signInController.current?.abort(), []);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -470,10 +498,38 @@ export default function MasterApp() {
     };
   }, [token]);
 
-  async function handleLogin(e) {
-    e.preventDefault();
+  // The console has no password form. Sign-in happens on the Hivemind website, which hands the
+  // session back to this console through the console's own control API.
+  async function startWebSignIn(signal) {
+    const request = createRequestTimeout(signal, COLD_NETWORK_REQUEST_TIMEOUT_MS);
+    let res;
+    let data;
+    try {
+      res = await fetch(`${apiBase}/api/auth/start`, { method: 'POST', signal: request.signal });
+      data = await readJson(res);
+    } catch {
+      if (signal?.aborted) throw localeError('Request cancelled');
+      if (request.didTimeout()) throw localeError('The request timed out. Please try again.');
+      throw localeError('Hivemind could not be reached. Check your connection and try again.');
+    } finally {
+      request.dispose();
+    }
+    if (!res.ok) {
+      if (data?.code === WEBSITE_SIGN_IN_DISABLED_CODE) {
+        throw localeError('Website sign-in is not available on this Master, because it is not connected to the Hivemind website.');
+      }
+      throw localeError('Sign-in could not be started. Try again.');
+    }
+    return { authorizeUrl: parseMasterSignInStart(data), statusKey: String(data.status_key || '') };
+  }
+
+  async function handleSignIn() {
+    if (loginLoading) return;
+    const controller = new AbortController();
+    signInController.current = controller;
     setLoginLoading(true);
-    setStatus('Signing in and connecting');
+    setSignInUrl('');
+    setStatus('Opening the Hivemind website to sign in');
     setupController.current?.cancel();
     vpnReadyToken.current = '';
     tokenRef.current = '';
@@ -488,34 +544,40 @@ export default function MasterApp() {
     setBalanceError('');
 
     try {
-      const { data } = await api(
-        'POST',
-        '/api/login',
-        { username, password },
-        '',
-        undefined,
-        COLD_NETWORK_REQUEST_TIMEOUT_MS,
-      );
-      if (!data.success || !data.token) {
-        throw taskResponseError(data, 'Login failed', false);
-      }
-
-      const ownerUsername = username.trim();
+      const { authorizeUrl, statusKey } = await startWebSignIn(controller.signal);
+      setSignInUrl(authorizeUrl);
+      // The browser may block a window that opens after the start answer. The link on the page opens the same address.
+      window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
+      setStatus('Waiting for you to authorize this console on the Hivemind website');
+      const authorization = await pollMasterSignIn({
+        readStatus: async ({ signal }) => (await api('GET', '/api/auth/status', undefined, statusKey, signal)).data,
+        signal: controller.signal,
+      });
       // The bearer JWT lives only in tab session storage: closing the Master
       // console discards it, so no reusable credential persists in the
       // browser profile.
       saveStoredSession(window.sessionStorage, SESSION_KEY, {
-        token: data.token,
-        username: ownerUsername,
+        token: authorization.token,
+        username: authorization.username,
       });
-      tokenRef.current = data.token;
-      setToken(data.token);
-      setUsername(ownerUsername);
+      tokenRef.current = authorization.token;
+      setToken(authorization.token);
+      setUsername(authorization.username);
+      setSignInUrl('');
     } catch (err) {
-      setStatus(message('Login failed: {detail}', { detail: errorMessage(err) }));
+      if (!controller.signal.aborted) {
+        setStatus(failureStatus('Login failed: {detail}', { detail: errorMessage(err) }));
+      }
     } finally {
+      if (signInController.current === controller) signInController.current = null;
       setLoginLoading(false);
     }
+  }
+
+  function cancelSignIn() {
+    signInController.current?.abort();
+    setSignInUrl('');
+    setStatus('Sign-in cancelled');
   }
 
   function retrySetup() {
@@ -536,17 +598,21 @@ export default function MasterApp() {
     } catch (error) {
       if (tokenRef.current !== token) return;
       setTasksLoadError(errorMessage(error, 'Failed to load tasks'));
-      setStatus(message('Refresh failed: {detail}', { detail: errorMessage(error, 'Failed to load tasks') }));
+      setStatus(failureStatus('Refresh failed: {detail}', { detail: errorMessage(error, 'Failed to load tasks') }));
     }
   }
 
   async function submitTask() {
-    if (!token || loadedTasksToken !== token || !taskSource.trim()) return;
+    if (!token || loadedTasksToken !== token || !program.trim()) return;
+    if (sendBlock) {
+      setStatus(failureStatus('Submission failed: {detail}', { detail: sendBlock }));
+      return;
+    }
     setSubmitLoading(true);
     setStatus('Submitting task...');
 
     try {
-      if (!taskSource.trim()) {
+      if (!program.trim()) {
         throw localeError('Function source is required');
       }
       if (!taskInput.trim()) {
@@ -572,8 +638,8 @@ export default function MasterApp() {
 
       const body = {
         task_id: validatedTaskId.taskId,
-        runtime: 'hcode',
-        task_source: taskSource,
+        runtime: runtimeOf(program),
+        task_source: program,
       };
       // hcode tasks carry their JSON input in the `torrent` field.
       if (taskInput.trim()) body.torrent = taskInput;
@@ -582,11 +648,12 @@ export default function MasterApp() {
 
       const { data } = await api('POST', '/api/tasks', body);
       if (!data.success) {
-        throw taskResponseError(data, 'Task submission failed', false);
+        throw taskResponseError(data, 'The task was not accepted.', false);
       }
 
       setTaskId('');
       setTaskSource('');
+      setWasmProgram(null);
       setTaskInput('');
       setSourceError(null);
       setTemplateId('');
@@ -598,10 +665,22 @@ export default function MasterApp() {
         setLastRefresh(Date.now());
       }
     } catch (err) {
-      setStatus(message('Submission failed: {detail}', { detail: errorMessage(err) }));
+      setStatus(failureStatus('Submission failed: {detail}', { detail: errorMessage(err) }));
     } finally {
       setSubmitLoading(false);
     }
+  }
+
+  async function chooseProgram(file) {
+    if (!file) return;
+    const source = file.size > WASM_MAX_BYTES ? null : encodeWasm(new Uint8Array(await file.arrayBuffer()));
+    if (!source) {
+      setSourceError('Choose a WebAssembly program (.wasm) of at most 1 MiB.');
+      return;
+    }
+    setWasmProgram({ name: file.name, source });
+    setTemplateId('');
+    setSourceError(null);
   }
 
   function applyTemplate(id) {
@@ -609,6 +688,7 @@ export default function MasterApp() {
     const template = SUBMIT_TEMPLATES.find((entry) => entry.id === id);
     if (!template) return;
     setTaskSource(template.source);
+    setWasmProgram(null);
     setTaskInput(template.input);
     setSourceError(null);
     setDryRun(null);
@@ -617,9 +697,9 @@ export default function MasterApp() {
   // Runs the function once on the Master host and prices the task from its usage.
   async function runDryRun() {
     if (!token || loadedTasksToken !== token) return;
-    const signature = dryRunSignature(taskSource, taskInput, resourceValues);
+    const signature = dryRunSignature(program, taskInput, resourceValues);
     const refuse = (detail) => setDryRun({ signature, view: { kind: 'rejected', detail } });
-    if (!taskSource.trim()) { refuse(message('Function source is required')); return; }
+    if (!program.trim()) { refuse(message('Function source is required')); return; }
     if (!taskInput.trim()) { refuse(message('Input JSON is required')); return; }
     try {
       JSON.parse(taskInput);
@@ -632,7 +712,7 @@ export default function MasterApp() {
       const { ok, status: httpStatus, data } = await api(
         'POST',
         DRY_RUN_PATH,
-        dryRunRequest(taskSource, taskInput),
+        dryRunRequest(program, taskInput),
         token,
         undefined,
         DRY_RUN_REQUEST_TIMEOUT_MS,
@@ -647,7 +727,7 @@ export default function MasterApp() {
           resourcePriceCpt = resourcePriceFromQuote(await api(
             'POST',
             QUOTE_PATH,
-            resourceQuoteRequest(taskSource, taskInput, resourceValues),
+            resourceQuoteRequest(program, taskInput, resourceValues),
           ));
         } catch {
           resourcePriceCpt = null;
@@ -664,7 +744,7 @@ export default function MasterApp() {
       });
     } catch (err) {
       if (tokenRef.current === token && currentDryRunSignature.current === signature) {
-        refuse(errorMessage(err, 'The dry run was not accepted.'));
+        refuse(errorMessage(err, 'The Master did not accept the dry run.'));
       }
     } finally {
       setDryRunLoading(false);
@@ -678,7 +758,7 @@ export default function MasterApp() {
       await window.navigator.clipboard.writeText(output);
       setStatus(message('Output copied'));
     } catch {
-      setStatus(message('Could not copy the output. Use Save output instead.'));
+      setStatus(failureStatus('Could not copy the output. Use Save output instead.'));
     }
   }
 
@@ -792,7 +872,7 @@ export default function MasterApp() {
     setCancelLoading(rawId);
     const validatedTaskId = validateTaskId(rawId);
     if (!validatedTaskId.ok) {
-      setStatus(validatedTaskId.message);
+      setStatus(failureStatus(validatedTaskId.message));
       setCancelLoading(null);
       return;
     }
@@ -800,7 +880,7 @@ export default function MasterApp() {
 
     try {
       const { ok, data } = await api('POST', `/api/tasks/${encodeURIComponent(id)}/stop`);
-      const failureMessage = taskResponseError(data, 'Task cancellation was rejected', ok);
+      const failureMessage = taskResponseError(data, 'The Master did not accept the stop request.', ok);
       if (failureMessage) {
         throw failureMessage;
       }
@@ -808,7 +888,7 @@ export default function MasterApp() {
       setLastRefresh(Date.now());
       setStatus(message('Task cancelled: {id}', { id }));
     } catch (err) {
-      setStatus(message('Cancel failed: {detail}', { detail: errorMessage(err) }));
+      setStatus(failureStatus('Cancel failed: {detail}', { detail: errorMessage(err) }));
     } finally {
       setCancelLoading(null);
     }
@@ -840,7 +920,7 @@ export default function MasterApp() {
     setDownloadLoading(rawId);
     const validatedTaskId = validateTaskId(rawId);
     if (!validatedTaskId.ok) {
-      setStatus(validatedTaskId.message);
+      setStatus(failureStatus(validatedTaskId.message));
       setDownloadLoading(null);
       return;
     }
@@ -855,7 +935,12 @@ export default function MasterApp() {
 
       if (!res.ok) {
         const data = await readJson(res);
-        throw new Error(data.message || data.status_message || `HTTP ${res.status}`);
+        const serverMessage = data.message || data.status_message;
+        throw serverMessage
+          ? new Error(serverMessage)
+          : localeError(res.status >= 500
+            ? 'Server error ({status}). Please try again later.'
+            : 'The request failed (HTTP {status}).', { status: res.status });
       }
 
       const blob = await res.blob();
@@ -872,14 +957,25 @@ export default function MasterApp() {
       setStatus(message('Artifact downloaded: {filename}', { filename }));
     } catch (err) {
       const detail = request.didTimeout() ? message('The download timed out. Please try again.') : errorMessage(err);
-      setStatus(message('Download failed: {detail}', { detail }));
+      setStatus(failureStatus('Download failed: {detail}', { detail }));
     } finally {
       request.dispose();
       setDownloadLoading(null);
     }
   }
 
-  function logout() {
+  function signOut() {
+    // Nodepool ends the session too, so a copy of the token stops working. This page signs out either way.
+    void fetch(`${apiBase}/api/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenRef.current || token}` },
+      keepalive: true,
+    }).catch(() => {});
+    logout();
+  }
+
+  // `notice` says why the session ended; a button click passes no notice.
+  function logout(notice = 'Please log in to manage tasks') {
     clearStoredSession(window.sessionStorage, SESSION_KEY);
     setupController.current?.cancel();
     vpnReadyToken.current = '';
@@ -897,7 +993,7 @@ export default function MasterApp() {
     setTaskLog('');
     setTaskResult('');
     setPendingCancel(null);
-    setStatus('Please log in to manage tasks');
+    setStatus(notice);
     setTaskSource('');
     setTaskInput('');
     setSourceError(null);
@@ -913,9 +1009,11 @@ export default function MasterApp() {
 
   const taskSnapshotReady = !!token && loadedTasksToken === token;
   // An answer is shown only for the exact source, input, and resources it was made for.
-  const dryRunView = dryRun && dryRun.signature === dryRunSignature(taskSource, taskInput, resourceValues)
+  const dryRunView = dryRun && dryRun.signature === dryRunSignature(program, taskInput, resourceValues)
     ? dryRun.view
     : null;
+  // Send task waits for a quote for this exact task, and for a cap that covers it.
+  const sendBlock = sendBlockReason({ view: dryRunView, maxCpt });
   const taskSummary = taskSnapshotReady
     ? tasks.reduce((summary, task) => {
         const status = String(task.status || task.Status || '').toUpperCase();
@@ -967,7 +1065,7 @@ export default function MasterApp() {
     );
   }
 
-  const isStatusError = /failed|expired/i.test(typeof status === 'string' ? status : status.key);
+  const isStatusError = status?.tone === 'error';
   const showStatus = !!token || loginLoading || isStatusError;
   const taskCountsCaption = tasksLoadError
     ? 'Last loaded snapshot'
@@ -999,7 +1097,7 @@ export default function MasterApp() {
               {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
             </Button>
             {token ? (
-              <Button type="button" variant="outline" onClick={logout}>
+              <Button type="button" variant="outline" onClick={() => signOut()}>
                 <LogOut aria-hidden="true" />{t("Sign out")}</Button>
             ) : null}
           </div>
@@ -1012,31 +1110,21 @@ export default function MasterApp() {
               <CardDescription>{t("Connect your Master console to your Hivemind account.")}</CardDescription>
             </CardHeader>
             <CardContent>
-              <form onSubmit={handleLogin} className="login-form">
-                <div className="field-stack">
-                  <Label htmlFor="master-username">{t("Username")}</Label>
-                  <Input
-                    id="master-username"
-                    autoComplete="username"
-                    value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                  />
-                </div>
-                <div className="field-stack">
-                  <Label htmlFor="master-password">{t("Password")}</Label>
-                  <Input
-                    id="master-password"
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                </div>
-                <Button type="submit" className="login-submit" disabled={loginLoading}>
+              <div className="login-form">
+                <p className="login-note">{t("Your password is entered on the Hivemind website, not in this console. Authorize this console there to continue.")}</p>
+                <Button type="button" className="login-submit" onClick={handleSignIn} disabled={loginLoading}>
                   {loginLoading ? <RefreshCw className="animate-spin" aria-hidden="true" /> : null}
-                  {loginLoading ? t("Signing in and connecting…") : t("Sign in")}
+                  {loginLoading ? t("Waiting for website authorization…") : t("Sign in with the Hivemind website")}
                 </Button>
-              </form>
+                {loginLoading ? (
+                  <Button type="button" variant="outline" onClick={cancelSignIn}>{t("Cancel")}</Button>
+                ) : null}
+                {signInUrl ? (
+                  <p className="login-note">
+                    {t("If no window opened,")} <a href={signInUrl} target="_blank" rel="noopener noreferrer">{t("open the sign-in page")}</a>
+                  </p>
+                ) : null}
+              </div>
             </CardContent>
           </Card>
         ) : (
@@ -1094,7 +1182,7 @@ export default function MasterApp() {
         {showStatus ? (
           <div
             className={cn('status-banner', isStatusError && 'status-banner-error')}
-            role="status"
+            role={isStatusError ? 'alert' : 'status'}
             aria-live="polite"
           >
             <span>{t(status)}</span>
@@ -1109,8 +1197,10 @@ export default function MasterApp() {
             <TabsList className="workspace-tabs-list" aria-label={t("Master workspace")}>
               <TabsTrigger value="tasks"><FileText aria-hidden="true" />{t("Tasks")}</TabsTrigger>
               <TabsTrigger value="submit"><Send aria-hidden="true" />{t("Submit")}</TabsTrigger>
+              <TabsTrigger value="jobs"><Layers aria-hidden="true" />{t("Jobs")}</TabsTrigger>
               <TabsTrigger value="llm"><MessageSquare aria-hidden="true" />{t("LLM Chat")}</TabsTrigger>
               <TabsTrigger value="pipelines"><Workflow aria-hidden="true" />{t("Pipelines")}</TabsTrigger>
+              <TabsTrigger value="tokens"><KeyRound aria-hidden="true" />{t("API tokens")}</TabsTrigger>
             </TabsList>
 
             <TabsContent value="tasks" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
@@ -1281,6 +1371,7 @@ export default function MasterApp() {
                   </div>
                 </CardHeader>
                 <CardContent className="detail-grid">
+                  <SavedOutputs taskId={selectedTask} api={panelApi} token={token} />
                   <section className="detail-pane" aria-label={t("Task log")}>
                     <h3><FileText aria-hidden="true" />{t("Log")}</h3>
                     <pre>{logLoading ? t("Loading log…") : t(taskLog || '(No output yet)')}</pre>
@@ -1330,21 +1421,40 @@ export default function MasterApp() {
                       />
                     </div>
                     <div className="field-stack">
-                      <Label htmlFor="task-source">{t("Function source (hcode)")}</Label>
-                      <Textarea
-                        id="task-source"
-                        value={taskSource}
-                        onChange={(event) => {
-                          setTaskSource(event.target.value);
-                          setSourceError(event.target.value.trim() ? null : 'Function source is required');
-                        }}
-                        placeholder={t("Write an hcode function. It reads its data through the input variable.")}
-                        spellCheck={false}
-                        rows={8}
-                        aria-invalid={!!sourceError}
-                        aria-describedby={sourceError ? 'task-source-error' : undefined}
-                        className={cn(sourceError && 'border-destructive focus-visible:ring-destructive')}
-                      />
+                      <Label htmlFor="task-source">{wasmProgram ? t("Program") : t("Function source (hcode)")}</Label>
+                      {wasmProgram ? (
+                        <div className="program-file">
+                          <span>{wasmProgram.name}</span>
+                          <Button type="button" variant="outline" size="sm" onClick={() => setWasmProgram(null)}>{t("Remove")}</Button>
+                        </div>
+                      ) : (
+                        <Textarea
+                          id="task-source"
+                          value={taskSource}
+                          onChange={(event) => {
+                            setTaskSource(event.target.value);
+                            setSourceError(event.target.value.trim() ? null : 'Function source is required');
+                          }}
+                          placeholder={t("Write an hcode function. It reads its data through the input variable.")}
+                          spellCheck={false}
+                          rows={8}
+                          aria-invalid={!!sourceError}
+                          aria-describedby={sourceError ? 'task-source-error' : undefined}
+                          className={cn(sourceError && 'border-destructive focus-visible:ring-destructive')}
+                        />
+                      )}
+                      {wasmProgram ? null : (
+                        <div className="program-file">
+                          <Label htmlFor="task-program">{t("Or run a compiled program (.wasm)")}</Label>
+                          <input
+                            id="task-program"
+                            type="file"
+                            accept=".wasm,application/wasm"
+                            onChange={(event) => { void chooseProgram(event.target.files?.[0]); event.target.value = ''; }}
+                          />
+                        </div>
+                      )}
+                      <p className="form-note">{t("A compiled program reads the input data from standard input and prints its result. Build it for wasm32-wasip1. It has no files and no network.")}</p>
                       {sourceError ? <p id="task-source-error" className="field-error" role="alert">{t(sourceError)}</p> : null}
                     </div>
                     <div className="field-stack">
@@ -1369,7 +1479,7 @@ export default function MasterApp() {
                           type="button"
                           variant="outline"
                           onClick={() => void runDryRun()}
-                          disabled={dryRunLoading || loadedTasksToken !== token || !taskSource.trim() || !taskInput.trim()}
+                          disabled={dryRunLoading || loadedTasksToken !== token || !program.trim() || !taskInput.trim()}
                         >
                           <Play aria-hidden="true" />{dryRunLoading ? t("Running…") : t("Check and price")}
                         </Button>
@@ -1412,8 +1522,11 @@ export default function MasterApp() {
                       </div>
                     </details>
                     <p className="form-note">{t("Three Worker replicas share this task-wide cap through a deterministic split. It includes the platform fee; automatic paid retries are disabled until a funded platform treasury is available, so retry work is not charged to you.")}</p>
+                    {sendBlock && program.trim() && taskInput.trim() ? (
+                      <p className="form-note" role="status">{t(sendBlock)}</p>
+                    ) : null}
                     <div className="submit-actions">
-                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !taskSource.trim() || !!sourceError}>
+                      <Button type="submit" disabled={submitLoading || loadedTasksToken !== token || !program.trim() || !!sourceError || !!sendBlock}>
                         <Send aria-hidden="true" />{submitLoading ? t("Sending…") : t("Send task")}
                       </Button>
                     </div>
@@ -1422,12 +1535,21 @@ export default function MasterApp() {
               </Card>
             </TabsContent>
 
-            <TabsContent value="llm" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
-              <LlmChatPanel token={token} apiBaseOrigin={window.location.origin} />
+            <TabsContent value="jobs" className="workspace-panel">
+              <JobsPanel token={token} api={panelApi} active={activeTab === 'jobs'} />
+            </TabsContent>
+
+            <TabsContent value="tokens" className="workspace-panel">
+              <TokensPanel token={token} api={panelApi} active={activeTab === 'tokens'} />
+            </TabsContent>
+
+            {/* Stays mounted while another tab is open, so a conversation survives switching tabs. */}
+            <TabsContent value="llm" forceMount hidden={activeTab !== 'llm'} className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
+              <LlmChatPanel token={token} apiBase={apiBase} />
             </TabsContent>
 
             <TabsContent value="pipelines" className="workspace-panel animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
-              <PipelinesPanel />
+              <PipelineRunCard token={token} api={panelApi} />
             </TabsContent>
           </Tabs>
         ) : null}

@@ -14,6 +14,8 @@ pub const JOB_CREATE_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn create_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config.server.master_cors_allowed_origins);
+    // Browser sign-in keeps its own state: the browser holds no token until the flow completes.
+    let web_auth = super::web_auth::router(state.config.clone());
 
     let public = Router::new()
         .route("/health", get(super::handlers::health_check))
@@ -28,6 +30,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/vpn/bootstrap", post(super::handlers::bootstrap_vpn))
         .route("/api/vpn/status", get(super::handlers::vpn_status))
         .route("/api/balance", get(super::handlers::get_balance))
+        .route("/api/logout", post(super::handlers::logout))
         .route(
             "/api/admin/billing/overview",
             get(super::handlers::get_admin_billing_overview),
@@ -104,6 +107,19 @@ pub fn create_router(state: AppState) -> Router {
             "/api/jobs/:job_id/cancel",
             post(super::handlers::cancel_job),
         )
+        .route(
+            "/api/pipelines",
+            post(super::handlers::create_pipeline)
+                .layer(DefaultBodyLimit::max(JOB_CREATE_BODY_MAX_BYTES)),
+        )
+        .route(
+            "/api/pipelines/:pipeline_id",
+            get(super::handlers::get_pipeline),
+        )
+        .route(
+            "/api/pipelines/:pipeline_id/cancel",
+            post(super::handlers::cancel_job),
+        )
         .route("/api/tasks/quote", post(super::handlers::quote_task))
         .route(
             "/api/tasks/dry-run",
@@ -140,6 +156,14 @@ pub fn create_router(state: AppState) -> Router {
             get(super::handlers::get_task_log),
         )
         .route(
+            "/api/tasks/:task_id/outputs",
+            get(super::handlers::list_task_outputs),
+        )
+        .route(
+            "/api/tasks/:task_id/outputs/:name",
+            get(super::handlers::get_task_output),
+        )
+        .route(
             "/api/tasks/:task_id/result",
             get(super::handlers::get_task_result),
         )
@@ -148,12 +172,6 @@ pub fn create_router(state: AppState) -> Router {
             get(super::handlers::download_task_artifact),
         )
         .route("/api/tasks/:task_id/stop", post(super::handlers::stop_task))
-        .route("/v1/models", get(super::openai::list_models))
-        .route(
-            "/v1/chat/completions",
-            post(super::openai::chat_completions),
-        )
-        .route("/v1/completions", post(super::openai::legacy_completions))
         .route("/api/devices", get(super::openai::list_account_devices))
         .route(
             "/api/devices/:worker_id",
@@ -164,11 +182,33 @@ pub fn create_router(state: AppState) -> Router {
             mw::auth_middleware,
         ));
 
+    let openai = openai_routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            mw::auth_middleware,
+        ))
+        .layer(middleware::from_fn(super::openai_request::openai_errors));
+
     Router::new()
         .merge(public)
         .merge(protected)
+        .merge(openai)
         .layer(cors)
         .with_state(state)
+        .merge(web_auth)
+}
+
+/// The OpenAI-compatible routes, before sign-in is checked.
+pub(crate) fn openai_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/models", get(super::openai::list_models))
+        // A model id may contain slashes.
+        .route("/v1/models/*model_id", get(super::openai::get_model))
+        .route(
+            "/v1/chat/completions",
+            post(super::openai::chat_completions),
+        )
+        .route("/v1/completions", post(super::openai::legacy_completions))
 }
 
 pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
@@ -179,7 +219,13 @@ pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
 
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -211,6 +257,7 @@ mod tests {
     async fn vpn_routes_reject_missing_bearer_before_bootstrap() {
         let config = hivemind_config::HivemindConfig::default();
         let app = super::create_router(AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config,
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),
@@ -291,6 +338,7 @@ mod tests {
 
     fn task_route_app() -> Router {
         let state = AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:50051"),
             config: hivemind_config::HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),

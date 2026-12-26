@@ -238,6 +238,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-stack-smoke.
 
 執行瀏覽器 QA 前，將 `HIVEMIND_SITE_URL`、`HIVEMIND_MASTER_UI_URL`、`HIVEMIND_WORKER_UI_URL` 設為腳本輸出的 URL，再於 `frontend/` 執行 `npm run test:e2e`。Managed task success 需有足量 eligible Workers。
 
+每個角色收到 SIGTERM（`docker stop`、systemd）或 Ctrl+C 都會有序結束：Worker 先告知 Nodepool 自己要離線，不再接新任務，再用最多 6 秒做完手上的任務。9 秒內一定結束；再按一次 Ctrl+C 會立即結束。
+
+Compose 的 Master UI 與 Worker UI 預設只能從 `localhost` 或 `127.0.0.1` 開啟。要從其他主機名稱或網域開啟時，請設定 `MASTER_CORS_ALLOWED_ORIGINS`、`WORKER_CONTROL_CORS_ALLOWED_ORIGINS`，並以對應的 `VITE_API_BASE`、`VITE_WORKER_CONTROL_BASE` 重建介面。
+
+要在 Linux 上驗證整套 Compose（獨立的 project、volume 與 port，不影響既有的 stack），執行 `scripts/e2e-compose.sh up`、`test`、`down`。
+
 停止自己建立的 stack 可用 `docker compose down`；Compose 仍須有足以解析設定的 environment。`docker compose down -v` 會刪除 volumes；不要用它或 `make db-reset` 清理不明環境。
 
 <a id="configuration"></a>
@@ -286,6 +292,9 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | --- | --- | --- |
 | Nodepool gRPC | 50051 | 可信控制面；不是 browser API |
 | Worker gRPC | 50053 | Task callback／execution endpoint；需可被 Nodepool 路由 |
+| Worker 檔案傳輸 | 50054（僅內網） | Master／Worker 之間點對點傳任務檔案 |
+| Worker 分層推理 | 50055（僅內網） | 同一帳號的 Worker 合跑一個模型時互連 |
+| Worker 模型分享 | 18450（僅內網） | 預設開啟，提供模型下載；存取規則只開放這個埠。設 `LLM_HOST_SEED_LISTEN=off` 會停止分享，Nodepool 也就不再派推理請求給這台 Worker |
 | Master HTTP | 8082 | Master task gateway |
 | Worker control HTTP | `127.0.0.1:18080` | Standalone 綁定 loopback；Compose host mapping 需限制網路存取 |
 | Rust Website API | 8090 | 獨立 account／VPN API role |
@@ -325,7 +334,12 @@ JWT secret 不可使用 `CHANGE_ME_IN_PRODUCTION`，service validation 也要求
 | `MASTER_VPN_AUTHKEY`／`WORKER_VPN_AUTHKEY` | Optional unattended startup | Operator credentials；不存普通 browser session |
 | `HEADSCALE_LOGIN_SERVER` | Headscale control origin | 自動加入需搭配 Headscale auth key，不使用 client identity enrollment credential |
 | `VPN_STARTUP_TIMEOUT_SECS` | Default 120；可設定 1–300 秒 | Bounded Nodepool readiness deadline |
-| `WORKER_NODEPOOL_TOKEN` | Operator／已登入 registration flow 使用 | UI-driven registration 可初始為空；不是 public package 內嵌 token |
+| `WORKER_NODEPOOL_TOKEN` | Operator／已登入 registration flow 使用 | UI-driven registration 可初始為空；不是 public package 內嵌 token。沒有畫面的 Worker 設定後會自動加入內網 |
+| `HIVEMIND_MASTER_FILES_DIR`／`HIVEMIND_MASTER_FILES_MAX_GB` | Master 保管待傳檔案的位置與上限 | 任務結束後自動刪除；重啟後繼續提供 |
+| `HIVEMIND_METRICS_ADDR` | 未設定即關閉 | Nodepool 指標；只接受本機或內網位址。10 秒內的重複抓取共用同一份數字；讀不到的項目會略過，並計入 `hivemind_metrics_unreadable` |
+| `HIVEMIND_SPOT_CHECK_VERIFIERS` 等 | 未設定即關閉 | 抽樣重算；見 `.env.example`。每台驗證機各自一次重算一筆，連續做到沒有待查任務為止 |
+| `HIVEMIND_LLM_CHECK_RATE_BPS`／`HIVEMIND_LLM_CHECK_VERIFIERS` | 未設定即關閉 | 抽查其他帳號 Worker 的模型回答；結果用 `hivemind spot-check answers` 查詢。驗證用的 Worker 會看到被抽到的提示與回答，只能用營運者自己的機器 |
+| `LLM_HOST_ISOLATION` | `required` | Windows 用 AppContainer；Linux 需安裝 `runc` 或 `crun`。目前 Linux 隔離不支援 GPU |
 | `HIVEMIND_WORKER_STATE_ROOT` | Durable Worker state directory override | Absolute persistent path；stop-fence state 不應當 temp 刪除 |
 | `EXECUTOR_SANDBOX_DIR` | `./sandbox` | Sandbox working root，不是安全隔離本身 |
 | `EXECUTOR_SANDBOX_MODE` | Normal env-loading route 預設 `production` | `HivemindConfig::default()` 為 `dev`；環境 loader 預設 `production`，依載入路徑判定 |
@@ -387,14 +401,22 @@ Operator 可選擇使用 role-scoped `MASTER_VPN_AUTHKEY`／`WORKER_VPN_AUTHKEY`
 
 Readiness 有 bounded timeout；VPN 不可用時應 fail closed，而不是改走另一個未驗證 endpoint。直接 gRPC、port forwarding 或已 enrolled peer 可以診斷部分問題，但不是完整 authenticated external enrollment 證據。
 
+Windows、Linux 與 macOS 的 Master／Worker 內建 overlay client，不需另裝 VPN。
+存取規則在 `deploy/headscale/policy.hujson`。先用 `scripts/apply-headscale-policy.sh`
+幫現有節點上標籤，再設定 Headscale 的 `policy.path` 並重啟；沒有規則時，內網節點彼此全部可連。
+
 ### 6.4 本機 session 與 credential 安全
 
 本機 UI 的 bearer session 與 native bridge 有自己的邊界；不要將它誤描述成 WebView 自動具有 Nodepool 權限。
 
 - 官網 token 僅存於 memory；Master／Worker token 存於 tab-scoped `sessionStorage`，可在同一 tab reload restore。三者不把新的 bearer 存入 `localStorage`，也不使用 httpOnly cookie 或 OS credential vault；theme preference 另行持久化。
-- Browser logout 只清 UI session，不是 server-side token revocation，也不會自動停止 Worker 已啟動的 backend loops／執行分享。
+- 在 Master UI 或官網登出，會在 Nodepool 結束該次登入，token 立即失效；同帳號的其他登入不受影響。例外：Master 仍用這次登入傳送任務檔案時，只清除畫面上的登入，token 到期前仍有效。
+- 在 Worker UI 登出只清除畫面上的登入，因為背景分享仍使用它；不會停止已啟動的分享。
+- 同一帳號連續輸錯密碼 10 次後會暫停驗證密碼，之後每 90 秒恢復一次機會；登入、綁定信箱與改密碼共用這個次數。已登入的裝置不受影響。次數只存在記憶體，Nodepool 重啟後歸零。
 - User JWT default TTL 是 24 小時，依 configuration 可變；不是永遠有效。現有 `RefreshToken` RPC 重編相同 claims，沒有延長 `exp`；HTTP surfaces 也沒有一般 refresh route。
 - Master 本機 middleware 會讀 claims／expiry 做 routing／quota，不持平台 signing secret；Worker local status 某些路徑只看 Bearer presence。最終 authorization 仍須 Nodepool 驗證，不能把 local UI accepted state 當簽章已驗證。
+- Master 與 Worker 的本機介面只接受以 IP、`localhost`、單一主機名稱（例如 Docker 的 `master`）或 `.local`／`.internal`／`.home.arpa` 開啟，也拒絕其他網站發出的請求，避免惡意網頁取得剛登入的 token。以自己的網域（反向代理、Tailscale 名稱）開啟時會看到 403，請把網域加入 `HIVEMIND_ALLOWED_HOSTS`（逗號分隔）；CORS 允許清單中的網域會自動接受。
+- 瀏覽器登入的結果只交給發起登入的那個頁面：`/api/auth/start` 回傳 `status_key`，`/api/auth/status` 要以它作為 Bearer 才會回傳狀態與 token；其他人一律看到 `idle`。
 - 不保存 password、reusable Headscale key 或平台私鑰。
 - Windows singleton／named-pipe protocol 主要限制到同一 logon SID／role／UI port，**不驗證 executable identity**；same-logon malicious process 不在它的對抗保證內。
 - Native SHOW／Quit／window actions 不可被擴展成任意 host command surface。
@@ -467,7 +489,7 @@ choose(input);
 
 ### 7.3 型別、builtins 與語言限制
 
-CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed dict 和 `null`。CPU JSON input 的 numeric 欄位只接受可表示為 `i64` 的整數；共用 `Value` enum 的 `Float` 不用於此 runtime。
+CPU hcode 支援 signed `i64` integer、float、boolean、string、list、string-keyed dict、tensor 和 `null`。JSON input 的整數與小數都可使用。
 
 | 形式／builtin | 行為／限制 |
 | --- | --- |
@@ -479,7 +501,8 @@ CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed d
 | `// 註解` | CPU hcode；註解到行尾；字串內的 `//` 是文字 |
 | `for item in values { ... }` | 只迭代 list；沒有 range／dict／string iterator |
 | `and`／`or`／`not` | Boolean expressions；不是 JavaScript `&&`／`||` 語法 |
-| `+ - * /` 與比較 | Signed integer arithmetic；checked overflow，division by zero 失敗 |
+| `+ - * / %` 與比較 | 整數與 float；整數相除捨去小數，checked overflow，division by zero 失敗；混用時轉成 float |
+| `abs`／`min`／`max`／`sqrt`／`floor`／`ceil`／`round`／`exp`／`ln`／`pow`／`int`／`float` | CPU hcode；數值運算與轉換 |
 | `target[index]` | List／string 可用負 index 從尾端算，越界失敗；dict 用 string key |
 | `list_or_dict[index] = value;` | 可對 simple variable target 賦值；不能假定 arbitrary nested target 都可改 |
 | `len(value)` | String **UTF-8 byte length**、list item count、dict entry count |
@@ -498,10 +521,9 @@ CPU hcode 支援 signed `i64` integer、boolean、string、list、string-keyed d
 
 以下不在 CPU hcode 語法／host capability surface：
 
-- `while`、`break`、`continue`、`%`、member-dot access。
-- Comment syntax：lexer 只略過 whitespace；範例不要加入 `//`、`#` 或 `/* ... */`。
+- Member-dot access（`input.a`）；請用 `get(input, "a")`。
+- `#` 與 `/* ... */` 註解；只支援 `//`。
 - Import、filesystem、network、environment variables、subprocess、eval、reflection、DLL／native API。
-- CPU math builtins `abs`、`min`、`max`、`sqrt`、`floor`、`ceil`、`round`、`exp`、`ln`、`pow`；相關 float-enabled 實作屬於另一個 explicit context，不能直接列成 CPU hcode API。
 - GPU kernels／task-provided executable。
 
 可核對的 tracked source example：[examples/managed-add.hdsl](../examples/managed-add.hdsl)：
@@ -566,6 +588,34 @@ v0 manifest／metering／billing／canonical evidence 保持 frozen，以便讀�
 `model split` 依量測大小分層、分列，輸出原始碼、權重分片及寫好上限的管線。
 支援 linear、relu、gelu、softmax，輸入與最終輸出以樣本為列。
 完整格式、指令與聯邦訓練範例見 [管線與模型操作指南](PIPELINES_AND_MODELS.zh-TW.md)。
+
+Master 另有 `/api/pipelines`，由 Nodepool 依相依關係排程，送出後不必保持連線。
+見[由 Nodepool 執行的管線](PIPELINES_AND_MODELS.zh-TW.md#由-nodepool-執行的管線)。
+
+任務的 safetensors 檔案預設點對點傳輸：`submit --p2p auto` 在可行時由 Master
+直接傳給 Worker，`required` 不可行就拒絕，`off` 則經 Nodepool 暫存。
+
+### 7.8 編譯好的 WebAssembly 程式（`wasm-wasi-v1`）
+
+任何能編譯成 `wasm32-wasip1` 的語言都可以寫任務。程式從標準輸入讀取 JSON，並把結果印到標準輸出：
+
+```bash
+rustup target add wasm32-wasip1
+rustc --target wasm32-wasip1 -O -C strip=symbols -o words.wasm words.rs
+hivemind-bin check words.wasm --input '["a b a"]'       # 在本機試跑，不收費
+hivemind-bin submit words.wasm --input '["a b a"]' --max-cpt 100000
+```
+
+Master UI 的提交表單可直接選擇 `.wasm` 檔。HTTP payload 的 `runtime` 寫 `wasm-wasi-v1`，
+`task_source` 放 base64 編碼的程式，其餘欄位與 hcode 相同；管線節點也可使用這個 runtime。
+
+- 任務在網路上失敗時只會顯示錯誤代碼（例如 `program_failed`），完整的錯誤文字請用 `check` 或 Master UI 的試跑查看。
+- 程式最大 1 MiB、記憶體 128 MiB、輸出 240 KiB，輸出必須是 UTF-8 文字。
+- 沒有檔案、網路、環境變數與執行緒。時鐘和亂數是固定的，每台 Worker 才會算出相同結果。
+- 結束碼不是 0 或程式中途出錯，任務就算失敗；試跑時會顯示標準錯誤輸出的最後 2 KB。
+- 每 100 個指令單位計 1 個用量，和 hcode 一樣依實際用量結算，並受 `max_cpt` 限制。
+- 任務結束 10 分鐘後，Nodepool 只留程式的 SHA-256，不留程式本身；被抽中重算的任務會等重算完。
+- Worker 要更新到支援的版本才會接這類任務。請先更新 Nodepool，再更新 Worker。
 
 Worker 可在本機 UI 切換 always／idle 分享。Windows 看最後輸入時間，
 Linux headless 看 CPU 使用率；不閒置時回報 BUSY 並在本機拒收新工作，既有任務繼續完成。
@@ -671,6 +721,8 @@ Runtime／policy 缺失或不匹配也應 hold／fail closed，而不是以修�
 
 取得 quorum、timeout 或 cancel 後，outstanding replicas 必須被 fencing，並收到 attempt-bound stop request。若不能確認停止，Nodepool 保留 `stop_pending`／`cancel_pending` 及 slot reservation，後續重試 stop，而不是把仍可能執行的 Worker slot 馬上重派。
 
+若 Nodepool 根本連不上某個 Worker，該副本會換到另一台符合條件的 Worker。副本編號、總數、預扣金額和期限都不變。只要連線曾經建立，Nodepool 就不能確定任務沒送達，因此不會重派。沒有備用 Worker 時，連不上的副本直接結束，不必等它確認停止；湊不到 quorum 就判定失敗並退回預扣。
+
 新 hcode automatic paid retries 關閉；沒有 funded platform treasury 之前不把 automatic retry work 轉嫁給 owner。Stop request retry／恢復清理與「再次收費重跑任務」是不同事情。
 
 持久化資料包括 task／policy、round、replica assignment、endpoint／provider snapshots、observations、slot reservations、certificate 與 settlement／ledger。正確診斷需跨這些 records 查看，而不只是檢查 Worker log 裡的 `completed`。
@@ -723,6 +775,7 @@ Identity enrollment credential 的 TTL 為 10 分鐘，DB 保存 hash／expiry�
 | --- | --- | --- |
 | GET | `/health` | Public `OK`；handler 不檢查 Nodepool 可達性 |
 | POST | `/api/login` | Account login／適用的 enrollment flow |
+| POST | `/api/logout` | Bearer；在 Nodepool 結束這次登入。`session_ended` 為 `false` 表示 token 未撤銷（API token，或仍在傳送任務檔案） |
 | POST | `/api/register` | **410 Gone**；到官網註冊 |
 | POST | `/api/vpn/bootstrap` | Bearer；本機 bootstrap／readiness |
 | GET | `/api/vpn/status` | Bearer；non-secret local status，不是 Nodepool permission proof |
@@ -1150,7 +1203,7 @@ Browser UI contracts、accessibility／theme checks、native lifecycle、three-s
 
 | 主題 | 原始碼與實作入口 |
 | --- | --- |
-| 官方／用戶部署與 trust model | [AGENT.md:16–43](../AGENT.md#L16)、[官網邊界](../AGENT.md#L74)、[native execution boundary](../AGENT.md#L173) |
+| 官方／用戶部署與 trust model | [AGENTS.md：Trust Model](../AGENTS.md#trust-model-load-bearing)、[公網限制](PUBLIC_NETWORK_LIMITATIONS.md) |
 | 角色與 secret validation | [bin roles:77–92](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L77)、[role validation:201–213](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L201) |
 | JWT／Ed25519 key validation | [config:378–426](../hivemind-rs/crates/config/src/lib.rs#L378) |
 | Defaults／env-loading route | [config defaults:527–596](../hivemind-rs/crates/config/src/lib.rs#L527)、[dotenv policy](../hivemind-rs/crates/config/src/lib.rs#L605)、[角色入口](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L95)、[CLI 入口](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L120)、[loader:662–786](../hivemind-rs/crates/config/src/lib.rs#L662) |

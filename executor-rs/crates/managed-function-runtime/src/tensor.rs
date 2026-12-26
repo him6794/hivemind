@@ -160,6 +160,57 @@ impl Tensor {
         Self::new(shape, Elements::F64(values))
     }
 
+    /// Encodes the tensor as a one-entry safetensors file named `name`.
+    ///
+    /// The encoding is canonical: a fixed header layout padded with spaces to
+    /// eight bytes, little-endian elements, and no metadata. Equal tensors give
+    /// equal bytes on every host, so replicas can agree on a digest. A
+    /// non-finite float is refused because it has no single agreed encoding.
+    pub(crate) fn to_safetensors(&self, name: &str) -> Result<Vec<u8>, RuntimeError> {
+        let (dtype, mut data) = match &self.elements {
+            Elements::I64(values) => (
+                "I64",
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+            Elements::F64(values) => {
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(RuntimeError::new(
+                        "type_error",
+                        "a saved tensor cannot hold NaN or infinity",
+                    ));
+                }
+                (
+                    "F64",
+                    values
+                        .iter()
+                        .flat_map(|v| (v + 0.0).to_le_bytes())
+                        .collect(),
+                )
+            }
+        };
+        let shape = self
+            .shape
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut header = format!(
+            "{{\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape}],\"data_offsets\":[0,{}]}}}}",
+            data.len()
+        );
+        while (header.len() + 8) % 8 != 0 {
+            header.push(' ');
+        }
+        let mut out = Vec::with_capacity(8 + header.len() + data.len());
+        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.append(&mut data);
+        Ok(out)
+    }
+
     fn element_value(&self, index: usize) -> Value {
         match &self.elements {
             Elements::I64(values) => Value::Int(values[index]),

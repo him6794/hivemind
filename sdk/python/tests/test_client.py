@@ -14,7 +14,16 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from hivemind_sdk import Client, HivemindError, write_results_csv  # noqa: E402
+from hivemind_sdk import (  # noqa: E402
+    AuthError,
+    BudgetError,
+    Client,
+    ConflictError,
+    HivemindError,
+    NotFoundError,
+    WaitTimeout,
+    write_results_csv,
+)
 
 
 class FakeMaster:
@@ -48,6 +57,12 @@ class FakeMaster:
                     status, payload = queue.pop(0)
                 else:
                     status, payload = queue[0]
+                if isinstance(payload, bytes):  # An event stream, sent as it is until the connection closes.
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -89,6 +104,42 @@ class SdkTests(unittest.TestCase):
         self.addCleanup(self.master.stop)
         self.client = Client(self.master.base, "test-token")
 
+    def test_a_streamed_answer_that_breaks_off_raises_after_the_text_that_arrived(self):
+        text = b'data: {"text": "a"}\n\n'
+        path = ("POST", "/v1/chat/completions")
+
+        def read(ending):
+            self.master.responses[path] = [(200, text + ending)]
+            seen = []
+            try:
+                for chunk in self.client.stream_chat_completions("m", []):
+                    seen.append(chunk["text"])
+            finally:
+                self.assertEqual(seen, ["a"])
+
+        read(b"data: [DONE]\n\n")
+        with self.assertRaises(HivemindError) as caught:
+            read(b'data: {"error": {"message": "gone", "code": "incomplete"}}\n\n')
+        self.assertEqual((caught.exception.status, caught.exception.message), (502, "gone"))
+        with self.assertRaises(BudgetError):
+            read(b'data: {"error": {"message": "no CPT", "code": "insufficient_quota"}}\n\n')
+        with self.assertRaises(HivemindError) as caught:
+            read(b"")
+        self.assertEqual(caught.exception.status, 0)
+
+    def test_a_streamed_answer_takes_sampling_options_and_raises_typed_errors(self):
+        path = ("POST", "/v1/chat/completions")
+        self.master.responses[path] = [(200, b"data: [DONE]\n\n")]
+        list(self.client.stream_chat_completions("m", [], top_p=0.5, stop=("END",)))
+        body = self.master.requests[-1]["body"]
+        self.assertEqual((body["top_p"], body["stop"]), (0.5, ["END"]))
+        list(self.client.stream_chat_completions("m", []))
+        self.assertFalse({"top_p", "stop"} & set(self.master.requests[-1]["body"]))
+        self.master.responses[path] = [(401, {"error": {"message": "sign in again"}})]
+        with self.assertRaises(AuthError) as caught:
+            list(self.client.stream_chat_completions("m", []))
+        self.assertEqual(caught.exception.message, "sign in again")
+
     def test_every_request_carries_the_bearer_token_and_a_json_body(self):
         self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j1", "item_count": 2, "job_max_cpt": 40})
         created = self.client.create_job("let x = 1;\nx;", [{"n": 1}, {"n": 2}], per_item_max_cpt=10, job_max_cpt=40, name="sweep", cpu_score=250, replicas=5)
@@ -101,6 +152,13 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(request["body"]["replica_count"], 5)
         self.assertEqual(request["body"]["cpu_score"], 250)
         self.assertNotIn("memory_gb", request["body"], "zero resources are not sent")
+
+    def test_a_reduce_step_is_sent_only_when_given(self):
+        self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j3", "item_count": 3, "job_max_cpt": 30})
+        self.client.create_job("1;", [1, 2], per_item_max_cpt=10, reduce_source="return 1;")
+        self.assertEqual(self.master.requests[-1]["body"]["reduce_source"], "return 1;")
+        self.client.create_job("1;", [1], per_item_max_cpt=10)
+        self.assertNotIn("reduce_source", self.master.requests[-1]["body"])
 
     def test_the_default_job_cap_is_left_to_the_server(self):
         self.master.answer("POST", "/api/jobs", 201, {"success": True, "job_id": "j2", "item_count": 1, "job_max_cpt": 10})
@@ -236,6 +294,76 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(raised.exception.status, 409)
         self.assertIn("already claimed", raised.exception.message)
 
+    def test_login_returns_a_client_holding_the_issued_token(self):
+        self.master.answer("POST", "/api/login", 200, {"success": True, "message": "ok", "token": "issued"})
+        client = Client.login(self.master.base, "alice", "pw")
+        self.assertEqual(self.master.requests[-1]["body"], {"username": "alice", "password": "pw"})
+        self.master.answer("GET", "/api/jobs", 200, {"success": True, "jobs": []})
+        client.jobs()
+        self.assertEqual(self.master.requests[-1]["headers"]["Authorization"], "Bearer issued")
+        self.assertNotIn("pw", repr(client))
+
+    def test_a_refused_login_raises_an_auth_error(self):
+        self.master.answer("POST", "/api/login", 401, {"success": False, "message": "bad credentials"})
+        with self.assertRaises(AuthError) as raised:
+            Client.login(self.master.base, "alice", "wrong")
+        self.assertEqual(raised.exception.status, 401)
+
+    def test_errors_are_typed_by_status_and_stay_hivemind_errors(self):
+        self.master.answer("POST", "/api/tasks/t1/stop", 409, {"success": False, "message": "finished"})
+        with self.assertRaises(ConflictError):
+            self.client.cancel_task("t1")
+        self.master.answer("GET", "/api/jobs/j9", 404, {"message": "no job"})
+        with self.assertRaises(NotFoundError):
+            self.client.job("j9")
+
+    def test_wait_for_task_polls_to_a_final_state(self):
+        self.master.answer_sequence(
+            "GET",
+            "/api/tasks",
+            (200, {"tasks": [{"task_id": "t1", "status": "RUNNING"}]}),
+            (200, {"tasks": [{"task_id": "t1", "status": "COMPLETED"}]}),
+        )
+        sleeps = []
+        client = Client(self.master.base, "t", sleep=sleeps.append)
+        task = client.wait_for_task("t1", poll_seconds=3)
+        self.assertEqual(task["status"], "COMPLETED")
+        self.assertEqual(sleeps, [3])
+
+    def test_wait_for_task_ends_when_a_task_is_only_observed(self):
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": [{"task_id": "t1", "status": "OBSERVED"}]})
+        self.assertEqual(self.client.wait_for_task("t1")["status"], "OBSERVED")
+
+    def test_a_wait_outlasts_an_outage_but_not_a_refusal(self):
+        running = (200, {"tasks": [{"task_id": "t1", "status": "RUNNING"}]})
+        done = (200, {"tasks": [{"task_id": "t1", "status": "COMPLETED"}]})
+        client = Client(self.master.base, "t", sleep=lambda _s: None)
+        self.master.answer_sequence("GET", "/api/tasks", running, (503, {}), (500, {}), (429, {}), done)
+        self.assertEqual(client.wait_for_task("t1")["status"], "COMPLETED")
+        self.master.answer_sequence("GET", "/api/tasks", running, (401, {}), done)
+        with self.assertRaises(AuthError):
+            client.wait_for_task("t1")
+        # The first read has to succeed.
+        self.master.answer_sequence("GET", "/api/tasks", (503, {}), done)
+        with self.assertRaises(HivemindError):
+            client.wait_for_task("t1")
+        self.master.answer_sequence("GET", "/api/tasks", running, (503, {}))
+        ticks = iter([0.0, 1.0, 100.0])
+        client = Client(self.master.base, "t", sleep=lambda _s: None, clock=lambda: next(ticks))
+        with self.assertRaises(HivemindError) as caught:
+            client.wait_for_task("t1", timeout_seconds=10)
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_wait_for_task_times_out_and_reports_a_missing_task(self):
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": [{"task_id": "t1", "status": "QUEUED"}]})
+        ticks = iter([0.0, 1.0, 100.0])
+        client = Client(self.master.base, "t", sleep=lambda _s: None, clock=lambda: next(ticks))
+        with self.assertRaises(WaitTimeout):
+            client.wait_for_task("t1", timeout_seconds=10)
+        self.master.answer("GET", "/api/tasks", 200, {"tasks": []})
+        with self.assertRaises(NotFoundError):
+            self.client.wait_for_task("t1")
+
     def test_a_job_name_and_item_ids_are_escaped_in_the_path(self):
         self.master.answer("POST", "/api/jobs/a%2Fb/cancel", 200, {"success": True})
         self.client.cancel_job("a/b")
@@ -290,9 +418,18 @@ class SdkTests(unittest.TestCase):
         self.assertEqual(req["headers"]["X-Hivemind-Trust-Tier"], "tier0_private")
 
         self.master.answer("POST", "/api/tasks", 201, {"success": True, "task_id": "wasm-job-1"})
-        wasm = self.client.submit_wasm_task("wasm-job-1", "AGFzbQEAAAA=", max_fuel=1000)
+        wasm = self.client.submit_wasm_task("wasm-job-1", b"\0asm\1\0\0\0", input_json="[1]", max_cpt=9)
         self.assertEqual(wasm["task_id"], "wasm-job-1")
-        self.assertEqual(self.master.requests[-1]["body"]["runtime"], "wasm-wasi-v1")
+        self.assertEqual(
+            self.master.requests[-1]["body"],
+            {
+                "task_id": "wasm-job-1",
+                "runtime": "wasm-wasi-v1",
+                "task_source": "AGFzbQEAAAA=",
+                "torrent": "[1]",
+                "max_cpt": 9,
+            },
+        )
 
         self.master.answer("POST", "/api/pipelines", 201, {"success": True, "pipeline_id": "dag-42"})
         dag = self.client.create_dag_pipeline("demo", [{"id": "a", "depends_on": []}], budget_cpt=100)

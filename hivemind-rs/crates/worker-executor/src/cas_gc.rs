@@ -44,6 +44,11 @@ impl LocalCasCache {
             .unwrap_or(0)
     }
 
+    /// Sets the eviction target used by `run_gc`. Live updates are picked up on the next run.
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes;
+    }
+
     #[must_use]
     pub fn blob_path(&self, sha256_hex: &str) -> PathBuf {
         self.root.join(format!("{sha256_hex}.blob"))

@@ -75,7 +75,7 @@ function ResourceCard({ title, icon: Icon, children }) {
   );
 }
 
-function CreditHeadline({ dashboard }) {
+function CreditHeadline({ dashboard, account = '' }) {
   const { t, formatMetric } = useLocale();
   const currency = dashboard.currency || 'CPT';
   const hasCredits = hasKnownDashboardMeasurement(dashboard.settled_provider_credits_cpt);
@@ -90,6 +90,11 @@ function CreditHeadline({ dashboard }) {
             <Badge variant="secondary" className="credit-account-badge">{t("Account-wide")}</Badge>
           </div>
           <p className="credit-description">{t(PROVIDER_CREDITS_DETAIL)}</p>
+          {account ? (
+            <p className="credit-description">
+              {t('Total for account {account}. A Worker linked to another account starts from 0.', { account })}
+            </p>
+          ) : null}
           <div className="credit-value-row">
             <p className="credit-value">{value}</p>
             {hasCredits ? <span className="credit-currency">{currency}</span> : null}
@@ -161,7 +166,7 @@ export function DashboardSkeleton() {
   );
 }
 
-export function WorkerDashboard({ dashboard, dashboardError, dashboardLoading, onRefresh }) {
+export function WorkerDashboard({ dashboard, account = '', dashboardError, dashboardLoading, onRefresh }) {
   const { t, formatMetric, formatTimestamp } = useLocale();
   return (
     <section className="dashboard-view" aria-labelledby="worker-dashboard-title">
@@ -200,7 +205,7 @@ export function WorkerDashboard({ dashboard, dashboardError, dashboardLoading, o
             <span>{t('Sampled {time}', { time: formatTimestamp(dashboard.sampled_at) })}</span>
           </div>
 
-          <CreditHeadline dashboard={dashboard} />
+          <CreditHeadline dashboard={dashboard} account={account} />
 
           <section className="resource-section" aria-labelledby="resource-heading">
             <div className="section-heading resource-section-heading">

@@ -50,6 +50,10 @@ async function assertNoStorageOrDefaultWrite(page) {
 // Browser contract tests deliberately mock native replies; process-restart evidence
 // comes from scripts/native-ui-locale-smoke.mjs, not this fixture.
 export function nativeLocaleContract({ role, url, installMockApi }) {
+  // The sign-in button is the only sign-in control: the password is entered on the website.
+  const signIn = role === 'master'
+    ? { en: 'Sign in with the Hivemind website', zh: '使用 Hivemind 官網登入' }
+    : { en: 'Sign in with browser', zh: '透過瀏覽器登入' };
   test('native locale initialization gates startup without using browser language storage', async ({ page }) => {
     const fixture = await installMockApi(page);
     await installNativeLocaleFixture(page, role);
@@ -75,7 +79,7 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
         else fixture.resolveRead(result === 'missing' ? null : 'fr');
       }, result);
       await expect(page.getByRole('combobox', { name: 'Language' })).toHaveValue('en');
-      await expect(page.getByLabel('Username')).toBeVisible();
+      await expect(page.getByRole('button', { name: signIn.en, exact: true })).toBeVisible();
       const error = page.getByText('Could not read the language preference. Using English.', { exact: true });
       if (result === 'missing') await expect(error).toHaveCount(0);
       else await expect(error).toBeVisible();
@@ -89,12 +93,11 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
     await page.goto(url);
     await expect(page.getByText('Could not read the language preference. Using English.', { exact: true })).toBeVisible();
     await assertNoStorageOrDefaultWrite(page);
-    await page.getByLabel('Username').fill('late-read-draft');
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
     await settleWrite(page, 0);
     await page.evaluate(() => window.__nativeLocaleFixture.resolveRead('en'));
     await expect(page.getByRole('combobox', { name: '語言' })).toHaveValue('zh');
-    await expect(page.getByLabel('使用者名稱')).toHaveValue('late-read-draft');
+    await expect(page.getByRole('button', { name: signIn.zh, exact: true })).toBeVisible();
     await expect(page.getByRole('combobox')).toHaveAttribute('aria-busy', 'false');
   });
 
@@ -103,7 +106,7 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
     await installNativeLocaleFixture(page, role);
     await page.goto(url);
     await page.evaluate(() => window.__nativeLocaleFixture.resolveRead('zh'));
-    await expect(page.getByLabel('使用者名稱')).toBeVisible();
+    await expect(page.getByRole('button', { name: signIn.zh, exact: true })).toBeVisible();
     await page.evaluate(() => {
       window.__nativeLocaleFixture.failQuit = true;
       window.dispatchEvent(new Event('hivemind:close-requested'));
@@ -125,8 +128,6 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
     await installNativeLocaleFixture(page, role);
     await page.goto(url);
     await page.evaluate(() => window.__nativeLocaleFixture.resolveRead(null));
-    await page.getByLabel('Username').fill('native-locale-qa');
-    await page.getByLabel('Password').fill('fixture-password');
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
     await page.getByRole('combobox', { name: '語言' }).selectOption('en');
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh');
@@ -137,8 +138,7 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
     await expect(page.getByRole('combobox')).toHaveAttribute('aria-busy', 'false');
     await settleWrite(page, 1, false);
     await expect(page.getByText('語言已切換，但無法確認是否已儲存。', { exact: true })).toHaveCount(0);
-    await expect(page.getByLabel('使用者名稱')).toHaveValue('native-locale-qa');
-    await expect(page.getByLabel('密碼')).toHaveValue('fixture-password');
+    await expect(page.getByRole('button', { name: signIn.zh, exact: true })).toBeVisible();
 
     await page.getByRole('combobox', { name: '語言' }).selectOption('en');
     await settleWrite(page, 3, false);
@@ -147,10 +147,10 @@ export function nativeLocaleContract({ role, url, installMockApi }) {
     await settleWrite(page, 4);
     await expect(page.getByText('語言已切換，但無法確認是否已儲存。', { exact: true })).toHaveCount(0);
 
-    await page.getByRole('button', { name: role === 'master' ? '登入' : '登入並連線', exact: true }).click();
+    await page.getByRole('button', { name: signIn.zh, exact: true }).click();
     await expect(page.getByText(role === 'master' ? '已登入並準備就緒' : '此電腦已準備好接收任務。', { exact: true })).toBeVisible();
     const flow = () => role === 'master'
-      ? { login: fixture.loginCalls, bootstrap: fixture.bootstrapCalls, startup: fixture.startupCalls }
+      ? { login: fixture.signInStarts, bootstrap: fixture.bootstrapCalls, startup: fixture.startupCalls }
       : { events: [...fixture.flowEvents], startup: fixture.startupCalls };
     const before = flow();
     if (role === 'master') {

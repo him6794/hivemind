@@ -159,12 +159,17 @@ impl TaskRepository {
           FROM current_probe WHERE p.probe_id = current_probe.probe_id
           RETURNING {COLUMNS}"
         );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(claims.aud)
             .bind(claims.lease_id)
             .bind(Json(&claims.scope))
             .bind(expiry)
             .fetch_optional(&self.pool)
-            .await?)
+            .await?;
+        if row.is_some() {
+            // A task may have been waiting for this source.
+            crate::dispatcher::DISPATCH_WAKEUP.notify_one();
+        }
+        Ok(row)
     }
 }

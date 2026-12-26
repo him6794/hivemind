@@ -24,6 +24,8 @@ use crate::middleware::AuthUser;
 /// authority for token validation and authorization.
 #[derive(Clone)]
 pub struct AppState {
+    /// Serves submitted files to Workers from this machine. None when it cannot.
+    pub file_host: Option<Arc<hivemind_artifact_peer::host::OwnerHost>>,
     pub grpc_client: GrpcClient,
     pub config: HivemindConfig,
     pub task_submit_limiter: Arc<tokio::sync::Mutex<TaskSubmitRateLimiter>>,
@@ -143,6 +145,17 @@ pub struct CreateTaskBody {
     pub managed_replica_count: Option<u32>,
     #[serde(default)]
     pub managed_quorum: Option<u32>,
+    /// hcode only. Serve tensor artifacts from registered peer sources.
+    #[serde(default)]
+    pub p2p_artifacts: Option<bool>,
+    /// hcode only. Seal saved outputs to this X25519 public key (64 hex) and keep
+    /// them on storage Workers. Needs `output_salt` (64 hex).
+    #[serde(default)]
+    pub output_recipient_key: Option<String>,
+    #[serde(default)]
+    pub output_salt: Option<String>,
+    #[serde(default)]
+    pub output_retention_secs: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -192,7 +205,7 @@ pub struct RemoveWorkerBody {
     pub worker_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneralComputeArtifactChunkBody {
     pub artifact_id: String,
@@ -296,10 +309,24 @@ pub(crate) fn validate_runtime_contract(body: &CreateTaskBody) -> Result<(), &'s
     if runtime == "managed-function-gpu-v1" {
         return Err("managed-function-gpu-v1 has been retired; use hcode-gpu");
     }
+    // A function source with no runtime would be queued and then fail on the Worker with no reason,
+    // because no Worker can execute it without a runtime. Refuse it here instead.
+    let has_source = body
+        .task_source
+        .as_deref()
+        .is_some_and(|source| !source.trim().is_empty());
+    if has_source && runtime.is_empty() {
+        return Err("runtime is required when task_source is set; use hcode");
+    }
     let consensus_requested = body.managed_consensus_version.is_some()
         || body.managed_replica_count.is_some()
         || body.managed_quorum.is_some();
-    if consensus_requested && !matches!(runtime, "hcode" | "production_sandboxed_dsl") {
+    if consensus_requested
+        && !matches!(
+            runtime,
+            "hcode" | "production_sandboxed_dsl" | hivemind_wasm_runtime::RUNTIME
+        )
+    {
         return Err("managed consensus policy requires a managed DSL runtime");
     }
     if body
@@ -357,6 +384,35 @@ pub(crate) fn validate_runtime_contract(body: &CreateTaskBody) -> Result<(), &'s
             }
             if body.max_cpt.unwrap_or(0) <= 0 {
                 return Err("hcode budget must be positive");
+            }
+            Ok(())
+        }
+        hivemind_wasm_runtime::RUNTIME => {
+            use hivemind_wasm_runtime::ModuleError;
+            // The Master checks the whole program, so that a wrong build is refused before it costs anything.
+            hivemind_wasm_runtime::decode_module(body.task_source.as_deref().unwrap_or_default())
+                .and_then(|module| hivemind_wasm_runtime::check_module(&module))
+                .map_err(|error| match error {
+                    ModuleError::Encoding => "wasm-wasi-v1 task_source must be base64",
+                    ModuleError::TooLarge => "wasm-wasi-v1 programs may be at most 1 MiB",
+                    ModuleError::NotWasm | ModuleError::Invalid(_) => {
+                        "task_source is not a valid WebAssembly program"
+                    }
+                    ModuleError::Import(_) => {
+                        "the program uses functions tasks do not have; build it for wasm32-wasip1"
+                    }
+                    ModuleError::NoStart => {
+                        "the program has no _start function; build it as a command, not as a library"
+                    }
+                })?;
+            let input = body.torrent.as_deref().unwrap_or_default();
+            if input.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || serde_json::from_str::<serde_json::Value>(input).is_err()
+            {
+                return Err("wasm-wasi-v1 needs a JSON input within the size limit");
+            }
+            if body.max_cpt.unwrap_or(0) <= 0 {
+                return Err("wasm-wasi-v1 budget must be positive");
             }
             Ok(())
         }
@@ -1097,10 +1153,12 @@ fn vpn_bootstrap_http_status(state: hivemind_client_runtime::VpnBootstrapState) 
 
 /// POST /api/login
 ///
-/// User-deployed master requestor login:
-/// 1. Optionally auto-issue VPN config from website-api and join Headscale.
-/// 2. Login to nodepool over the (now reachable) control-plane path.
-/// 3. Return the nodepool-issued user JWT for subsequent task APIs.
+/// User-deployed master requestor login. The password is checked with Nodepool
+/// only; the website never receives it. Once Nodepool issues the user JWT, that
+/// token enrolls the VPN through the same token-only path the middleware gate
+/// uses. A remote Master whose Nodepool is reachable only over the VPN must
+/// already hold an enrolled overlay, which website sign-in provides. Without
+/// one, this returns 503 and the caller signs in through the website first.
 pub async fn login(
     State(state): State<AppState>,
     Json(body): Json<LoginBody>,
@@ -1109,217 +1167,83 @@ pub async fn login(
         &state.config,
         hivemind_client_runtime::ClientRole::Master,
     );
-    // Prefer automatic website-api VPN bootstrap for remote masters. Local
-    // compose deployments leave MASTER_WEBSITE_API_BASE unset and skip this.
-    match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-        &state.config,
-        &body.username,
-        &body.password,
-        None,
-    )
-    .await
-    {
-        Ok(Some(endpoint)) => {
-            // VPN may have just come up; point gRPC at the discovered VIP/IP.
-            state.grpc_client.set_endpoint(endpoint).await;
-        }
-        Ok(None) if require_external_overlay => {
+    // After a restart the way to Nodepool may be gone, or Nodepool was away when this Master started.
+    crate::vpn_bootstrap::rejoin_master_vpn(&state.config, &state.grpc_client).await;
+    // Strict mode reaches Nodepool only through the enrolled overlay.
+    let vpn_state =
+        hivemind_client_runtime::current_vpn_status(hivemind_client_runtime::ClientRole::Master)
+            .state;
+    if require_external_overlay && vpn_state != hivemind_client_runtime::VpnBootstrapState::Ready {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(LoginResponse {
+                success: false,
+                message: "External overlay enrollment is required before Master login. Sign in through the website first.".into(),
+                token: None,
+            }),
+        );
+    }
+
+    let mut grpc = state.grpc_client.clone();
+    let token = match grpc.login(&body.username, &body.password).await {
+        Ok(resp) if resp.success => resp.token,
+        Ok(resp) => {
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::UNAUTHORIZED,
                 Json(LoginResponse {
                     success: false,
-                    message: "External overlay enrollment is required before Master login".into(),
+                    message: resp.status_message,
                     token: None,
                 }),
             );
         }
-        Ok(None) => {}
-        Err(err) => {
-            let message = err.to_string();
-            tracing::warn!("Master VPN bootstrap before login failed: {}", message);
-            // Strict mode has no direct Nodepool fallback. Local compose keeps
-            // its direct endpoint compatibility when the Website API is absent.
-            if require_external_overlay
-                || message.contains("nodepool endpoint")
-                || message.contains("VPN bootstrap")
-                || message.contains("tailscale")
-                || message.contains("website-api")
-            {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(LoginResponse {
-                        success: false,
-                        message: format!("VPN/nodepool bootstrap failed: {message}"),
-                        token: None,
-                    }),
-                );
-            }
-            // Continue: nodepool may already be reachable without VPN (local).
-        }
-    }
-
-    let mut grpc = state.grpc_client.clone();
-    match grpc.login(&body.username, &body.password).await {
-        Ok(resp) if resp.success => {
-            // If login succeeded without VPN earlier, still attempt bootstrap so
-            // subsequent nodepool calls can move onto the overlay when configured.
-            match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                &state.config,
-                &body.username,
-                &body.password,
-                Some(resp.token.as_str()),
-            )
-            .await
-            {
-                Ok(Some(endpoint)) => state.grpc_client.set_endpoint(endpoint).await,
-                Ok(None) if require_external_overlay => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(LoginResponse {
-                            success: false,
-                            message: "External overlay enrollment was lost after Master login"
-                                .into(),
-                            token: None,
-                        }),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("Master VPN bootstrap after login failed: {}", err);
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(LoginResponse {
-                            success: false,
-                            message: format!("VPN/nodepool bootstrap failed after login: {err}"),
-                            token: None,
-                        }),
-                    );
-                }
-            }
-
-            (
-                StatusCode::OK,
-                Json(LoginResponse {
-                    success: true,
-                    message: "Login successful".into(),
-                    token: Some(resp.token),
-                }),
-            )
-        }
-        Ok(resp) => (
-            StatusCode::UNAUTHORIZED,
-            Json(LoginResponse {
-                success: false,
-                message: resp.status_message,
-                token: None,
-            }),
-        ),
         Err(e) => {
-            if require_external_overlay {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(LoginResponse {
-                        success: false,
-                        message: format!(
-                            "nodepool login failed after external overlay bootstrap: {e}"
-                        ),
-                        token: None,
-                    }),
-                );
-            }
-            // One more VPN attempt, then retry nodepool login once. This covers
-            // the common remote path: website-api is public, nodepool is VPN-only.
-            if let Ok(Some(endpoint)) = crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                &state.config,
-                &body.username,
-                &body.password,
-                None,
-            )
-            .await
-            {
-                state.grpc_client.set_endpoint(endpoint).await;
-                match grpc.login(&body.username, &body.password).await {
-                    Ok(resp) if resp.success => {
-                        if require_external_overlay {
-                            match crate::vpn_bootstrap::ensure_master_vpn_for_user(
-                                &state.config,
-                                &body.username,
-                                &body.password,
-                                Some(resp.token.as_str()),
-                            )
-                            .await
-                            {
-                                Ok(Some(endpoint)) => {
-                                    state.grpc_client.set_endpoint(endpoint).await
-                                }
-                                Ok(None) => {
-                                    return (
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        Json(LoginResponse {
-                                            success: false,
-                                            message: "External overlay enrollment was not ready after Master login".into(),
-                                            token: None,
-                                        }),
-                                    );
-                                }
-                                Err(err) => {
-                                    return (
-                                        StatusCode::BAD_GATEWAY,
-                                        Json(LoginResponse {
-                                            success: false,
-                                            message: format!(
-                                                "VPN/nodepool bootstrap failed after login: {err}"
-                                            ),
-                                            token: None,
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                        return (
-                            StatusCode::OK,
-                            Json(LoginResponse {
-                                success: true,
-                                message: "Login successful".into(),
-                                token: Some(resp.token),
-                            }),
-                        );
-                    }
-                    Ok(resp) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(LoginResponse {
-                                success: false,
-                                message: resp.status_message,
-                                token: None,
-                            }),
-                        );
-                    }
-                    Err(retry_err) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(LoginResponse {
-                                success: false,
-                                message: format!(
-                                    "nodepool unavailable after VPN bootstrap: {retry_err}"
-                                ),
-                                token: None,
-                            }),
-                        );
-                    }
-                }
-            }
-
-            (
+            return (
                 StatusCode::BAD_GATEWAY,
                 Json(LoginResponse {
                     success: false,
                     message: format!("nodepool unavailable: {e}"),
                     token: None,
                 }),
-            )
+            );
+        }
+    };
+
+    // The issued token enrolls the VPN. A directly reachable Nodepool needs no enrollment.
+    match crate::vpn_bootstrap::ensure_master_vpn_for_token(&state.config, &token).await {
+        Ok(Some(endpoint)) => state.grpc_client.set_endpoint(endpoint).await,
+        Ok(None) if require_external_overlay => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(LoginResponse {
+                    success: false,
+                    message: "External overlay enrollment was lost after Master login".into(),
+                    token: None,
+                }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!("Master VPN bootstrap after login failed: {}", err);
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(LoginResponse {
+                    success: false,
+                    message: format!("VPN/nodepool bootstrap failed after login: {err}"),
+                    token: None,
+                }),
+            );
         }
     }
+
+    (
+        StatusCode::OK,
+        Json(LoginResponse {
+            success: true,
+            message: "Login successful".into(),
+            token: Some(token),
+        }),
+    )
 }
 
 /// POST /api/register
@@ -1393,8 +1317,8 @@ pub async fn quote_task(
                 }),
             )
         }
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(QuoteResponse {
                 success: false,
                 quoted_cpt: 0,
@@ -1468,6 +1392,16 @@ pub struct ApiTokenStatusResponse {
     pub message: String,
 }
 
+/// The HTTP status for a call Nodepool did not answer: a client signs in again on 401 and tries again on 503.
+fn failure_code(status: &tonic::Status) -> StatusCode {
+    match status.code() {
+        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 /// Maps the status Nodepool answers with to the HTTP status a client should see.
 fn token_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
@@ -1475,6 +1409,7 @@ fn token_status_code(status: &tonic::Status) -> StatusCode {
         tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
         tonic::Code::NotFound => StatusCode::NOT_FOUND,
         tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
@@ -1620,6 +1555,10 @@ pub struct CreateJobBody {
     pub storage_gb: i64,
     #[serde(default)]
     pub host_count: i32,
+    /// Optional. A task that runs after every input completed, over their outputs as a JSON array in input
+    /// order. It is the job's last item and shares its caps.
+    #[serde(default)]
+    pub reduce_source: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1651,6 +1590,7 @@ pub struct JobBody {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: String,
+    pub has_reduce: bool,
 }
 
 fn job_body(job: hivemind_proto::JobView) -> JobBody {
@@ -1673,6 +1613,7 @@ fn job_body(job: hivemind_proto::JobView) -> JobBody {
         created_at: job.created_at,
         updated_at: job.updated_at,
         finished_at: job.finished_at,
+        has_reduce: job.has_reduce,
     }
 }
 
@@ -1689,6 +1630,8 @@ pub struct JobItemBody {
     pub output_truncated: bool,
     pub status_message: String,
     pub input_bytes: i64,
+    /// The pipeline node this item runs. Empty for a plain job.
+    pub node_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1755,6 +1698,8 @@ pub async fn create_job(
         gpu_memory_gb: body.gpu_memory_gb,
         storage_gb: body.storage_gb,
         host_count: body.host_count,
+        reduce_source: body.reduce_source,
+        nodes: Vec::new(),
     };
     let mut grpc = state.grpc_client.clone();
     match grpc
@@ -1791,6 +1736,162 @@ pub async fn create_job(
                 job_max_cpt: 0,
             }),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PipelineNodeBody {
+    pub node_id: String,
+    /// The program of an `hcode` or DSL node.
+    #[serde(default)]
+    pub source: String,
+    /// Any JSON value. Absent means null.
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub max_cpt: i64,
+    /// Any runtime a task can be submitted with. Absent means `hcode`.
+    #[serde(default, alias = "kind")]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub general_compute_manifest_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub managed_gpu_manifest_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub managed_dsl_backend_id: Option<String>,
+    #[serde(default)]
+    pub managed_dsl_semantics_manifest_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePipelineBody {
+    #[serde(default)]
+    pub name: String,
+    /// Zero means the sum of the node caps.
+    #[serde(default)]
+    pub budget_cpt: i64,
+    pub nodes: Vec<PipelineNodeBody>,
+    #[serde(default)]
+    pub replica_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PipelineCreatedResponse {
+    pub success: bool,
+    pub message: String,
+    pub pipeline_id: String,
+    pub node_count: i64,
+    pub budget_cpt: i64,
+}
+
+/// POST /api/pipelines
+///
+/// A pipeline is a job whose items depend on each other, so it is listed, read and cancelled as one.
+pub async fn create_pipeline(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    Json(body): Json<CreatePipelineBody>,
+) -> (StatusCode, Json<PipelineCreatedResponse>) {
+    let refuse = |status: StatusCode, message: String| {
+        (
+            status,
+            Json(PipelineCreatedResponse {
+                success: false,
+                message,
+                pipeline_id: String::new(),
+                node_count: 0,
+                budget_cpt: 0,
+            }),
+        )
+    };
+    let nodes = body
+        .nodes
+        .into_iter()
+        .map(|node| hivemind_proto::JobNode {
+            node_id: node.node_id,
+            source: node.source,
+            input: node
+                .input
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            depends_on: node.depends_on,
+            max_cpt: node.max_cpt,
+            runtime: node.runtime.unwrap_or_default(),
+            general_compute_manifest_json: node
+                .general_compute_manifest_json
+                .map(|value| value.to_string().into_bytes())
+                .unwrap_or_default(),
+            managed_gpu_manifest_json: node
+                .managed_gpu_manifest_json
+                .map(|value| value.to_string().into_bytes())
+                .unwrap_or_default(),
+            managed_dsl_backend_id: node.managed_dsl_backend_id.unwrap_or_default(),
+            managed_dsl_semantics_manifest_sha256: node
+                .managed_dsl_semantics_manifest_sha256
+                .unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
+    if nodes.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, "a pipeline needs nodes".into());
+    }
+    let spec = JobSpec {
+        job_max_cpt: body.budget_cpt,
+        replica_count: body.replica_count,
+        nodes,
+        ..Default::default()
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc
+        .create_job(&token, &body.name, "", Vec::new(), spec)
+        .await
+    {
+        Ok(resp) if resp.success => (
+            StatusCode::CREATED,
+            Json(PipelineCreatedResponse {
+                success: true,
+                message: resp.status_message,
+                pipeline_id: resp.job_id,
+                node_count: resp.item_count,
+                budget_cpt: resp.job_max_cpt,
+            }),
+        ),
+        Ok(resp) => refuse(StatusCode::BAD_REQUEST, resp.status_message),
+        Err(status) => refuse(token_status_code(&status), status.message().to_string()),
+    }
+}
+
+/// GET /api/pipelines/:pipeline_id
+pub async fn get_pipeline(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath(pipeline_id): AxumPath<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut grpc = state.grpc_client.clone();
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success": false, "message": message})),
+        )
+    };
+    let job = match grpc.get_job(&token, &pipeline_id).await {
+        Ok(resp) if resp.success => resp.job.map(job_body),
+        Ok(resp) => return refuse(StatusCode::NOT_FOUND, &resp.status_message),
+        Err(status) => return refuse(token_status_code(&status), status.message()),
+    };
+    // A pipeline holds at most 64 nodes, so one page carries all of them.
+    match grpc.list_job_items(&token, &pipeline_id, 0, 100).await {
+        Ok(resp) if resp.success => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "message": resp.status_message,
+                "pipeline": job,
+                "nodes": resp.items.into_iter().map(job_item_body).collect::<Vec<_>>(),
+            })),
+        ),
+        Ok(resp) => refuse(StatusCode::NOT_FOUND, &resp.status_message),
+        Err(status) => refuse(token_status_code(&status), status.message()),
     }
 }
 
@@ -1855,6 +1956,22 @@ pub async fn get_job(
     }
 }
 
+fn job_item_body(item: hivemind_proto::JobItemView) -> JobItemBody {
+    JobItemBody {
+        index: item.index,
+        task_id: item.task_id,
+        state: item.state,
+        max_cpt: item.max_cpt,
+        billed_cpt: item.billed_cpt,
+        output_preview: item.output_preview,
+        output_bytes: item.output_bytes,
+        output_truncated: item.output_truncated,
+        status_message: item.status_message,
+        input_bytes: item.input_bytes,
+        node_id: item.node_id,
+    }
+}
+
 /// GET /api/jobs/:job_id/items?offset=0&limit=50
 pub async fn list_job_items(
     State(state): State<AppState>,
@@ -1898,22 +2015,7 @@ pub async fn list_job_items(
                 success: true,
                 message: resp.status_message,
                 total: resp.total,
-                items: resp
-                    .items
-                    .into_iter()
-                    .map(|item| JobItemBody {
-                        index: item.index,
-                        task_id: item.task_id,
-                        state: item.state,
-                        max_cpt: item.max_cpt,
-                        billed_cpt: item.billed_cpt,
-                        output_preview: item.output_preview,
-                        output_bytes: item.output_bytes,
-                        output_truncated: item.output_truncated,
-                        status_message: item.status_message,
-                        input_bytes: item.input_bytes,
-                    })
-                    .collect(),
+                items: resp.items.into_iter().map(job_item_body).collect(),
             }),
         ),
         Ok(resp) => (
@@ -2028,14 +2130,15 @@ pub async fn create_task(
     if let Some(response) = enforce_task_submit_rate_limit(&state, &owner).await {
         return response;
     }
-    create_task_from_submission(state, token, TaskSubmission { body }).await
+    create_task_from_submission(state, claims.sub, token, TaskSubmission { body }).await
 }
 
 /// POST /api/tasks/:task_id/general-compute/artifacts/chunk
 ///
-/// Master is only an authenticated HTTP-to-gRPC proxy. Nodepool validates the
-/// user token, task ownership, mutable task state, and persisted manifest
-/// coordinates before writing any bytes.
+/// A file of a task this Master hosts stays on this machine, checked against the manifest the
+/// task was created with. For any other task the Master only forwards the chunk: Nodepool
+/// validates the user token, task ownership, mutable task state, and persisted manifest
+/// coordinates before staging any bytes.
 pub async fn upload_general_compute_artifact_chunk(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
@@ -2068,6 +2171,43 @@ pub async fn upload_general_compute_artifact_chunk(
                 accepted_chunks: 0,
             }),
         );
+    }
+    if let Some(host) = state.file_host.clone() {
+        let (task, chunk) = (task_id.clone(), body.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            host.put_chunk(
+                &task,
+                &chunk.artifact_id,
+                chunk.offset,
+                &chunk.sha256,
+                &chunk.bytes,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        match stored {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::OK,
+                    Json(GeneralComputeArtifactChunkResponse {
+                        success: true,
+                        message: "kept on this machine for the task's Workers".into(),
+                        accepted_chunks: 1,
+                    }),
+                )
+            }
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(GeneralComputeArtifactChunkResponse {
+                        success: false,
+                        message: error.to_string(),
+                        accepted_chunks: 0,
+                    }),
+                )
+            }
+        }
     }
     let offset = match i64::try_from(body.offset) {
         Ok(offset) => offset,
@@ -2114,8 +2254,86 @@ pub async fn upload_general_compute_artifact_chunk(
     }
 }
 
+/// Reserves space for a task's files on this machine, when Workers can fetch them from here.
+///
+/// `p2p_artifacts` true requires it and never lets the files reach Nodepool; false turns it off.
+/// Without it, hosting is used whenever this Master is on the overlay.
+async fn host_task_files(
+    state: &AppState,
+    account: &str,
+    token: &str,
+    body: &CreateTaskBody,
+    input: &str,
+) -> Result<
+    Option<Arc<hivemind_artifact_peer::host::OwnerHost>>,
+    Box<(StatusCode, Json<TaskResponse>)>,
+> {
+    let refuse = |status: StatusCode, message: String| {
+        Box::new((
+            status,
+            Json(TaskResponse {
+                success: false,
+                message,
+                task: None,
+            }),
+        ))
+    };
+    let required = body.p2p_artifacts == Some(true);
+    let files = (body.runtime.as_deref().map(str::trim) == Some("hcode"))
+        .then(|| general_compute_runtime::hcode_artifacts::parse_input(input))
+        .transpose()
+        .map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?
+        .flatten()
+        .map(|envelope| envelope.artifacts);
+    let Some(files) = files else {
+        return if required {
+            Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "p2p_artifacts requires an hcode task with tensor artifacts".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if body.p2p_artifacts == Some(false) {
+        return Ok(None);
+    }
+    // An API token has no account name here and cannot register this machine as a source.
+    let host = match &state.file_host {
+        Some(host) if !account.is_empty() && host.available().await => host.clone(),
+        _ if required => {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this Master is not on the overlay, so Workers cannot fetch files from it; \
+                 sign in with a password session and retry"
+                    .into(),
+            ))
+        }
+        _ => return Ok(None),
+    };
+    let (owner, token, task_id) = (account.to_owned(), token.to_owned(), body.task_id.clone());
+    let store = host.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        store.prepare(&owner, &token, &task_id, files, required)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    match prepared {
+        Ok(()) => Ok(Some(host)),
+        Err(error) if error.to_string() == "task_id already exists" => {
+            Err(refuse(StatusCode::CONFLICT, error.to_string()))
+        }
+        Err(error) if required => Err(refuse(StatusCode::INSUFFICIENT_STORAGE, error.to_string())),
+        Err(error) => {
+            tracing::warn!(%error, "task files will be staged on Nodepool instead");
+            Ok(None)
+        }
+    }
+}
+
 async fn create_task_from_submission(
     state: AppState,
+    account: String,
     token: String,
     submission: TaskSubmission,
 ) -> (StatusCode, Json<TaskResponse>) {
@@ -2146,10 +2364,10 @@ async fn create_task_from_submission(
         Ok(ref r) => r.quoted_cpt,
         Err(e) => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                failure_code(&e),
                 Json(TaskResponse {
                     success: false,
-                    message: format!("Quote failed: {}", e),
+                    message: format!("Quote failed: {}", e.message()),
                     task: None,
                 }),
             )
@@ -2160,6 +2378,19 @@ async fn create_task_from_submission(
             return budget_guard_response(quoted_cpt, mc);
         }
     }
+    let output_storage = match output_storage_fields(&body) {
+        Ok(fields) => fields,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(TaskResponse {
+                    success: false,
+                    message: message.into(),
+                    task: None,
+                }),
+            )
+        }
+    };
     // managed-function-v0 tasks carry their JSON input in the `torrent` field;
     // nodepool stores it verbatim as the task input reference.
     let ts = body.torrent.clone().unwrap_or_default();
@@ -2177,6 +2408,10 @@ async fn create_task_from_submission(
         .transpose()
         .unwrap_or_default()
         .unwrap_or_default();
+    let hosted = match host_task_files(&state, &account, &token, &body, &ts).await {
+        Ok(hosted) => hosted,
+        Err(response) => return *response,
+    };
     let req = ProtoResourceSpec {
         cpu_cores: 0,
         memory_mb: body.memory_gb.unwrap_or(0) as i64 * 1024,
@@ -2189,7 +2424,7 @@ async fn create_task_from_submission(
         storage_available_gb: 0,
         score_suite: None,
     };
-    match grpc
+    let created = grpc
         .upload_task(
             &body.task_id,
             &ts,
@@ -2209,9 +2444,16 @@ async fn create_task_from_submission(
             body.managed_consensus_version.unwrap_or(0),
             body.managed_replica_count.unwrap_or(0),
             body.managed_quorum.unwrap_or(0),
+            hosted.is_some(),
+            output_storage,
         )
-        .await
-    {
+        .await;
+    if let Some(host) = hosted {
+        if !created.as_ref().is_ok_and(|response| response.success) {
+            host.discard(&body.task_id);
+        }
+    }
+    match created {
         Ok(resp) => {
             let s = if resp.success {
                 StatusCode::CREATED
@@ -2232,10 +2474,10 @@ async fn create_task_from_submission(
             )
         }
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(TaskResponse {
                 success: false,
-                message: format!("gRPC error: {}", e),
+                message: e.message().to_string(),
                 task: None,
             }),
         ),
@@ -2325,8 +2567,8 @@ pub async fn list_tasks(
                 tasks: vec![],
             }),
         ),
-        Err(_error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(TaskListResponse {
                 success: false,
                 tasks: vec![],
@@ -2349,14 +2591,59 @@ pub async fn get_balance(
                 balance: resp.balance,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        // A rejected credential is the caller's problem, not a server fault.
+        Err(status) => (
+            failure_code(&status),
             Json(BalanceResponse {
                 success: false,
                 balance: 0,
             }),
         ),
     }
+}
+
+#[derive(Serialize)]
+pub struct LogoutBody {
+    pub success: bool,
+    /// False when the session goes on because this Master is still sending files of the account's tasks with it.
+    pub session_ended: bool,
+}
+
+/// POST /api/logout
+pub async fn logout(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+) -> (StatusCode, Json<LogoutBody>) {
+    if token.starts_with(hivemind_models::API_TOKEN_PREFIX)
+        || state
+            .file_host
+            .as_ref()
+            .is_some_and(|host| host.uses_token(&token))
+    {
+        return (
+            StatusCode::OK,
+            Json(LogoutBody {
+                success: true,
+                session_ended: false,
+            }),
+        );
+    }
+    let mut grpc = state.grpc_client.clone();
+    let ended = grpc
+        .logout(&token)
+        .await
+        .is_ok_and(|response| response.success);
+    (
+        if ended {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_GATEWAY
+        },
+        Json(LogoutBody {
+            success: ended,
+            session_ended: ended,
+        }),
+    )
 }
 
 /// GET /api/workers
@@ -2379,8 +2666,8 @@ pub async fn list_workers(
                 workers: resp.workers.into_iter().map(WorkerInfo::from).collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(WorkerListResponse {
                 success: false,
                 workers: vec![],
@@ -2475,10 +2762,10 @@ pub async fn register_worker(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: e.message().to_string(),
             }),
         ),
     }
@@ -2510,12 +2797,47 @@ pub async fn remove_worker(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(StatusResponse {
                 success: false,
-                status_message: e.to_string(),
+                status_message: e.message().to_string(),
             }),
         ),
+    }
+}
+
+/// The HTTP status for a refusal that nodepool sends in a successful gRPC answer. Nodepool reports a
+/// task that belongs to someone else as "Not authorized" and a task it cannot find as "Not found", both
+/// with success set to false. Any other message keeps the status the route already uses.
+fn task_refusal_status(message: &str) -> Option<StatusCode> {
+    match message {
+        "Not authorized" => Some(StatusCode::FORBIDDEN),
+        "Not found" => Some(StatusCode::NOT_FOUND),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod task_refusal_status_tests {
+    use super::task_refusal_status;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn nodepool_refusals_become_forbidden_or_not_found() {
+        assert_eq!(
+            task_refusal_status("Not authorized"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            task_refusal_status("Not found"),
+            Some(StatusCode::NOT_FOUND)
+        );
+        // Any other answer keeps the status its route uses, such as 409 for a finished task.
+        assert_eq!(
+            task_refusal_status("Task has already finished (status: COMPLETED)"),
+            None
+        );
+        assert_eq!(task_refusal_status(""), None);
     }
 }
 
@@ -2533,18 +2855,115 @@ pub async fn get_task_log(
     };
     let mut grpc = state.grpc_client.clone();
     match grpc.get_tasklog(&task_id, &token).await {
-        Ok(resp) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"success":resp.success,"task_id":task_id,"log":resp.log})),
-        ),
-        Err(e) => (
-            if e.code() == tonic::Code::Unauthenticated {
-                StatusCode::UNAUTHORIZED
+        Ok(resp) => {
+            let status = if resp.success {
+                StatusCode::OK
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+                task_refusal_status(&resp.log).unwrap_or(StatusCode::OK)
+            };
+            (
+                status,
+                Json(serde_json::json!({"success":resp.success,"task_id":task_id,"log":resp.log})),
+            )
+        }
+        Err(e) => (
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
+    }
+}
+
+/// Both hex fields or neither, each 32 bytes.
+fn output_storage_fields(body: &CreateTaskBody) -> Result<(Vec<u8>, Vec<u8>, i64), &'static str> {
+    let decode = |value: &Option<String>| match value {
+        None => Ok(Vec::new()),
+        Some(text) => hex::decode(text)
+            .ok()
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or("output_recipient_key and output_salt must be 64 hex characters"),
+    };
+    let key = decode(&body.output_recipient_key)?;
+    let salt = decode(&body.output_salt)?;
+    if key.is_empty() != salt.is_empty() {
+        return Err("output_recipient_key and output_salt are required together");
+    }
+    let retention = body.output_retention_secs.unwrap_or(0);
+    if !(0..=7 * 24 * 60 * 60).contains(&retention) {
+        return Err("output_retention_secs must be at most seven days");
+    }
+    Ok((key, salt, retention))
+}
+
+/// GET /api/tasks/:task_id/outputs/:name[?shard=N]
+pub async fn get_task_output(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath((task_id, name)): AxumPath<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success":false,"message":message})),
+        )
+    };
+    let Some(task_id) = normalized_task_id(&task_id) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid task_id");
+    };
+    let shard = match query.get("shard").map(|value| value.parse::<u32>()) {
+        None => None,
+        Some(Ok(index)) if index < 5 => Some(index),
+        Some(_) => return refuse(StatusCode::BAD_REQUEST, "shard must be 0 to 4"),
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc.fetch_output(&task_id, &name, shard, &token).await {
+        Ok(reply) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "sealed_sha256": reply.sealed_sha256,
+                "sealed_size": reply.sealed_size,
+                "available_shards": reply.available_shards,
+                "data_hex": hex::encode(reply.bytes),
+                "expires_at_unix_ms": reply.expires_at_unix_ms,
+            })),
+        ),
+        Err(status) => refuse(token_status_code(&status), status.message()),
+    }
+}
+
+/// GET /api/tasks/:task_id/outputs
+///
+/// Names, digests and sizes only. Nodepool answers for the task's owner alone.
+pub async fn list_task_outputs(
+    State(state): State<AppState>,
+    AuthUser { token, .. }: AuthUser,
+    AxumPath(task_id): AxumPath<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let refuse = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({"success":false,"message":message})),
+        )
+    };
+    let Some(task_id) = normalized_task_id(&task_id) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid task_id");
+    };
+    let mut grpc = state.grpc_client.clone();
+    match grpc.list_task_outputs(&task_id, &token).await {
+        Ok(reply) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "outputs": reply.outputs.into_iter().map(|output| serde_json::json!({
+                    "name": output.name,
+                    "sha256": output.sha256,
+                    "size_bytes": output.size_bytes,
+                    "holder_count": output.holder_count,
+                })).collect::<Vec<_>>(),
+            })),
+        ),
+        Err(status) => refuse(token_status_code(&status), status.message()),
     }
 }
 
@@ -2564,8 +2983,13 @@ pub async fn get_task_result(
     match grpc.get_task_result(&task_id, &token).await {
         Ok(resp) => {
             if resp.managed_gpu_result_json.is_empty() {
+                let status = if resp.success {
+                    StatusCode::OK
+                } else {
+                    task_refusal_status(&resp.status_message).unwrap_or(StatusCode::OK)
+                };
                 return (
-                    StatusCode::OK,
+                    status,
                     Json(serde_json::json!({
                         "success": resp.success,
                         "task_id": task_id,
@@ -2615,12 +3039,8 @@ pub async fn get_task_result(
             }
         }
         Err(e) => (
-            if e.code() == tonic::Code::Unauthenticated {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
     }
 }
@@ -2644,12 +3064,12 @@ pub async fn stop_task(
             Json(serde_json::json!({"success":true,"message":resp.status_message})),
         ),
         Ok(resp) => (
-            StatusCode::CONFLICT,
+            task_refusal_status(&resp.status_message).unwrap_or(StatusCode::CONFLICT),
             Json(serde_json::json!({"success":false,"message":resp.status_message})),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"success":false,"message":format!("gRPC error: {}",e)})),
+            failure_code(&e),
+            Json(serde_json::json!({"success":false,"message":e.message()})),
         ),
     }
 }
@@ -2687,8 +3107,8 @@ pub async fn get_provider_earnings(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(ProviderEarningsResponse {
                 success: false,
                 total_earned_cpt: 0,
@@ -2728,11 +3148,11 @@ pub async fn get_provider_worker_settings(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(ProviderWorkerSettingsResponse {
                 success: false,
                 worker_id,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 settings: None,
             }),
         ),
@@ -2781,11 +3201,11 @@ pub async fn update_provider_worker_settings(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(ProviderWorkerSettingsResponse {
                 success: false,
                 worker_id,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 settings: None,
             }),
         ),
@@ -2832,8 +3252,8 @@ pub async fn get_admin_billing_overview(
                 currency: resp.currency,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminBillingOverviewResponse {
                 success: false,
                 total_payer_debit_cpt: 0,
@@ -2864,8 +3284,8 @@ pub async fn get_admin_artifact_overview(
                 expiring_in_24h: resp.expiring_in_24h,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminArtifactOverviewResponse {
                 success: false,
                 total_artifacts: 0,
@@ -2898,8 +3318,8 @@ pub async fn cleanup_admin_artifacts(
                 file_delete_errors: resp.file_delete_errors,
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminArtifactCleanupResponse {
                 success: false,
                 dry_run,
@@ -2938,8 +3358,8 @@ pub async fn get_admin_scheduling_cache_metrics(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminSchedulingCacheMetricsResponse {
                 success: false,
                 total_completed_tasks: 0,
@@ -2976,14 +3396,14 @@ pub async fn get_admin_scheduling_cache_alert(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(AdminSchedulingCacheAlertResponse {
                 success: false,
                 low_threshold: low,
                 high_threshold: high,
                 cache_hit_rate: 0.0,
                 severity: "unknown".into(),
-                message: e.to_string(),
+                message: e.message().to_string(),
             }),
         ),
     }
@@ -3019,8 +3439,8 @@ pub async fn list_admin_scheduling_cache_anomalies(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminSchedulingCacheAnomalyListResponse {
                 success: false,
                 entries: vec![],
@@ -3063,10 +3483,10 @@ pub async fn get_provider_worker_trust_profile(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(WorkerTrustProfileResponse {
                 success: false,
-                message: e.to_string(),
+                message: e.message().to_string(),
                 trust: None,
             }),
         ),
@@ -3109,13 +3529,13 @@ pub async fn update_worker_trust_control(
             }),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            failure_code(&e),
             Json(WorkerTrustControlResponse {
                 success: false,
                 worker_id,
                 banned: false,
                 score: 0,
-                message: e.to_string(),
+                message: e.message().to_string(),
             }),
         ),
     }
@@ -3148,8 +3568,8 @@ pub async fn list_admin_worker_trust(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminWorkerTrustListResponse {
                 success: false,
                 entries: vec![],
@@ -3185,8 +3605,8 @@ pub async fn list_admin_audit_logs(
                     .collect(),
             }),
         ),
-        Err(_e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => (
+            failure_code(&error),
             Json(AdminAuditLogListResponse {
                 success: false,
                 entries: vec![],
@@ -3647,6 +4067,9 @@ mod tests {
         budget: i64,
     ) -> CreateTaskBody {
         CreateTaskBody {
+            output_recipient_key: None,
+            output_retention_secs: None,
+            output_salt: None,
             task_id: "managed-contract-test".into(),
             torrent: input,
             runtime: runtime.map(str::to_owned),
@@ -3666,6 +4089,7 @@ mod tests {
             managed_consensus_version: None,
             managed_replica_count: None,
             managed_quorum: None,
+            p2p_artifacts: None,
         }
     }
 
@@ -4059,6 +4483,12 @@ mod tests {
     fn runtime_contract_rejects_unknown_runtime_and_preserves_non_managed_defaults() {
         let unsupported = task_body(Some("native-v1"), None, None, 0);
         let non_managed = task_body(None, None, None, 0);
+        let source_without_runtime =
+            task_body(None, Some("return 1;".into()), Some("{}".into()), 1);
+        assert_eq!(
+            validate_runtime_contract(&source_without_runtime),
+            Err("runtime is required when task_source is set; use hcode")
+        );
 
         assert_eq!(
             validate_runtime_contract(&unsupported),
@@ -4070,6 +4500,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_managed_source_is_rejected_before_nodepool_rpc() {
         let state = AppState {
+            file_host: None,
             grpc_client: GrpcClient::new("127.0.0.1:0"),
             config: HivemindConfig::default(),
             task_submit_limiter: Arc::new(tokio::sync::Mutex::new(TaskSubmitRateLimiter::new())),
@@ -4081,9 +4512,13 @@ mod tests {
             1,
         );
 
-        let (status, response) =
-            create_task_from_submission(state, "unused-token".into(), TaskSubmission { body })
-                .await;
+        let (status, response) = create_task_from_submission(
+            state,
+            String::new(),
+            "unused-token".into(),
+            TaskSubmission { body },
+        )
+        .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(response.message, "hcode task_source exceeds the byte limit");

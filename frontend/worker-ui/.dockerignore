@@ -1,0 +1,5 @@
+# The image installs its own packages; settings of this machine stay out of it.
+node_modules
+dist
+.env.local
+.env.*.local

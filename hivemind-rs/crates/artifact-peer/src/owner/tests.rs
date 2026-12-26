@@ -18,9 +18,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Endpoint, Request};
 use uuid::Uuid;
 
-const OWNER_TOKEN: &str = "owner-account-token";
-const TASK: &str = "task-1";
-const ARTIFACT: &str = "model";
+pub(crate) const OWNER_TOKEN: &str = "owner-account-token";
+pub(crate) const TASK: &str = "task-1";
+pub(crate) const ARTIFACT: &str = "model";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Counters {
@@ -36,6 +36,7 @@ struct NodepoolState {
     peer_url: String,
     counters: Counters,
     last_probe_at: Option<tokio::time::Instant>,
+    ended: bool,
 }
 
 /// A loopback Nodepool stand-in. Probes are real: it signs a probe token, dials
@@ -60,6 +61,7 @@ impl Nodepool {
                 peer_url: String::new(),
                 counters: Counters::default(),
                 last_probe_at: None,
+                ended: false,
             }),
         }
     }
@@ -108,6 +110,9 @@ impl HcodeArtifactSourceService for Nodepool {
         let mut state = self.state.lock().unwrap();
         if state.revoked {
             return Err(Status::failed_precondition("source is revoked"));
+        }
+        if state.ended {
+            return Err(Status::not_found("task has ended"));
         }
         state.counters.registers += 1;
         state.registration_id = Uuid::new_v4().to_string();
@@ -273,7 +278,7 @@ impl HcodeArtifactProbeService for Nodepool {
     }
 }
 
-async fn start_nodepool(nodepool: Arc<Nodepool>) -> Channel {
+async fn start_nodepool(nodepool: Arc<Nodepool>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = nodepool.clone();
@@ -285,11 +290,7 @@ async fn start_nodepool(nodepool: Arc<Nodepool>) -> Channel {
             .await
             .unwrap();
     });
-    Channel::from_shared(endpoint)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
+    endpoint
 }
 
 async fn serve_peer(peer: Arc<GrpcArtifactPeer>) -> String {
@@ -319,28 +320,56 @@ fn identity() -> OwnerPeerIdentity {
     }
 }
 
-struct Fixture {
-    bytes: Vec<u8>,
-    manifest: ArtifactManifest,
-    public: String,
+pub(crate) struct Fixture {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) manifest: ArtifactManifest,
+    pub(crate) public: String,
+    endpoint: String,
     channel: Channel,
     nodepool: Arc<Nodepool>,
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let bytes = artifact_bytes();
         let manifest = manifest_for_bytes(ARTIFACT, &bytes).unwrap();
         let (private, public) = hivemind_config::generate_worker_execution_test_key_pair();
         let nodepool = Arc::new(Nodepool::new(manifest.clone(), private));
-        let channel = start_nodepool(nodepool.clone()).await;
+        let endpoint = start_nodepool(nodepool.clone()).await;
+        let channel = Channel::from_shared(endpoint.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
         Self {
+            endpoint,
             bytes,
             manifest,
             public,
             channel,
             nodepool,
         }
+    }
+
+    pub(crate) fn endpoint(&self) -> String {
+        self.endpoint.clone()
+    }
+
+    pub(crate) fn set_peer_url(&self, url: String) {
+        self.nodepool.set_peer_url(url);
+    }
+
+    pub(crate) fn probes(&self) -> usize {
+        self.nodepool.counters().probes
+    }
+
+    pub(crate) fn validations(&self) -> usize {
+        self.nodepool.counters().validations
+    }
+
+    /// Nodepool then answers as it does for a finished task.
+    pub(crate) fn end_task(&self) {
+        self.nodepool.state.lock().unwrap().ended = true;
     }
 
     async fn publish(&self) -> (HostedArtifact, PinnedSource) {

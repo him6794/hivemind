@@ -437,8 +437,13 @@ test('release browser QA covers account, worker registration, and task lifecycle
   assert.match(flowSource, /official site/i);
   assert.match(flowSource, /Account Center/);
   assert.match(flowSource, /Worker console/);
-  assert.match(flowSource, /Sign in and connect/);
+  // Master and Worker sign in through the website authorization page, never with a password.
+  assert.match(flowSource, /Sign in with browser/);
+  assert.match(flowSource, /Sign in with the Hivemind website/);
+  assert.match(flowSource, /Authorize \${appName} sign-in/);
+  assert.doesNotMatch(flowSource, /Sign in and connect/);
   assert.match(flowSource, /Master console/);
+  assert.match(flowSource, /Check and price/);
   assert.match(flowSource, /Send task/);
   assert.match(flowSource, /Log/);
   assert.match(flowSource, /Output in Log/);
@@ -519,6 +524,28 @@ test('security headers and a non-root container user are configured', () => {
     assert.match(headers, new RegExp(header), `${header} must be set`);
   }
   assert.match(dockerfile, /^USER node$/m);
+});
+
+test('the website backend image copies every local module that the backend imports', () => {
+  const dockerfile = fs.readFileSync(new URL('./bff/Dockerfile', import.meta.url), 'utf8');
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  for (const name of ['server.mjs', 'account-api.mjs', 'turnstile.mjs', 'worker-authorization.mjs']) {
+    const source = fs.readFileSync(new URL(`./bff/${name}`, import.meta.url), 'utf8');
+    for (const [, specifier] of source.matchAll(/from '(\.\.?\/[^']+)'/g)) {
+      if (specifier.startsWith('../src/lib/')) {
+        const lib = specifier.slice('../src/lib/'.length);
+        assert.match(
+          dockerfile,
+          new RegExp(`COPY --from=srclib ${escape(lib)} /app/src/lib/${escape(lib)}`),
+          `${name} imports ${lib}, which the image must copy`,
+        );
+      } else if (specifier.startsWith('./')) {
+        const local = specifier.slice(2);
+        assert.match(dockerfile, new RegExp(`COPY [^\\n]*\\b${escape(local)}\\b`), `${name} imports ${local}, which the image must copy`);
+      }
+    }
+  }
 });
 
 test('static export serves the site and sends account calls to the website backend', () => {

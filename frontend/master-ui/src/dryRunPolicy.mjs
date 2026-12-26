@@ -4,12 +4,13 @@
 // Workers report, so the panel shows these numbers as an estimate and never as a charge.
 
 import { message } from './locale.mjs';
-import { resourceFields } from './taskRequest.mjs';
+import { resourceFields, runtimeOf } from './taskRequest.mjs';
 
 export const DRY_RUN_PATH = '/api/tasks/dry-run';
 
 export function dryRunRequest(source, input) {
-  return { task_source: source, torrent: input };
+  const runtime = runtimeOf(source);
+  return { task_source: source, torrent: input, ...(runtime === 'hcode' ? {} : { runtime }) };
 }
 
 // The answer belongs to one exact source, input, and set of resources. Editing any of them makes it
@@ -27,7 +28,7 @@ function serverText(data) {
 }
 
 function unexpected() {
-  return { kind: 'rejected', detail: message('The dry run returned an answer this console cannot read.') };
+  return { kind: 'rejected', detail: message('The Master returned an answer this console cannot read.') };
 }
 
 function interpretQuote(data) {
@@ -92,7 +93,7 @@ export function interpretDryRun({ ok, status, data } = {}) {
   if (!ok) {
     return {
       kind: 'rejected',
-      detail: serverText(body) ?? message('The dry run was not accepted.'),
+      detail: serverText(body) ?? message('The Master did not accept the dry run.'),
     };
   }
   if (body.success === true && body.quote && typeof body.quote === 'object') {
@@ -100,7 +101,7 @@ export function interpretDryRun({ ok, status, data } = {}) {
   }
   if (body.error && typeof body.error === 'object') return interpretFailure(body.error);
   if (body.success === false) {
-    return { kind: 'rejected', detail: serverText(body) ?? message('The dry run failed.') };
+    return { kind: 'rejected', detail: serverText(body) ?? message('The Master reported a failure without a reason.') };
   }
   return unexpected();
 }
@@ -144,4 +145,23 @@ export function capToFill(view, currentMaxCpt) {
   if (cap === null) return null;
   const current = Number(currentMaxCpt);
   return Number.isFinite(current) && current > 0 ? null : cap;
+}
+
+// Why Send task must wait, or null when the task may go out. A task is sent only after a dry run priced
+// this exact source, input and resources, and only with a charge cap that covers that price. A program
+// that fails its dry run would only fail later, on a Worker, after it was accepted.
+export function sendBlockReason({ view, maxCpt } = {}) {
+  if (!view) return message('Check and price this task before you send it.');
+  if (view.kind === 'program-error') {
+    return message('This program has an error. Fix it, then check and price it again.');
+  }
+  if (view.kind !== 'quote') {
+    return message('The last check did not price this task. Check and price it again before you send it.');
+  }
+  const cap = Number(maxCpt);
+  const needed = Math.max(view.requiredMaxCpt, view.resourcePriceCpt ?? 0);
+  if (!Number.isFinite(cap) || cap < needed) {
+    return message('Raise the charge cap to at least {required} CPT before you send this task.', { required: needed });
+  }
+  return null;
 }

@@ -29,6 +29,14 @@ struct Entry {
     seen: Instant,
 }
 
+/// One live peer, with the identity it announced under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerEntry {
+    pub peer_id: [u8; 20],
+    pub addr: SocketAddr,
+    pub seed: bool,
+}
+
 /// Peers known for each infohash.
 #[derive(Debug)]
 pub struct Registry {
@@ -93,6 +101,60 @@ impl Registry {
         limit: usize,
     ) -> Vec<SocketAddr> {
         self.live(info_hash, requester, now, limit, false)
+    }
+
+    /// Live peers for `info_hash`, with their identities, leaving out `requester`. `seeds_only` keeps
+    /// only the peers that hold the whole file.
+    pub fn live_peers(
+        &self,
+        info_hash: &[u8; 20],
+        requester: Option<&[u8; 20]>,
+        now: Instant,
+        limit: usize,
+        seeds_only: bool,
+    ) -> Vec<PeerEntry> {
+        let Some(peers) = self.swarms.get(info_hash) else {
+            return Vec::new();
+        };
+        peers
+            .iter()
+            .filter(|(peer_id, entry)| {
+                requester != Some(*peer_id)
+                    && now.saturating_duration_since(entry.seen) <= self.ttl
+                    && (!seeds_only || entry.seed)
+            })
+            .map(|(peer_id, entry)| PeerEntry {
+                peer_id: *peer_id,
+                addr: entry.addr,
+                seed: entry.seed,
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Whether `peer_id` announced `info_hash` as a seed and that announce is still live.
+    #[must_use]
+    pub fn is_live_seed(&self, info_hash: &[u8; 20], peer_id: &[u8; 20], now: Instant) -> bool {
+        self.swarms
+            .get(info_hash)
+            .and_then(|peers| peers.get(peer_id))
+            .is_some_and(|entry| {
+                entry.seed && now.saturating_duration_since(entry.seen) <= self.ttl
+            })
+    }
+
+    /// Removes a peer's entry for `info_hash`, for a peer that stopped sharing the file.
+    pub fn remove(&mut self, info_hash: &[u8; 20], peer_id: &[u8; 20]) {
+        let emptied = match self.swarms.get_mut(info_hash) {
+            Some(peers) => {
+                peers.remove(peer_id);
+                peers.is_empty()
+            }
+            None => false,
+        };
+        if emptied {
+            self.swarms.remove(info_hash);
+        }
     }
 
     /// Drops expired entries and swarms that became empty.
@@ -219,5 +281,71 @@ mod tests {
             registry.announce(fresh, [1; 20], addr(1), 0, now),
             Err(RegistryError::Full)
         );
+    }
+
+    #[test]
+    fn live_peers_carry_the_identity_each_peer_announced_under() {
+        let mut registry = Registry::new(DEFAULT_TTL);
+        let now = Instant::now();
+        let hash = [4u8; 20];
+        registry
+            .announce(hash, [10; 20], addr(1), 0, now)
+            .expect("announce");
+        registry
+            .announce(hash, [11; 20], addr(2), 500, now)
+            .expect("announce");
+        let seeds = registry.live_peers(&hash, None, now, 10, true);
+        assert_eq!(
+            seeds,
+            vec![PeerEntry {
+                peer_id: [10; 20],
+                addr: addr(1),
+                seed: true,
+            }]
+        );
+        assert_eq!(registry.live_peers(&hash, None, now, 10, false).len(), 2);
+    }
+
+    #[test]
+    fn a_seed_is_live_only_while_its_announce_is_fresh() {
+        let mut registry = Registry::new(Duration::from_secs(60));
+        let start = Instant::now();
+        let hash = [5u8; 20];
+        registry
+            .announce(hash, [10; 20], addr(1), 0, start)
+            .expect("announce");
+        assert!(registry.is_live_seed(&hash, &[10; 20], start));
+        assert!(!registry.is_live_seed(&hash, &[11; 20], start));
+        let later = start + Duration::from_secs(61);
+        assert!(!registry.is_live_seed(&hash, &[10; 20], later));
+    }
+
+    #[test]
+    fn a_leecher_is_never_a_live_seed() {
+        let mut registry = Registry::new(DEFAULT_TTL);
+        let now = Instant::now();
+        let hash = [6u8; 20];
+        registry
+            .announce(hash, [10; 20], addr(1), 500, now)
+            .expect("announce");
+        assert!(!registry.is_live_seed(&hash, &[10; 20], now));
+    }
+
+    #[test]
+    fn remove_drops_one_peer_and_an_emptied_swarm() {
+        let mut registry = Registry::new(DEFAULT_TTL);
+        let now = Instant::now();
+        let hash = [7u8; 20];
+        registry
+            .announce(hash, [10; 20], addr(1), 0, now)
+            .expect("announce");
+        registry
+            .announce(hash, [11; 20], addr(2), 0, now)
+            .expect("announce");
+        registry.remove(&hash, &[10; 20]);
+        assert!(!registry.is_live_seed(&hash, &[10; 20], now));
+        assert_eq!(registry.swarm_count(), 1);
+        registry.remove(&hash, &[11; 20]);
+        assert_eq!(registry.swarm_count(), 0);
     }
 }

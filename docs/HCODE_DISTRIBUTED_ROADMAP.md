@@ -33,8 +33,15 @@
 - [x] 逐次 live read lease 與宿主共用來源讀取服務；租約綁定當前副本、來源代際與 immutable chunk。
 - [x] 派工前來源可用性探測與 Worker 來源查詢：探測由 Nodepool 抽樣並驗證完整 manifest chunk；只有目前已指派的 Worker 能查到有效期內的來源觀察。
 - [ ] P2P-only 派工閘門與傳輸模式：派工只接受已探測來源，來源失效時不回退為 Nodepool 位元組。
+  - 已完成（`b03e143c`）：`general_compute_artifacts.transport_mode`（`central`／`p2p`）與 `find_pending`／`hcode_artifacts_ready` 閘門；p2p 任務只在有未過期、未撤銷且已探測的來源時可派工，來源失效即回到等待，不讀 Nodepool 位元組。傳輸模式只能在派工前設定。真 PostgreSQL 測試涵蓋無來源、僅登錄、探測通過、探測過期、來源撤銷與派工後不可切換。
+  - 已完成（`928def5a`）：`UploadTaskRequest.p2p_artifacts` 與 Master `POST /api/tasks` 的 `p2p_artifacts`；Nodepool 拒絕沒有 hcode tensor artifacts 的 p2p 請求，建立後切換傳輸模式，失敗則將任務標記為失敗。
+  - 已完成：Dispatcher 依傳輸模式設定 `ExecuteTaskRequest.p2p_artifacts`；Worker 對 p2p 任務只使用 `hcode_p2p::download_artifact`，沒有 Nodepool 位元組退路，無可用來源時該次嘗試失敗。測試涵蓋「從 peer 取得並執行」與「無來源時失敗且不呼叫 Nodepool 下載」。
+  - 未完成：CLI 尚無旗標（需要 CLI 自己託管並登錄來源，見下一項）；跨主機 overlay 的實測尚未做。
 - [ ] Master／CLI 受控提供來源，Worker 依任務租約直接下載與驗證，不經 Nodepool 搬運大檔。
-- [ ] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
+- [x] Worker 內容快取、容量限制、淘汰、到期與損壞隔離；快取命中仍檢查當次授權。
+  - `worker-executor/src/hcode_cache.rs`：以 chunk 雜湊為鍵的磁碟快取，容量上限加 LRU 淘汰、TTL 到期；每次讀取重驗雜湊，損壞即刪除（不原地覆寫）；寫入先寫暫存檔再改名，重啟時重建索引並清掉中斷的暫存檔。
+  - 快取命中前必先呼叫 Nodepool 的 `AuthorizeHcodeChunk`，且回覆的 manifest 摘要必須吻合；授權被拒或無可用來源時，暖快取不會救回該任務。
+  - 預設關閉。以 `HIVEMIND_HCODE_CACHE_DIR` 啟用，`HIVEMIND_HCODE_CACHE_MB`（預設 512）與 `HIVEMIND_HCODE_CACHE_TTL_SECS`（預設 3600）調整。尚未在跨主機環境量測命中率與效益。
 - [ ] 連線重用、部分下載恢復與 cancellation；有限重試，不得退回未授權來源。
 - [ ] 根據已驗證的可用性和快取位置作排程最佳化，不把 Worker 宣告當作永久可用的事實。
 - [ ] 上傳／來源續存狀態、CLI 診斷與跨主機故障驗證。
@@ -48,15 +55,40 @@
 ### C. 輸出 artifacts 與分片 Job
 
 - [ ] 有界、immutable 的輸出 artifacts，以及與當前 attempt／結果證據的綁定。
+  - 已完成（本地）：hcode 的 `save_tensor(name, tensor)`，最多 4 個、合計 8 MiB，輸出為決定性的 safetensors 與 sha256，並已寫入語意清單（語意雜湊因此更新，Worker 與 Nodepool 須一起升級）。
+  - 設計決定（使用者已選）：走 P2P，輸出由 Worker 保存，不依賴 TEE。副本各自回報 (名稱, sha256, 大小)，Nodepool 只接受達到共識的雜湊，持有者是回報一致的 Worker。
+  - 已完成（本地）：Worker 把 `save_tensor` 的輸出存進自己的輸出儲存（預設在 Worker 狀態目錄下的 `hcode-outputs`，不需設定；可用 `HIVEMIND_HCODE_OUTPUT_DIR` 改位置、設為 `off` 停用，另有容量與 TTL 設定。儲存無法開啟時，使用 `save_tensor` 的任務會失敗，不會聲稱無法提供的位元組）；輸出聲明（名稱、sha256、大小）放進共識結果，所以聲明不一致的副本不會進同一個 quorum；Nodepool 驗證聲明的格式與上限，並可從憑證查出經 quorum 認可的輸出與持有者 Worker（`task_output_artifacts`）。
+  - 已完成（本地）：任務擁有者可向 Nodepool 列出任務保存的輸出（`ListTaskOutputs`）。只有擁有者能查，別人的任務與不存在的任務都回 not found；回覆只含名稱、sha256、大小與持有者數量，不含位元組或 Worker 身分。
+  - 設計決定（取代上面的過渡版明文整份保存）：輸出在離開執行 Worker 前，用任務擁有者（Master 端）的公鑰加密；解密私鑰只留在 Master，Worker 與 Nodepool 只看得到密文；密文拆成 5 塊糾刪碼（任 3 塊可還原），放在 Nodepool 依在線紀錄挑選的穩定 Worker 上；最長保存 7 天，到期由 Nodepool 強制刪除；儲存費由提交任務的 Master 帳戶按「位元組 × 天數」預扣，提前刪除退還未用部分，餘額不足時不保存（任務本身不受影響）。
+  - 儲存單價：預設 40 CPT／MiB·天（不足 1 MiB 或 1 天以進位），設定值，可由營運者調整。依據：外部物件儲存約 US$7–8／TB·月（Backblaze B2 約 6.95、Wasabi 約 7.99），乘上 5/3 的糾刪碼冗餘後，約等於 1 MiB 存 7 天相當 0.25 個核心秒的算力；以現行任務額度規模（約 1000 CPT 對應 1 核心秒）換算約 36 CPT／MiB·天，取整為 40。CPT 本身不是貨幣、沒有法幣兌換比率，這個價格是相對算力成本的比例，不是匯率。8 MiB 存滿 7 天最多 2240 CPT。
+  - 已完成（本地，測試通過；未部署、未跨主機實測）：加密儲存整條路徑。
+    - 使用方式：`hivemind output keygen owner.key`；提交時加 `--output-key owner.key [--output-days 1-7]`；完成後 `hivemind output fetch <task-id> <名稱> --key owner.key --out <檔案> --username … --password …`。
+    - 私鑰只在擁有者端。執行 Worker 回報前用公鑰加密並算出 5 個分片雜湊；Nodepool 依憑證放置、預扣費用；分片經 Nodepool 暫存中轉（10 分鐘），所有 Worker 只需對外連線；擁有者任取 3 片即可還原。
+    - 設定：Nodepool `HIVEMIND_OUTPUT_CPT_PER_MIB_DAY`（預設 40）；Worker `HIVEMIND_OUTPUT_SHARD_DIR`（可設 `off`）、`HIVEMIND_OUTPUT_SHARD_MB`（預設 1024）。
+  - 限制：至少要 5 台註冊滿 24 小時且 120 秒內有心跳的 Worker（不含被停用者）；執行 Worker 要在 24 小時內在線才能上傳分片；執行 Worker 本機的明文輸出仍依輸出儲存的 TTL 保留最多 24 小時；私鑰遺失無法復原。
+  - 抽查、修補與分潤（本機實跑驗證）：儲存完成後及其後每 24 小時，持有者須傳回分片並符合雜湊；持有者失聯 30 分鐘即由任 3 片重建並放到另一台穩定 Worker；物件結束時，實付儲存費的 90% 平分 5 份，只付給 48 小時內通過抽查的持有者，10% 歸平台（費用過低、單份不足 1 CPT 時不分配）。
+  - 限制：儲存收益記為 `output_storage_provider_credit`，併入 Provider 收益查詢；抽查會讓完整分片經 Nodepool 傳輸一次。
+  - 串接：`hivemind submit … --output-key owner.key --from-output 別名=<任務ID>/<輸出名>`，CLI 在擁有者端取回解密後當成輸入上傳，程式以 `load_tensor("別名", "輸出名")` 讀取。因為是一般輸入，Nodepool 與執行 Worker 會看到其內容。
+  - 未完成：Python／JS SDK 與網頁介面。
+  - 未完成：Worker 在 overlay 上提供輸出的讀取端點、複製到其他 Worker、後續任務以 P2P 讀取輸出、保存期限的 Nodepool 端記錄與清除、對外 API。
 - [ ] Nodepool 擁有父 Job、子任務與依賴圖；限制節點數、深度、資料量並拒絕循環。
 - [ ] map／reduce、固定分片與合併順序，以及計畫身分綁定。
+  - 部分完成：Job 可帶 `reduce_source`（proto `CreateJobRequest.reduce_source`、`POST /api/jobs`、兩個 SDK）。它是 Job 的最後一個項目，所有輸入成功後，Nodepool 以「依輸入索引排序的輸出 JSON 陣列」為輸入提交；沿用既有的預算保留、任務綁定（來源、輸入、上限、資源、共識政策）與取消。任何輸入未完成則取消、不建立任務。真 PostgreSQL 測試涵蓋亂序完成、輸入失敗、取消與預設預算。
+  - 未完成：多層依賴圖（目前只有一層 map 加一層 reduce）、固定分片與跨 Job 的依賴、reduce 輸入超過上限時的分段合併。
 - [ ] 父 Job 總預算、部分重試、取消傳播、進度與恢復。
 - [ ] 小任務合批與資料位置感知，量測真正獨立主機上的加速與網路開銷。
 
 ### D. 效能與模型匯入
 
 - [ ] 根據 benchmark 最佳化固定 Rust 算子、分塊與中間 buffer；維持計量與記憶體上限。
-- [ ] 受限 ONNX 匯入：白名單算子、shape／dtype／資源驗證、明確拒絕不支援的模型和 custom ops。
+- [x] 受限 ONNX 匯入：白名單算子、shape／dtype／資源驗證、明確拒絕不支援的模型和 custom ops。
+  - `executor-rs/crates/general-compute-runtime/src/onnx_import.rs`：不依賴外部套件、不遞迴且全程檢查邊界的 protobuf 讀取器；只接受預設算子域、opset 13–21、靜態 float32 形狀；14 個白名單算子（Add、Concat、Exp、Gelu、Gemm、Identity、Log、MatMul、Mul、Relu、Reshape、Softmax、Tanh、Transpose），各自限定屬性（Gemm 的 alpha／beta 必須為 1、Reshape 目標形狀必須是常數且不含 0）。
+  - 明確拒絕（附原因）：自訂算子域與 opset、模型內函式、子圖與 tensor 屬性、外部資料、稀疏 initializer、非 float32 資料（Reshape 的形狀常數除外）、動態形狀、超過 6 維、超過 4096 個節點、單一張量超過 64 MiB、中間張量合計超過 256 MiB、未定義或重複的值、宣告輸出與推論形狀不符。
+  - 回傳依相依順序排列的節點、各節點推論形狀、initializer 位元組、參數與中間張量位元組數及矩陣乘加次數估計，供之後計價與執行使用。
+  - 已完成：`onnx_hcode.rs` 把匯入結果降成 hcode 程式加 safetensors 權重包（單一輸入、單一輸出）。hcode 沒有的核心一律拒絕並附原因：張量的 Exp／Log／Tanh、非最後一軸的 Softmax、非第 0 軸的 Concat、非二維的 Transpose、erf 形式的 Gelu（只有 `approximate="tanh"` 有核心），以及偏置列以外的廣播；偏置列最多展開 256 列。
+  - 驗證：在真實的 hcode runtime 上執行降級後的程式，與獨立的純 Rust f64 參考計算比對（相對誤差 1e-9）：Gemm（含 transB 與偏置廣播）加 Relu 加 Softmax，以及 MatMul、Add、Gelu、Transpose、Reshape、Concat；同一份程式與權重重複執行得到相同輸出；輸入形狀錯誤時在 runtime 內失敗。
+  - 語意注意：程式以 hcode 的決定性 f64 計算，結果是該模型的 hcode 語意，不保證與其他 runtime 逐位一致；權重 f32 先轉 f64。
+  - `hivemind model onnx <model.onnx> --out-dir <dir>` 會在本機轉出 `program.hc`、`model.safetensors` 與 `report.json`，再用既有的 `hivemind submit --artifact model=…` 提交。未完成：定價用的資源估計還沒接到計價；Nodepool 端沒有專用的 ONNX 入口（刻意不加，轉換只在使用者本機進行）。
 - [ ] GPU 模型執行路徑：定義數值及驗證契約後接入，不直接套用 CPU 逐位一致的假設。
 - [ ] 若採用專用數學驗證，先建立 Nodepool 權威驗證、輸出承諾和挑戰契約。既有 deterministic Freivalds 診斷不得直接升格為安全證明。
 

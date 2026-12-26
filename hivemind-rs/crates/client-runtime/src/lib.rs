@@ -12,31 +12,36 @@
 pub mod local_instance;
 pub mod update;
 pub mod update_loop;
+mod web_auth;
+pub mod web_auth_slot;
+
+pub use web_auth::{
+    web_auth_code_challenge, web_auth_random_token, website_exchange_master_code,
+    website_exchange_worker_code, WebAuthorization,
+};
 
 use anyhow::{bail, Context, Result};
 use hivemind_config::{ExternalOverlayMode, HivemindConfig};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as _;
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-#[cfg(target_os = "windows")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, overlay_embedded))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use tokio::net::TcpListener;
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use tokio::net::TcpStream;
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use tokio::sync::watch;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::sleep;
@@ -151,14 +156,6 @@ impl VpnBootstrapStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct WebsiteLoginResponse {
-    success: bool,
-    #[serde(default)]
-    message: String,
-    token: Option<String>,
-}
-
 #[derive(Clone, Deserialize)]
 struct WebsiteVpnConfigResponse {
     success: bool,
@@ -213,13 +210,13 @@ pub enum VpnTransport {
     Wireguard,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 struct SocksBridge {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 impl SocksBridge {
     fn addr(&self) -> SocketAddr {
         self.addr
@@ -230,7 +227,7 @@ impl SocksBridge {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 impl Drop for SocksBridge {
     fn drop(&mut self) {
         self.close();
@@ -249,15 +246,15 @@ pub struct VpnSession {
     pub hostname: String,
     nodepool_target: String,
     worker_grpc_port: u16,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     pub userspace_socks_addr: Option<String>,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     pub userspace_proxy_cred: Option<String>,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     local_api_cred: Option<String>,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     active_bridge: StdMutex<Option<(String, Arc<SocksBridge>)>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     additional_bridges: StdMutex<HashMap<String, Arc<SocksBridge>>>,
     // WireGuard specific fields
     pub wg_private_key: Option<boringtun::x25519::StaticSecret>,
@@ -265,13 +262,13 @@ pub struct VpnSession {
     pub wg_endpoint: Option<SocketAddr>,
     pub wg_allowed_ips: Option<String>,
     pub wg_tunnel: Option<Arc<TokioMutex<wireguard::WireguardTunnel>>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     pub libtailscale: Option<Arc<LibtailscaleSession>>,
 }
 
 impl VpnSession {
     fn shutdown(&self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(overlay_embedded)]
         {
             if let Some((_, bridge)) = self
                 .active_bridge
@@ -302,13 +299,13 @@ impl Drop for VpnSession {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 pub struct LibtailscaleSession {
     handle: i32,
     closed: AtomicBool,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 impl LibtailscaleSession {
     fn close_once(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
@@ -347,14 +344,14 @@ impl LibtailscaleSession {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 impl Drop for LibtailscaleSession {
     fn drop(&mut self) {
         self.close_once();
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 #[allow(dead_code)]
 mod libtailscale_ffi {
     #[cfg(target_env = "msvc")]
@@ -379,7 +376,7 @@ mod libtailscale_ffi {
     type TailscaleListenForward =
         unsafe extern "C" fn(c_int, *const c_char, *const c_char, *const c_char) -> c_int;
 
-    #[cfg(target_env = "gnu")]
+    #[cfg(not(target_env = "msvc"))]
     mod static_link {
         use super::{c_char, c_int};
         extern "C" {
@@ -605,7 +602,7 @@ mod libtailscale_ffi {
     }
 
     pub(super) fn ensure_loaded() -> Result<(), String> {
-        #[cfg(target_env = "gnu")]
+        #[cfg(not(target_env = "msvc"))]
         {
             static_link::ensure_loaded()
         }
@@ -616,7 +613,7 @@ mod libtailscale_ffi {
     }
 
     pub(super) unsafe fn tailscale_new() -> c_int {
-        #[cfg(target_env = "gnu")]
+        #[cfg(not(target_env = "msvc"))]
         {
             static_link::new()
         }
@@ -628,7 +625,7 @@ mod libtailscale_ffi {
     macro_rules! delegate {
         ($name:ident, $gnu:ident, $msvc:ident, ($($arg:ident: $ty:ty),*)) => {
             pub(super) unsafe fn $name($($arg: $ty),*) -> c_int {
-                #[cfg(target_env = "gnu")]
+                #[cfg(not(target_env = "msvc"))]
                 { static_link::$gnu($($arg),*) }
                 #[cfg(target_env = "msvc")]
                 { dynamic_link::$msvc($($arg),*) }
@@ -651,7 +648,7 @@ mod libtailscale_ffi {
         proxy: *mut c_char,
         local_api: *mut c_char,
     ) -> c_int {
-        #[cfg(target_env = "gnu")]
+        #[cfg(not(target_env = "msvc"))]
         {
             static_link::loopback(sd, addr, addr_len, proxy, local_api)
         }
@@ -667,7 +664,7 @@ mod libtailscale_ffi {
         tailnet: *const c_char,
         local: *const c_char,
     ) -> c_int {
-        #[cfg(target_env = "gnu")]
+        #[cfg(not(target_env = "msvc"))]
         {
             static_link::listen_forward(sd, network, tailnet, local)
         }
@@ -678,7 +675,7 @@ mod libtailscale_ffi {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 use libtailscale_ffi::{
     ensure_loaded as ensure_libtailscale_loaded, tailscale_close, tailscale_errmsg,
     tailscale_getips, tailscale_listen_forward, tailscale_loopback, tailscale_new,
@@ -689,7 +686,7 @@ use libtailscale_ffi::{
 impl VpnSession {
     /// Get the verified active bridge, never a candidate that has not passed gRPC probing.
     pub fn bridge_endpoint(&self) -> Option<String> {
-        #[cfg(target_os = "windows")]
+        #[cfg(overlay_embedded)]
         if let Some((_, bridge)) = self
             .active_bridge
             .lock()
@@ -702,7 +699,7 @@ impl VpnSession {
     }
 
     fn active_nodepool_target(&self) -> Option<String> {
-        #[cfg(target_os = "windows")]
+        #[cfg(overlay_embedded)]
         if let Some((target, _)) = self
             .active_bridge
             .lock()
@@ -714,7 +711,7 @@ impl VpnSession {
         self.bridge_addr.map(|_| self.nodepool_target.clone())
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     fn activate_bridge(&self, target: String, bridge: Arc<SocksBridge>) {
         let previous = self
             .active_bridge
@@ -916,7 +913,7 @@ pub async fn current_vpn_session(role: ClientRole) -> Option<Arc<VpnSession>> {
 /// `127.0.0.1:local_port`. Windows userspace sessions have no OS interface for
 /// the overlay address, so an owner host calls this after the session is up.
 /// Other platforms bind the OS interface directly and never reach this path.
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 pub async fn expose_overlay_tcp_port(
     role: ClientRole,
     overlay_port: u16,
@@ -933,7 +930,7 @@ pub async fn expose_overlay_tcp_port(
 }
 
 /// Non-Windows builds have no embedded forwarder; hosts bind the OS interface.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(overlay_embedded))]
 pub async fn expose_overlay_tcp_port(
     _role: ClientRole,
     _overlay_port: u16,
@@ -943,13 +940,13 @@ pub async fn expose_overlay_tcp_port(
 }
 
 /// The embedded forwarder always listens on the tailnet address for `overlay_port`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(overlay_embedded, test))]
 fn forward_tailnet_addr(overlay_port: u16) -> String {
     format!(":{overlay_port}")
 }
 
 /// The local side of every forward is loopback; the host chooses only the port.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(overlay_embedded, test))]
 fn forward_local_addr(local_port: u16) -> String {
     format!("127.0.0.1:{local_port}")
 }
@@ -975,8 +972,8 @@ pub fn validate_external_overlay_configuration(
     if !external_overlay_required(config, role) {
         return Ok(());
     }
-    if !cfg!(target_os = "windows") {
-        bail!("strict external overlay requires a native Windows client");
+    if !cfg!(overlay_embedded) {
+        bail!("strict external overlay requires a client with the embedded overlay (Windows or Linux)");
     }
     if env_truthy("HIVEMIND_DISABLE_WEBSITE_VPN")
         || env_truthy(&format!("{}_DISABLE_WEBSITE_VPN", role.env_prefix()))
@@ -1314,23 +1311,6 @@ async fn ensure_env_vpn_for_endpoint_with_worker_addr_locked(
     }
 }
 
-/// Automatic VPN join for a logged-in user using the official website-api.
-///
-/// This compatibility wrapper accepts credentials for the initial login path,
-/// then delegates the actual enrollment to the token-only helper. Passwords
-/// never enter the VPN config request.
-pub async fn ensure_user_vpn(
-    config: &HivemindConfig,
-    role: ClientRole,
-    username: &str,
-    password: &str,
-    existing_token: Option<&str>,
-) -> Result<Option<String>> {
-    let lock = bootstrap_lock(role);
-    let _guard = lock.lock().await;
-    ensure_user_vpn_inner(config, role, username, password, existing_token).await
-}
-
 /// Rehydrate or enroll a role using an already-issued Nodepool JWT.
 ///
 /// The JWT is sent only to the protected Website API. The returned Headscale
@@ -1342,7 +1322,100 @@ pub async fn ensure_user_vpn_for_token(
 ) -> Result<Option<String>> {
     let lock = bootstrap_lock(role);
     let _guard = lock.lock().await;
-    ensure_user_vpn_for_token_inner(config, role, token).await
+    ensure_user_vpn_for_token_inner(config, role, Some(token)).await
+}
+
+/// Returns to the overlay with the identity an earlier sign-in left on this machine, so that a restarted
+/// client reaches Nodepool before anyone signs in again. It never asks for a new key.
+///
+/// `None` means there is nothing to return with, or the client already has its way to Nodepool. A failure
+/// leaves the client as it was: the next signed-in request enrolls as before.
+pub async fn rejoin_vpn(config: &HivemindConfig, role: ClientRole) -> Result<Option<String>> {
+    let lock = bootstrap_lock(role);
+    let _guard = lock.lock().await;
+    if env_auth_key_present(role)
+        || !state_marker_path(role).exists()
+        || current_vpn_session(role).await.is_some()
+    {
+        return Ok(None);
+    }
+    let before = current_vpn_status(role);
+    let endpoint = ensure_user_vpn_for_token_inner(config, role, None).await;
+    if !matches!(endpoint, Ok(Some(_))) {
+        set_vpn_status(role, before);
+    }
+    endpoint
+}
+
+/// How long one successful check of the way to Nodepool answers for the requests after it.
+const ENDPOINT_CHECK_LIFETIME: Duration = Duration::from_secs(30);
+
+/// A checked endpoint, and what it was checked for.
+struct CheckedEndpoint {
+    endpoint: String,
+    configured: (String, Option<String>),
+    generation: u64,
+    at: Instant,
+}
+
+static CHECKED_ENDPOINTS: StdMutex<BTreeMap<&'static str, CheckedEndpoint>> =
+    StdMutex::new(BTreeMap::new());
+
+fn checked_endpoints() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, CheckedEndpoint>> {
+    CHECKED_ENDPOINTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Like [`ensure_user_vpn_for_token`], for a gate that every request passes.
+///
+/// The full check opens a connection to Nodepool and runs one at a time, so requests share the result of a recent
+/// one. A new or closed session, another configuration and [`distrust_endpoint`] all end that.
+pub async fn ensure_request_endpoint(
+    config: &HivemindConfig,
+    role: ClientRole,
+    token: &str,
+) -> Result<Option<String>> {
+    let configured = (
+        resolve_nodepool_grpc_endpoint(config),
+        website_api_base(config, role),
+    );
+    let recent = || {
+        let checked = checked_endpoints();
+        let checked = checked.get(role.as_str())?;
+        (checked.at.elapsed() < ENDPOINT_CHECK_LIFETIME
+            && checked.configured == configured
+            && checked.generation == vpn_runtime_snapshot(role).1
+            && current_vpn_status(role).state == VpnBootstrapState::Ready)
+            .then(|| checked.endpoint.clone())
+    };
+    if let Some(endpoint) = recent() {
+        return Ok(Some(endpoint));
+    }
+    let lock = bootstrap_lock(role);
+    let _guard = lock.lock().await;
+    // Another request may have checked it while this one waited.
+    if let Some(endpoint) = recent() {
+        return Ok(Some(endpoint));
+    }
+    let endpoint = ensure_user_vpn_for_token_inner(config, role, Some(token)).await?;
+    if let Some(endpoint) = &endpoint {
+        checked_endpoints().insert(
+            role.as_str(),
+            CheckedEndpoint {
+                endpoint: endpoint.clone(),
+                configured,
+                generation: vpn_runtime_snapshot(role).1,
+                at: Instant::now(),
+            },
+        );
+    }
+    Ok(endpoint)
+}
+
+/// Nodepool did not answer, so the next request checks the way to it again.
+pub fn distrust_endpoint(role: ClientRole) {
+    checked_endpoints().remove(role.as_str());
 }
 
 /// Return the stable, non-secret client instance identifier used for enrollment
@@ -1383,59 +1456,18 @@ pub async fn ensure_client_enrollment(
     Ok(enrollment)
 }
 
-async fn ensure_user_vpn_inner(
-    config: &HivemindConfig,
-    role: ClientRole,
-    username: &str,
-    password: &str,
-    existing_token: Option<&str>,
-) -> Result<Option<String>> {
-    let require_external_overlay = external_overlay_required(config, role);
-    if require_external_overlay {
-        validate_external_overlay_configuration(config, role)?;
-    }
-    if env_auth_key_present(role) {
-        let endpoint = ensure_env_vpn_for_endpoint_with_worker_addr_locked(
-            config,
-            role,
-            &resolve_nodepool_grpc_endpoint(config),
-            worker_grpc_addr_for_role(config, role),
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("explicit VPN auth key disappeared during bootstrap"))?;
-        return Ok(Some(endpoint));
-    }
-
-    let Some(website_base) = website_api_base(config, role) else {
-        set_vpn_status(
-            role,
-            VpnBootstrapStatus::new(VpnBootstrapState::Disabled, None),
-        );
-        tracing::debug!(
-            "{} website-api base disabled; skipping automatic website VPN bootstrap",
-            role.as_str()
-        );
-        return Ok(None);
-    };
-
-    let token = match existing_token.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(token) => token.to_string(),
-        None => website_login(&website_base, username, password).await?,
-    };
-    ensure_user_vpn_for_token_inner(config, role, &token).await
-}
-
+/// Without a token only what this machine already has is used.
 async fn ensure_user_vpn_for_token_inner(
     config: &HivemindConfig,
     role: ClientRole,
-    token: &str,
+    token: Option<&str>,
 ) -> Result<Option<String>> {
     let require_external_overlay = external_overlay_required(config, role);
     if require_external_overlay {
         validate_external_overlay_configuration(config, role)?;
     }
-    let token = token.trim();
-    if token.is_empty() {
+    let token = token.map(str::trim);
+    if token == Some("") {
         set_vpn_status(
             role,
             VpnBootstrapStatus::new(
@@ -1548,7 +1580,7 @@ async fn ensure_user_vpn_for_token_inner(
             Err(err) => {
                 clear_vpn_session(role).await;
                 tracing::warn!(
-                    "{} persisted VPN state could not rehydrate; requesting a fresh enrollment key: {}",
+                    "{} persisted VPN state could not rehydrate; a fresh enrollment key is needed: {}",
                     role.as_str(),
                     err
                 );
@@ -1556,6 +1588,9 @@ async fn ensure_user_vpn_for_token_inner(
         }
     }
 
+    let Some(token) = token else {
+        return Ok(None);
+    };
     let vpn = match website_issue_vpn_config(&website_base, token, &device_name).await {
         Ok(vpn) => vpn,
         Err(err) => {
@@ -2211,7 +2246,13 @@ fn local_ui_shutdown_signal() -> &'static tokio::sync::watch::Sender<bool> {
     LOCAL_UI_SHUTDOWN.get_or_init(|| tokio::sync::watch::channel(false).0)
 }
 
-/// Only the packaged helper's private pipe can request client shutdown.
+/// Asks every part of this process that waits for a shutdown to begin it.
+pub fn request_shutdown() {
+    local_ui_shutdown_signal().send_replace(true);
+}
+
+/// Only the packaged helper's private pipe, or the system through `request_shutdown`, can request
+/// client shutdown.
 /// Browser tabs closing and unexpected helper exits leave the runtime running.
 pub async fn wait_for_local_ui_shutdown() {
     let mut receiver = local_ui_shutdown_signal().subscribe();
@@ -2500,33 +2541,6 @@ fn env_auth_key_present(role: ClientRole) -> bool {
     .is_some()
 }
 
-async fn website_login(base: &str, username: &str, password: &str) -> Result<String> {
-    let client = website_http_client()?;
-    let response = client
-        .post(format!("{base}/api/login"))
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-        }))
-        .send()
-        .await
-        .context("website-api login request failed")?;
-    let status = response.status();
-    let raw = response.text().await?;
-    let body: WebsiteLoginResponse = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "website-api login returned HTTP {} with invalid JSON: {}",
-            status,
-            truncate_response_body(&raw)
-        )
-    })?;
-    if !status.is_success() || !body.success {
-        bail!("website-api login failed: {}", body.message);
-    }
-    body.token
-        .ok_or_else(|| anyhow::anyhow!("login succeeded but no token returned"))
-}
-
 async fn website_issue_enrollment_credential(
     base: &str,
     token: &str,
@@ -2626,15 +2640,6 @@ async fn website_issue_vpn_config(
         bail!("website-api VPN config failed with HTTP {status}");
     }
     Ok(body)
-}
-
-fn truncate_response_body(body: &str) -> String {
-    let compact = body.trim().replace(['\r', '\n'], " ");
-    if compact.chars().count() > 240 {
-        format!("{}…", compact.chars().take(240).collect::<String>())
-    } else {
-        compact
-    }
 }
 
 fn website_http_client() -> Result<reqwest::Client> {
@@ -2928,7 +2933,7 @@ async fn nodepool_peer_targets(
     session: &VpnSession,
     local_api_client: &mut Option<reqwest::Client>,
 ) -> Result<Vec<String>> {
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     {
         let loopback = session
             .userspace_socks_addr
@@ -2947,14 +2952,14 @@ async fn nodepool_peer_targets(
                 .collect(),
         )
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(overlay_embedded))]
     {
         let _ = (session, local_api_client);
         Ok(Vec::new())
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 fn cached_local_api_http_client(client: &mut Option<reqwest::Client>) -> Result<&reqwest::Client> {
     if client.is_none() {
         *client = Some(
@@ -2970,7 +2975,7 @@ fn cached_local_api_http_client(client: &mut Option<reqwest::Client>) -> Result<
         .ok_or_else(|| anyhow::anyhow!("VPN LocalAPI HTTP client is unavailable"))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 async fn local_api_status(
     client: &reqwest::Client,
     loopback: &str,
@@ -3001,7 +3006,7 @@ async fn probe_nodepool_target(
     remaining: Duration,
 ) -> Result<Option<String>> {
     let probe_timeout = remaining.min(Duration::from_secs(3));
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     if let (Some(socks), Some(credential)) = (
         session.userspace_socks_addr.as_deref(),
         session.userspace_proxy_cred.as_deref(),
@@ -3038,19 +3043,19 @@ async fn probe_nodepool_target(
 /// localhost SOCKS bridge. This is required on Windows, where userspace mode
 /// does not install a kernel route for ordinary gRPC sockets.
 async fn bring_up_vpn(plan: &VpnReconnectPlan, auth_key: Option<&str>) -> Result<Arc<VpnSession>> {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(overlay_embedded))]
     {
         let _ = (plan, auth_key);
-        bail!("embedded libtailscale is currently only packaged for Windows");
+        bail!("the embedded overlay client is not yet packaged for this platform");
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     {
         bring_up_vpn_windows(plan, auth_key).await
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 async fn bring_up_vpn_windows(
     plan: &VpnReconnectPlan,
     auth_key: Option<&str>,
@@ -3122,7 +3127,7 @@ pub async fn userspace_tcp_bridge(role: ClientRole, target: &str) -> Result<Stri
     let Some(session) = current_vpn_session(role).await else {
         return Ok(target.to_string());
     };
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     if let (Some(socks), Some(cred)) = (
         session.userspace_socks_addr.as_deref(),
         session.userspace_proxy_cred.as_deref(),
@@ -3152,7 +3157,7 @@ pub async fn userspace_tcp_bridge(role: ClientRole, target: &str) -> Result<Stri
             .clone();
         return Ok(bridge.addr().to_string());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(overlay_embedded))]
     let _ = session;
     Ok(target.to_string())
 }
@@ -3176,7 +3181,7 @@ fn endpoint_port_for_worker(role: ClientRole, configured_worker_addr: Option<&st
         .unwrap_or(50053)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 async fn start_libtailscale(
     state_dir: &Path,
     hostname: &str,
@@ -3199,7 +3204,7 @@ async fn start_libtailscale(
             bail!("libtailscale failed to allocate a session");
         }
         let fail = |message: &str| -> anyhow::Error {
-            let mut buf = vec![0i8; 2048];
+            let mut buf = vec![0 as std::ffi::c_char; 2048];
             let detail = if unsafe { tailscale_errmsg(handle, buf.as_mut_ptr(), buf.len()) } == 0 {
                 unsafe { CStr::from_ptr(buf.as_ptr()) }
                     .to_string_lossy()
@@ -3254,9 +3259,9 @@ async fn start_libtailscale(
             unsafe { tailscale_close(handle) };
             return Err(err);
         }
-        let mut addr = vec![0i8; 128];
-        let mut proxy = vec![0i8; 64];
-        let mut local_api = vec![0i8; 64];
+        let mut addr = vec![0 as std::ffi::c_char; 128];
+        let mut proxy = vec![0 as std::ffi::c_char; 64];
+        let mut local_api = vec![0 as std::ffi::c_char; 64];
         if unsafe {
             tailscale_loopback(
                 handle,
@@ -3280,7 +3285,7 @@ async fn start_libtailscale(
         let local_api_cred = unsafe { CStr::from_ptr(local_api.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        let mut ips = vec![0i8; 128];
+        let mut ips = vec![0 as std::ffi::c_char; 128];
         let overlay_ip = if unsafe { tailscale_getips(handle, ips.as_mut_ptr(), ips.len()) } == 0 {
             unsafe { CStr::from_ptr(ips.as_ptr()) }
                 .to_string_lossy()
@@ -3305,7 +3310,7 @@ async fn start_libtailscale(
     .context("embedded libtailscale worker stopped unexpectedly")?
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 async fn start_socks_bridge(
     socks_addr: &str,
     proxy_cred: &str,
@@ -3330,8 +3335,14 @@ async fn start_socks_bridge(
                     }
                     accepted = listener.accept() => accepted,
                 };
-                let Ok((client, _)) = accepted else {
-                    break;
+                let client = match accepted {
+                    Ok((client, _)) => client,
+                    // Out of file handles, for example. The bridge has to outlive that.
+                    Err(error) => {
+                        tracing::warn!(%error, "Tailscale SOCKS bridge could not accept a connection");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
                 };
                 let socks_addr = socks_addr.clone();
                 let proxy_cred = proxy_cred.clone();
@@ -3356,7 +3367,7 @@ async fn start_socks_bridge(
     Ok(bridge)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 fn socks5_target_parts(target: &str) -> Result<(String, u16)> {
     let target = normalize_nodepool_endpoint(target);
     let (host, port) = if let Some(rest) = target.strip_prefix('[') {
@@ -3376,14 +3387,17 @@ fn socks5_target_parts(target: &str) -> Result<(String, u16)> {
     Ok((host, port.parse()?))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 async fn proxy_socks5(
     mut client: TcpStream,
     socks_addr: &str,
     proxy_cred: &str,
     target: &str,
 ) -> Result<()> {
+    // Small gRPC messages must not wait for the acknowledgement of the one before (about 40 ms each way).
+    client.set_nodelay(true)?;
     let mut proxy = TcpStream::connect(socks_addr).await?;
+    proxy.set_nodelay(true)?;
     proxy.write_all(&[5, 1, 2]).await?;
     let mut greeting = [0u8; 2];
     proxy.read_exact(&mut greeting).await?;
@@ -3593,6 +3607,13 @@ fn vpn_state_dir(role: ClientRole) -> PathBuf {
     vpn_state_dir_with_root(role, root)
 }
 
+/// Where this machine's client state lives, for every role.
+pub fn client_state_root() -> PathBuf {
+    vpn_state_dir(ClientRole::Master)
+        .parent()
+        .map_or_else(|| PathBuf::from(".hivemind"), Path::to_path_buf)
+}
+
 fn vpn_state_dir_with_root(role: ClientRole, root: Option<PathBuf>) -> PathBuf {
     let base = root
         .or_else(dirs::data_dir)
@@ -3640,11 +3661,16 @@ fn persisted_device_id(role: ClientRole) -> Result<String> {
     Ok(generated)
 }
 
+/// The name this client enrolls with. Nodepool keeps it as `user:<account>:<name>`.
+pub fn client_name(role: ClientRole) -> Result<String> {
+    client_device_name(role)
+}
+
 fn client_device_name(role: ClientRole) -> Result<String> {
     Ok(client_name_for_device(role, &persisted_device_id(role)?))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(overlay_embedded)]
 fn reset_libtailscale_state_for_new_auth_key(role: ClientRole) -> Result<()> {
     let state_dir = vpn_state_dir(role);
     for path in [state_dir.join("tailscaled.state"), state_marker_path(role)] {
@@ -3669,7 +3695,7 @@ fn reset_libtailscale_state_for_new_auth_key(role: ClientRole) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(overlay_embedded))]
 fn reset_libtailscale_state_for_new_auth_key(_role: ClientRole) -> Result<()> {
     Ok(())
 }
@@ -4168,7 +4194,7 @@ mod wireguard {
 }
 
 /// Only accept online overlay peers whose Headscale identity matches Nodepool.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, overlay_embedded))]
 fn extract_nodepool_peer_ips(status: &serde_json::Value, hostnames: &[String]) -> Vec<String> {
     let mut ips = Vec::new();
     if let Some(peer_map) = status.get("Peer").and_then(|v| v.as_object()) {
@@ -4264,24 +4290,132 @@ mod tests {
             hostname: "worker-test".into(),
             nodepool_target: "100.64.0.1:50051".into(),
             worker_grpc_port: 50053,
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             userspace_socks_addr: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             userspace_proxy_cred: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             local_api_cred: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             active_bridge: StdMutex::new(None),
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             additional_bridges: StdMutex::new(HashMap::new()),
             wg_private_key: None,
             wg_peer_public_key: None,
             wg_endpoint: None,
             wg_allowed_ips: None,
             wg_tunnel: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(overlay_embedded)]
             libtailscale: None,
         }
+    }
+
+    /// Two embedded sessions join a real Headscale and exchange bytes over the overlay: the Worker session
+    /// forwards an overlay port to loopback and the Master session reaches it through its SOCKS bridge.
+    /// Run with HIVEMIND_TEST_HEADSCALE_URL, the reusable keys HIVEMIND_TEST_SERVE_KEY and
+    /// HIVEMIND_TEST_DIAL_KEY, and an empty HIVEMIND_VPN_STATE_ROOT. HIVEMIND_TEST_ALLOWED_PORT and
+    /// HIVEMIND_TEST_DENIED_PORT name a port the access policy permits and one it must refuse.
+    #[cfg(overlay_embedded)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a disposable Headscale"]
+    async fn embedded_overlay_carries_traffic_between_two_nodes() {
+        let login_server = std::env::var("HIVEMIND_TEST_HEADSCALE_URL").unwrap();
+        let serve_key = std::env::var("HIVEMIND_TEST_SERVE_KEY").unwrap();
+        let dial_key = std::env::var("HIVEMIND_TEST_DIAL_KEY").unwrap();
+        let port_of = |name: &str| std::env::var(name).ok().map(|p| p.parse::<u16>().unwrap());
+        let allowed = port_of("HIVEMIND_TEST_ALLOWED_PORT").unwrap_or(0);
+        let denied = port_of("HIVEMIND_TEST_DENIED_PORT");
+        std::env::var_os("HIVEMIND_VPN_STATE_ROOT").expect("an isolated state root");
+        let echo = tokio::net::TcpListener::bind(("127.0.0.1", allowed))
+            .await
+            .unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let plan = |role: ClientRole, key: &str| VpnReconnectPlan {
+            role,
+            auth_key: Some(key.to_string()),
+            login_server: login_server.clone(),
+            hostname: format!("hm-test-{}", role.as_str()),
+            configured_endpoint: "127.0.0.1:1".into(),
+            advertised_endpoint: None,
+            operator_endpoint: false,
+            worker_grpc_addr: Some(format!("0.0.0.0:{port}")),
+            startup_timeout: Duration::from_secs(60),
+            require_external_overlay: false,
+        };
+        let worker = bring_up_vpn(&plan(ClientRole::Worker, &serve_key), Some(&serve_key))
+            .await
+            .unwrap();
+        let master = bring_up_vpn(&plan(ClientRole::Master, &dial_key), Some(&dial_key))
+            .await
+            .unwrap();
+        let worker_ip = worker.overlay_ip.clone().expect("worker overlay address");
+        assert_ne!(Some(worker_ip.clone()), master.overlay_ip);
+
+        let bridge = start_socks_bridge(
+            master.userspace_socks_addr.as_deref().unwrap(),
+            master.userspace_proxy_cred.as_deref().unwrap(),
+            &format!("{worker_ip}:{port}"),
+        )
+        .await
+        .unwrap();
+        // Large enough to need flow control, so a stalled or truncating path is seen.
+        let sent: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let received = tokio::time::timeout(Duration::from_secs(60), async {
+            let stream = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+            let (mut read, mut write) = stream.into_split();
+            let data = sent.clone();
+            let writer = tokio::spawn(async move {
+                write.write_all(&data).await.unwrap();
+                write
+            });
+            let mut received = vec![0; sent.len()];
+            read.read_exact(&mut received).await.unwrap();
+            drop(writer.await.unwrap());
+            received
+        })
+        .await
+        .expect("overlay transfer timed out");
+        assert!(received == sent, "bytes changed on the way");
+        if let Some(denied) = denied {
+            // The port is served on the overlay, so only the access policy can keep it unreachable.
+            worker
+                .libtailscale
+                .as_ref()
+                .unwrap()
+                .listen_forward(denied, port)
+                .unwrap();
+            let refused = start_socks_bridge(
+                master.userspace_socks_addr.as_deref().unwrap(),
+                master.userspace_proxy_cred.as_deref().unwrap(),
+                &format!("{worker_ip}:{denied}"),
+            )
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut stream = tokio::net::TcpStream::connect(refused.addr()).await.ok()?;
+                stream.write_all(b"ping").await.ok()?;
+                let mut reply = [0; 4];
+                stream.read_exact(&mut reply).await.ok()?;
+                Some(reply)
+            })
+            .await;
+            assert!(
+                !matches!(reply, Ok(Some(_))),
+                "the access policy let a closed port through"
+            );
+            refused.close();
+        }
+        bridge.close();
+        worker.shutdown();
+        master.shutdown();
     }
 
     #[test]
@@ -4464,10 +4598,10 @@ mod tests {
             None => std::env::remove_var("HIVEMIND_DISABLE_WEBSITE_VPN"),
         }
         let error = result.unwrap_err().to_string();
-        let expected = if cfg!(target_os = "windows") {
+        let expected = if cfg!(overlay_embedded) {
             "rejects disabled Website API enrollment"
         } else {
-            "strict external overlay requires a native Windows client"
+            "strict external overlay requires a client with the embedded overlay"
         };
         assert!(error.contains(expected), "{error}");
     }
@@ -5104,7 +5238,7 @@ mod tests {
         clear_runtime_for_test(ClientRole::Worker);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn local_api_peer_discovery_requires_session_credential_and_online_nodepool() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5134,7 +5268,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn local_api_denial_does_not_expose_credential_or_response_body() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5162,16 +5296,16 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[derive(Clone)]
     struct ProbeGrpcService;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     impl tonic::server::NamedService for ProbeGrpcService {
         const NAME: &'static str = "hivemind.client_runtime.TransportProbe";
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
         for ProbeGrpcService
     {
@@ -5199,7 +5333,55 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
+    #[tokio::test]
+    async fn requests_share_one_check_of_the_way_to_nodepool() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio_stream::StreamExt as _;
+        let _runtime = runtime_lock().await;
+        let role = ClientRole::Master;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = HivemindConfig::for_test();
+        config.server.nodepool_grpc_endpoint = Some(listener.local_addr().unwrap().to_string());
+        config.server.website_http_addr = "http://127.0.0.1:1".into();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counted = checks.clone();
+        let incoming =
+            tokio_stream::wrappers::TcpListenerStream::new(listener).map(move |socket| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                socket
+            });
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ProbeGrpcService)
+                .serve_with_incoming(incoming),
+        );
+
+        let (a, b, c) = tokio::join!(
+            ensure_request_endpoint(&config, role, "token"),
+            ensure_request_endpoint(&config, role, "token"),
+            ensure_request_endpoint(&config, role, "other"),
+        );
+        assert!(a.unwrap().is_some() && b.unwrap().is_some() && c.unwrap().is_some());
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+        distrust_endpoint(role);
+        ensure_request_endpoint(&config, role, "token")
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 2, "a failure is checked");
+
+        clear_vpn_session(role).await;
+        ensure_request_endpoint(&config, role, "token")
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "so is another session");
+
+        server.abort();
+        clear_runtime_for_test(role);
+    }
+
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn socks_candidate_probe_promotes_only_verified_bridge() {
         let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5263,7 +5445,7 @@ mod tests {
         proxy.abort();
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn failed_candidate_bridge_is_not_active() {
         let mut session = test_vpn_session();
@@ -5278,7 +5460,7 @@ mod tests {
         assert_eq!(session.active_nodepool_target(), None);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn explicit_failed_target_does_not_probe_peers_or_wait_full_startup_window() {
         let mut session = test_vpn_session();
@@ -5298,7 +5480,7 @@ mod tests {
         assert_eq!(session.bridge_endpoint(), None);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn cancelled_candidate_probe_closes_unpublished_bridge() {
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5346,7 +5528,7 @@ mod tests {
         assert_eq!(server.await.unwrap(), 0);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn active_bridge_does_not_revert_to_initial_target() {
         let mut session = test_vpn_session();
@@ -5364,7 +5546,7 @@ mod tests {
         assert_eq!(session.bridge_endpoint(), None);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(overlay_embedded)]
     #[tokio::test]
     async fn closing_socks_bridge_releases_its_listener() {
         let bridge = start_socks_bridge("127.0.0.1:9", "test-credential", "100.64.0.1:50051")

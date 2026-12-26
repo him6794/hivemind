@@ -21,7 +21,7 @@ pub const V1_SEMANTICS_MANIFEST_JSON: &str = include_str!("../hcode-semantics.js
 /// SHA-256 of the canonical JSON bytes in [`V1_SEMANTICS_MANIFEST_JSON`],
 /// excluding the file's trailing newline.
 pub const V1_SEMANTICS_MANIFEST_SHA256: &str =
-    "4740939e9ad6dbd2dd0de54c090e63776d114f192bcfd852f0bcd49df7335b5e";
+    "0c31a33e7e7325593a3619f569f15d1b1e5f9cc2b6cd162376de697421ccff02";
 
 /// Versioned metering identity committed by the v1 semantics manifest.
 pub const V1_COST_MODEL_ID: &str = "hcode-execution-cpt-v1";
@@ -71,6 +71,7 @@ pub use gpu::{
     GpuBackendError, GpuOperation, GpuTensor,
 };
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
@@ -474,12 +475,29 @@ pub struct ExecutionReceipt {
     pub failure_message: Option<String>,
 }
 
+/// A tensor a program chose to keep with `save_tensor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTensor {
+    pub name: String,
+    /// Canonical safetensors bytes holding one tensor named `name`.
+    pub safetensors: Vec<u8>,
+    /// `sha256:` digest of `safetensors`.
+    pub sha256: String,
+}
+
+/// Most tensors one execution may save.
+pub const MAX_SAVED_TENSORS: usize = 4;
+/// Most bytes all saved tensors of one execution may hold together.
+pub const MAX_SAVED_TENSOR_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionResult {
     pub status: Status,
     pub value: Value,
     pub output: String,
     pub receipt: ExecutionReceipt,
+    /// Tensors saved with `save_tensor`, in the order they were saved.
+    pub saved: Vec<SavedTensor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2402,6 +2420,7 @@ const HCODE_BUILTIN_NAMES: &[&str] = &[
     "load_tensor",
     "load_tensor_slice",
     "tensor_info",
+    "save_tensor",
 ];
 
 struct Evaluator<'a> {
@@ -2417,6 +2436,8 @@ struct Evaluator<'a> {
     cancelled: Option<&'a AtomicBool>,
     gpu: Option<GpuPort>,
     artifacts: Option<&'a TensorArtifacts>,
+    saved: Vec<SavedTensor>,
+    saved_bytes: usize,
     surface: Surface,
     checked_integer_arithmetic: bool,
 }
@@ -2436,6 +2457,8 @@ impl<'a> Evaluator<'a> {
             cancelled: None,
             gpu: None,
             artifacts: None,
+            saved: Vec::new(),
+            saved_bytes: 0,
             surface,
             checked_integer_arithmetic,
         }
@@ -2507,6 +2530,7 @@ impl<'a> Evaluator<'a> {
                 value,
                 output: self.output,
                 receipt: self.receipt,
+                saved: self.saved,
             }),
             Err(error) => Err(error.with_partial_receipt(self.receipt)),
         }
@@ -3388,6 +3412,9 @@ impl<'a> Evaluator<'a> {
             {
                 self.eval_artifact_builtin(name, args).map(Some)
             }
+            "save_tensor" if self.surface.hcode_extensions() => {
+                self.eval_save_tensor(args).map(Some)
+            }
             "tensor" | "zeros" | "shape" | "reshape" | "transpose" | "tolist" | "cast"
             | "concat" | "sum" | "dot" | "matmul" | "relu" | "gelu" | "softmax"
             | "freivalds_check"
@@ -3821,6 +3848,72 @@ impl<'a> Evaluator<'a> {
             Value::Tensor(input.decode(offset, shape)?)
         };
         self.materialize_owned_value(result)
+    }
+
+    /// `save_tensor(name, tensor)` keeps a tensor as an output artifact and
+    /// returns its encoded size in bytes. Names are lowercase letters, digits,
+    /// `_` and `-`, at most 64 bytes, and each name may be saved once.
+    fn eval_save_tensor(&mut self, args: &[Expr]) -> Result<Value, RuntimeError> {
+        let [name_arg, tensor_arg] = args else {
+            return Err(RuntimeError::new(
+                "arity_error",
+                "save_tensor expects 2 arguments",
+            ));
+        };
+        let (Value::String(name), Value::Tensor(tensor)) =
+            (self.eval_expr(name_arg)?, self.eval_expr(tensor_arg)?)
+        else {
+            return Err(RuntimeError::new(
+                "type_error",
+                "save_tensor expects a name string and a tensor",
+            ));
+        };
+        let valid_name = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid_name || self.saved.iter().any(|saved| saved.name == name) {
+            return Err(RuntimeError::new(
+                "artifact_error",
+                "saved tensor names must be unique, at most 64 bytes of a-z, 0-9, _ or -",
+            ));
+        }
+        if self.saved.len() >= MAX_SAVED_TENSORS {
+            return Err(RuntimeError::new(
+                "artifact_error",
+                format!("at most {MAX_SAVED_TENSORS} tensors may be saved"),
+            ));
+        }
+        // Bound the work and memory before encoding.
+        let elements = tensor.element_count();
+        if elements
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(self.saved_bytes))
+            .is_none_or(|total| total > MAX_SAVED_TENSOR_BYTES)
+        {
+            return Err(RuntimeError::new(
+                "artifact_error",
+                format!("saved tensors may hold at most {MAX_SAVED_TENSOR_BYTES} bytes"),
+            ));
+        }
+        self.charge(u64::try_from(elements).unwrap_or(u64::MAX).max(1))?;
+        let safetensors = tensor.to_safetensors(&name)?;
+        self.saved_bytes += safetensors.len();
+        if self.saved_bytes > MAX_SAVED_TENSOR_BYTES {
+            return Err(RuntimeError::new(
+                "artifact_error",
+                format!("saved tensors may hold at most {MAX_SAVED_TENSOR_BYTES} bytes"),
+            ));
+        }
+        let size = i64::try_from(safetensors.len()).unwrap_or(i64::MAX);
+        let sha256 = format!("sha256:{:x}", Sha256::digest(&safetensors));
+        self.saved.push(SavedTensor {
+            name,
+            safetensors,
+            sha256,
+        });
+        Ok(Value::Int(size))
     }
 
     fn eval_int_arg(&mut self, expr: &Expr, name: &str) -> Result<i64, RuntimeError> {
@@ -5787,5 +5880,100 @@ mod tests {
                 .unwrap_err()
                 .starts_with("nesting_limit_exceeded")
         );
+    }
+
+    use super::{ExecutionResult, RuntimeError};
+    use crate::artifacts::TensorArtifacts;
+    use sha2::{Digest as _, Sha256 as TestSha256};
+
+    fn run_saving(source: &str) -> Result<ExecutionResult, RuntimeError> {
+        ManagedExecutor.execute_json_input(
+            source,
+            ExecutionLimits::for_managed_function_budget(u64::MAX),
+            "null",
+        )
+    }
+
+    #[test]
+    fn save_tensor_keeps_a_canonical_safetensors_file_with_a_stable_digest() {
+        let source =
+            r#"let t = tensor([[1.5, 2.0], [3.0, 4.0]]); let n = save_tensor("out", t); return n;"#;
+        let first = run_saving(source).unwrap();
+        let second = run_saving(source).unwrap();
+        assert_eq!(
+            first.saved, second.saved,
+            "equal programs must save equal bytes"
+        );
+        let saved = &first.saved[0];
+        assert_eq!(saved.name, "out");
+        assert_eq!(
+            first.value,
+            Value::Int(i64::try_from(saved.safetensors.len()).unwrap())
+        );
+        assert_eq!(
+            saved.sha256,
+            format!("sha256:{:x}", TestSha256::digest(&saved.safetensors))
+        );
+        let header_len = usize::try_from(u64::from_le_bytes(
+            saved.safetensors[..8].try_into().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(header_len % 8, 0);
+        let header = std::str::from_utf8(&saved.safetensors[8..8 + header_len]).unwrap();
+        assert_eq!(
+            header.trim_end(),
+            r#"{"out":{"dtype":"F64","shape":[2,2],"data_offsets":[0,32]}}"#
+        );
+        let data = &saved.safetensors[8 + header_len..];
+        let values: Vec<f64> = data
+            .chunks(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, vec![1.5, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_saved_tensor_is_readable_by_load_tensor() {
+        let saved = run_saving(r#"save_tensor("w", tensor([1, 2, 3])); return 0;"#)
+            .unwrap()
+            .saved;
+        let mut artifacts = TensorArtifacts::default();
+        let digest = saved[0].sha256.clone();
+        artifacts
+            .insert("prev".to_string(), saved[0].safetensors.clone(), &digest)
+            .unwrap();
+        let result = ManagedExecutor
+            .execute_json_input_with_artifacts(
+                r#"return tolist(load_tensor("prev", "w"));"#,
+                ExecutionLimits::for_managed_function_budget(u64::MAX),
+                "null",
+                &artifacts,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            render_output_bounded(&result.value, 1024).unwrap(),
+            "[1,2,3]"
+        );
+    }
+
+    #[test]
+    fn save_tensor_refuses_bad_names_duplicates_nan_and_too_much() {
+        for source in [
+            r#"save_tensor("Bad Name", tensor([1])); return 0;"#,
+            r#"save_tensor("", tensor([1])); return 0;"#,
+            r#"save_tensor("a", tensor([1])); save_tensor("a", tensor([2])); return 0;"#,
+            r#"save_tensor("a", 5); return 0;"#,
+            r#"save_tensor("a", tensor([1.0]) / tensor([0.0])); return 0;"#,
+            r#"save_tensor("a", tensor([1])); save_tensor("b", tensor([1])); save_tensor("c", tensor([1])); save_tensor("d", tensor([1])); save_tensor("e", tensor([1])); return 0;"#,
+            r#"save_tensor("big", zeros([1100000], "f64")); return 0;"#,
+        ] {
+            assert!(run_saving(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_saves_nothing_has_no_saved_tensors() {
+        assert!(run_saving("return 1;").unwrap().saved.is_empty());
     }
 }

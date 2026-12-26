@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 build = "build.rs"
 
+[features]
+# Builds the overlay client into a Linux or macOS binary; needs scripts/fetch_libtailscale_unix.sh. Windows always has it.
+embedded-overlay = []
+
 [dependencies]
 anyhow.workspace = true
 ed25519-dalek.workspace = true
@@ -22,6 +26,7 @@ tracing.workspace = true
 boringtun.workspace = true
 rand.workspace = true
 hex.workspace = true
+base64 = "0.22"
 dirs = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]

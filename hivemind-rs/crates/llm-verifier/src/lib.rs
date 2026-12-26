@@ -1,7 +1,4 @@
-//! Quality verification, node reputation, signed swarm upload receipts, and
-//! anti-sybil economics for Hivemind.
+//! Quality verification and node reputation for Hivemind.
 
-pub mod economics;
-pub mod receipts;
+pub mod answer_check;
 pub mod reputation;
-pub mod teacher_forcing;

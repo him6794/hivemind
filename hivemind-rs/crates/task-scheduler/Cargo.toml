@@ -16,6 +16,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+hivemind-output-storage = { path = "../output-storage" }
 hex.workspace = true
 rand.workspace = true
 sqlx.workspace = true
@@ -27,7 +28,7 @@ hivemind-config = { path = "../config" }
 hivemind-auth = { path = "../auth" }
 hivemind-managed-consensus = { path = "../managed-consensus" }
 general-compute-runtime = { path = "../../../executor-rs/crates/general-compute-runtime" }
-
+hivemind-wasm-runtime = { path = "../wasm-runtime" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

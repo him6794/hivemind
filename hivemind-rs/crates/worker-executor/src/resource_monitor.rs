@@ -269,7 +269,7 @@ pub fn to_resource_observation(
 fn detect_gpus() -> (Vec<GpuInfo>, bool, bool, bool, bool) {
     let output = run_bounded(
         Command::new("nvidia-smi").args([
-            "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu",
+            "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu",
             "--format=csv,noheader,nounits",
         ]),
         Duration::from_secs(5),
@@ -336,6 +336,7 @@ fn parse_nvidia_smi_output(stdout: &str) -> (Vec<GpuInfo>, bool, bool, bool, boo
             vram_used_mb: vram_used.unwrap_or(0),
             vram_available_mb: vram_available.unwrap_or(0),
             gpu_utilization_percent: gpu_utilization.unwrap_or(0.0),
+            temperature_c: parts.get(6).and_then(|value| value.parse::<f32>().ok()),
         });
     }
 
@@ -381,6 +382,7 @@ fn detect_gpus_windows() -> (Vec<GpuInfo>, bool, bool, bool, bool) {
                             vram_used_mb: 0,
                             vram_available_mb: vram_total / (1024 * 1024),
                             gpu_utilization_percent: 0.0,
+                            temperature_c: None,
                         })
                     } else {
                         None
@@ -397,6 +399,236 @@ fn detect_gpus_windows() -> (Vec<GpuInfo>, bool, bool, bool, bool) {
             (Vec::new(), false, false, false, false)
         }
     }
+}
+
+/// Detect (CPU, battery) temperatures in Celsius, when the platform reports them.
+/// Used by the thermal protection rules in `resource_policy`.
+#[cfg(windows)]
+pub fn detect_temperatures() -> (Option<f32>, Option<f32>) {
+    let script = r#"
+$cpu = Get-CimInstance Win32_TemperatureSensor | Select-Object -First 1 -ExpandProperty CurrentTemperature
+$bat = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1 -ExpandProperty Temperature
+"$cpu`n$bat"
+"#;
+    let output = run_bounded(
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .stdin(Stdio::null()),
+        Duration::from_secs(5),
+    );
+    match output {
+        Some(out) if out.status.success() => {
+            parse_temperature_csv(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => (None, None),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_temperatures() -> (Option<f32>, Option<f32>) {
+    (None, None)
+}
+
+/// Splits the `cpu` and `battery` readings out of the two-line probe output.
+#[cfg(windows)]
+fn parse_temperature_csv(stdout: &str) -> (Option<f32>, Option<f32>) {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    (
+        lines.next().and_then(|v| v.parse::<f32>().ok()),
+        lines.next().and_then(|v| v.parse::<f32>().ok()),
+    )
+}
+
+/// A rectangle in screen coordinates, as Win32 reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+pub(crate) struct ScreenRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// Whether a window covers the whole primary screen. Borderless fullscreen windows can
+/// overhang the edges; a maximized window that stops at the taskbar does not count.
+#[cfg(any(windows, test))]
+pub(crate) fn window_covers_screen(window: ScreenRect, screen: ScreenRect) -> bool {
+    window.left <= screen.left
+        && window.top <= screen.top
+        && window.right >= screen.right
+        && window.bottom >= screen.bottom
+}
+
+/// Desktop shell windows cover the screen but are not an application in the foreground.
+#[cfg(any(windows, test))]
+const SHELL_WINDOW_CLASSES: [&str; 2] = ["Progman", "WorkerW"];
+
+#[cfg(any(windows, test))]
+fn parse_rect(text: &str) -> Option<ScreenRect> {
+    let values = text
+        .split_whitespace()
+        .map(str::parse::<i32>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    match values[..] {
+        [left, top, right, bottom] => Some(ScreenRect {
+            left,
+            top,
+            right,
+            bottom,
+        }),
+        _ => None,
+    }
+}
+
+/// Reads the foreground probe's line, `class|window L T R B|screen L T R B`, and decides
+/// whether an application window covers the primary screen. Anything else holds nothing.
+#[cfg(any(windows, test))]
+pub(crate) fn fullscreen_from_probe(stdout: &str) -> bool {
+    let Some(line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    let fields: Vec<&str> = line.split('|').collect();
+    match fields[..] {
+        [class, window, screen] if !class.is_empty() && !SHELL_WINDOW_CLASSES.contains(&class) => {
+            match (parse_rect(window), parse_rect(screen)) {
+                (Some(window), Some(screen)) => window_covers_screen(window, screen),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The standard base64 of the UTF-16LE bytes of `script`: the form that
+/// `powershell -EncodedCommand` takes. Quoting a script on the command line is fragile.
+#[cfg(any(windows, test))]
+pub(crate) fn utf16le_base64(script: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(ALPHABET[((n >> 18) & 63) as usize]));
+        out.push(char::from(ALPHABET[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Holds one probe result for a short time, so frequent admission checks do not start a
+/// PowerShell process each time.
+pub(crate) struct TtlCache<T> {
+    ttl: Duration,
+    value: Option<(Instant, T)>,
+}
+
+impl<T: Clone> TtlCache<T> {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self { ttl, value: None }
+    }
+
+    pub(crate) fn get_or_refresh(&mut self, now: Instant, refresh: impl FnOnce() -> T) -> T {
+        if let Some((taken, value)) = &self.value {
+            if now.saturating_duration_since(*taken) < self.ttl {
+                return value.clone();
+            }
+        }
+        let value = refresh();
+        self.value = Some((now, value.clone()));
+        value
+    }
+}
+
+/// The readings the protection rules take from probes that start a process.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProbeSnapshot {
+    pub(crate) fullscreen: bool,
+    pub(crate) cpu_temp_c: Option<f32>,
+    pub(crate) battery_temp_c: Option<f32>,
+}
+
+/// Runs the process-based probes once.
+pub(crate) fn probe_snapshot() -> ProbeSnapshot {
+    let (cpu_temp_c, battery_temp_c) = detect_temperatures();
+    ProbeSnapshot {
+        fullscreen: detect_fullscreen(),
+        cpu_temp_c,
+        battery_temp_c,
+    }
+}
+
+/// Whether an application window covers the whole primary screen right now. The script
+/// only reports the window's class and rectangle and the primary screen's bounds; the
+/// decision is made in Rust (`fullscreen_from_probe`).
+#[cfg(windows)]
+pub fn detect_fullscreen() -> bool {
+    foreground_probe_output().is_some_and(|output| fullscreen_from_probe(&output))
+}
+
+/// The probe's one line, or `None` when the script could not start or passed its deadline.
+#[cfg(windows)]
+fn foreground_probe_output() -> Option<String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public struct NativeRect { public int Left; public int Top; public int Right; public int Bottom; }
+public static class ForegroundProbe {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out NativeRect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+}
+"@
+$hwnd = [ForegroundProbe]::GetForegroundWindow()
+if ($hwnd -eq [IntPtr]::Zero) { exit 0 }
+$rect = New-Object NativeRect
+if (-not [ForegroundProbe]::GetWindowRect($hwnd, [ref]$rect)) { exit 0 }
+$name = New-Object System.Text.StringBuilder 256
+[void][ForegroundProbe]::GetClassName($hwnd, $name, 256)
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+Write-Output ($name.ToString() + '|' + $rect.Left + ' ' + $rect.Top + ' ' + $rect.Right + ' ' + $rect.Bottom + '|' + $b.Left + ' ' + $b.Top + ' ' + ($b.Left + $b.Width) + ' ' + ($b.Top + $b.Height))
+"#;
+    let output = run_bounded(
+        Command::new("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &utf16le_base64(script),
+        ]),
+        Duration::from_secs(8),
+    );
+    match output {
+        Some(out) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_fullscreen() -> bool {
+    false
 }
 
 /// Detect storage space using sysinfo
@@ -473,6 +705,20 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn temperature_csv_parses_cpu_and_battery_readings() {
+        assert_eq!(parse_temperature_csv("42.5\n"), (Some(42.5), None));
+        assert_eq!(
+            parse_temperature_csv("42.5\n36\n"),
+            (Some(42.5), Some(36.0))
+        );
+        assert_eq!(parse_temperature_csv("\n"), (None, None));
+        assert_eq!(parse_temperature_csv(""), (None, None));
+        assert_eq!(parse_temperature_csv("junk\n\n"), (None, None));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn nvidia_smi_keeps_unavailable_measurements_unknown() {
         let (gpus, inventory, vram_total, utilization, vram_available) = parse_nvidia_smi_output(
@@ -515,5 +761,107 @@ mod tests {
         assert!(total > 0, "Storage total must be positive, got {}", total);
         assert!(available >= 0, "Storage available must be non-negative");
         assert!(available <= total, "Available cannot exceed total");
+    }
+
+    #[test]
+    fn a_window_holds_the_screen_only_when_it_covers_the_whole_primary_screen() {
+        let screen = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let covering = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Borderless fullscreen windows can overhang the screen edges.
+        let overhanging = ScreenRect {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1088,
+        };
+        // A maximized window stops at the taskbar and is not a fullscreen app.
+        let maximized = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let small = ScreenRect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert!(window_covers_screen(covering, screen));
+        assert!(window_covers_screen(overhanging, screen));
+        assert!(!window_covers_screen(maximized, screen));
+        assert!(!window_covers_screen(small, screen));
+    }
+
+    #[test]
+    fn foreground_probe_output_is_read_as_a_window_covering_the_screen() {
+        assert!(fullscreen_from_probe(
+            "GameWindowClass|0 0 1920 1080|0 0 1920 1080\n"
+        ));
+        // The desktop and its wallpaper window cover the screen but are not an app.
+        assert!(!fullscreen_from_probe(
+            "Progman|0 0 1920 1080|0 0 1920 1080\n"
+        ));
+        assert!(!fullscreen_from_probe(
+            "WorkerW|0 0 1920 1080|0 0 1920 1080\n"
+        ));
+        assert!(!fullscreen_from_probe(
+            "Notepad|100 100 900 700|0 0 1920 1080\n"
+        ));
+        // No foreground window, or output that is not the probe's format, holds nothing.
+        assert!(!fullscreen_from_probe(""));
+        assert!(!fullscreen_from_probe("garbage"));
+        assert!(!fullscreen_from_probe("App|0 0 1920|0 0 1920 1080"));
+    }
+
+    #[test]
+    fn probe_scripts_are_encoded_as_utf16le_base64_for_powershell() {
+        assert_eq!(utf16le_base64(""), "");
+        assert_eq!(utf16le_base64("A"), "QQA=");
+        assert_eq!(utf16le_base64("AB"), "QQBCAA==");
+    }
+
+    #[test]
+    fn a_probe_result_is_reused_within_its_ttl_and_refreshed_after_it() {
+        let start = Instant::now();
+        let mut cache = TtlCache::new(Duration::from_secs(10));
+        let mut calls = 0;
+        let first = cache.get_or_refresh(start, || {
+            calls += 1;
+            calls
+        });
+        let second = cache.get_or_refresh(start + Duration::from_secs(9), || {
+            calls += 1;
+            calls
+        });
+        assert_eq!((first, second, calls), (1, 1, 1));
+        let third = cache.get_or_refresh(start + Duration::from_secs(10), || {
+            calls += 1;
+            calls
+        });
+        assert_eq!((third, calls), (2, 2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts PowerShell on this host; run with --ignored to check the probe script"]
+    fn the_foreground_probe_script_runs_and_reports_on_this_host() {
+        let output = foreground_probe_output().expect("the probe script starts and finishes");
+        // Empty when there is no foreground window; otherwise `class|window|screen`.
+        let line = output.trim();
+        assert!(
+            line.is_empty() || line.matches('|').count() == 2,
+            "unexpected probe output shape: {line:?}"
+        );
     }
 }

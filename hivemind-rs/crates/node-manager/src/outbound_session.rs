@@ -300,7 +300,7 @@ impl GrpcWorkerSessionService {
             .auth
             .validate_session(&hello.token)
             .await
-            .map_err(|_| Status::unauthenticated("Invalid Worker session token"))?;
+            .map_err(crate::public_errors::session_status)?;
         if claims.sub != hello.owner {
             return Err(Status::permission_denied(
                 "Worker session owner does not match token",

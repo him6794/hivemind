@@ -28,9 +28,7 @@ use crate::{
 };
 use general_compute_runtime::artifact::CasChunkStore;
 use general_compute_runtime::managed_gpu::{ManagedGpuRequest, MANAGED_GPU_RUNTIME_VERSION};
-use general_compute_runtime::{
-    GeneralComputeRequest, MANAGED_DSL_V1_RUNTIME_VERSION, MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256,
-};
+use general_compute_runtime::GeneralComputeRequest;
 use hivemind_config::HivemindConfig;
 use hivemind_managed_consensus::digest_hex;
 use hivemind_models::{Task, TaskStatus};
@@ -53,6 +51,12 @@ pub trait TransferLeaseAuthority: Send + Sync {
         Err(TransferLeaseAuthorityError::Denied(
             "hcode artifact source is unavailable".into(),
         ))
+    }
+
+    /// Peer-download access for p2p tasks. `None` means this authority cannot serve
+    /// them, and such a task is refused rather than read from Nodepool.
+    fn p2p_access(&self) -> Option<crate::P2pAccess> {
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -102,6 +106,17 @@ impl NodepoolTransferLeaseAuthority {
 
 #[tonic::async_trait]
 impl TransferLeaseAuthority for NodepoolTransferLeaseAuthority {
+    fn p2p_access(&self) -> Option<crate::P2pAccess> {
+        Some(crate::P2pAccess {
+            control: Arc::new(crate::hcode_p2p::NodepoolP2pControl::new_shared(
+                self.endpoint.clone(),
+                self.require_external_overlay,
+            )),
+            peers: Arc::new(crate::hcode_p2p::OverlayPeerReader::for_worker()),
+            cache: crate::hcode_cache::shared_cache_from_env(),
+        })
+    }
+
     async fn download_hcode_chunk(
         &self,
         token: &str,
@@ -1159,6 +1174,25 @@ fn validate_execute_task_contract(request: &ExecuteTaskRequest) -> Result<(), &'
             }
             Ok(())
         }
+        hivemind_wasm_runtime::RUNTIME => {
+            if request.task_source.len() > hivemind_wasm_runtime::MAX_SOURCE_BYTES
+                || request.torrent.trim().is_empty()
+                || request.torrent.len() > hivemind_proto::MANAGED_JSON_INPUT_MAX_BYTES
+                || request.managed_budget_units <= 0
+            {
+                return Err(
+                    "wasm-wasi-v1 needs a program, a JSON input and a budget within the limits",
+                );
+            }
+            if !request.general_compute_manifest_json.is_empty()
+                || !request.managed_gpu_manifest_json.is_empty()
+                || !request.managed_dsl_backend_id.is_empty()
+                || !request.managed_dsl_semantics_manifest_sha256.is_empty()
+            {
+                return Err("wasm-wasi-v1 must not carry another runtime manifest");
+            }
+            Ok(())
+        }
         "production_sandboxed_dsl" => {
             if request.task_source.trim().is_empty() {
                 return Err("production_sandboxed_dsl requires non-empty task_source");
@@ -1298,6 +1332,7 @@ impl WorkerNodeService for GrpcWorkerNodeService {
                 &admitted,
                 crate::runtime_admission::RuntimeRoute::ManagedFunctionV1
                     | crate::runtime_admission::RuntimeRoute::ProductionSandboxedDsl
+                    | crate::runtime_admission::RuntimeRoute::Wasm
             )
         {
             return Err(Status::failed_precondition(
@@ -1436,9 +1471,17 @@ impl WorkerNodeService for GrpcWorkerNodeService {
                 .ok_or_else(|| {
                     Status::failed_precondition("Nodepool artifact authority is unavailable")
                 })?;
+            let p2p = if req.p2p_artifacts {
+                Some(authority.p2p_access().ok_or_else(|| {
+                    Status::failed_precondition("peer artifact sources are unavailable")
+                })?)
+            } else {
+                None
+            };
             Some(crate::HcodeArtifactAccess {
                 token: req.token.clone(),
                 authority,
+                p2p,
             })
         } else {
             None
@@ -1594,7 +1637,19 @@ impl WorkerNodeService for GrpcWorkerNodeService {
             )
             .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
+                if !result.saved_outputs.is_empty() {
+                    crate::output_agent::note_saved_output();
+                }
+                if !consensus_request.output_recipient_key.is_empty()
+                    && !result.saved_outputs.is_empty()
+                {
+                    result.saved_outputs = seal_saved_outputs(
+                        &consensus_request,
+                        &task.task_id,
+                        &result.saved_outputs,
+                    )?;
+                }
                 let mut response = execute_response_from_result_for_runtime(
                     result,
                     is_managed_gpu,
@@ -2039,6 +2094,30 @@ fn execution_observation_from_metrics(
 }
 
 #[allow(clippy::result_large_err)]
+/// Replaces plaintext output claims with sealed ones. A Worker that cannot seal
+/// fails the call rather than report bytes the owner asked to have protected.
+fn seal_saved_outputs(
+    request: &ExecuteTaskRequest,
+    task_id: &str,
+    claims: &[hivemind_proto::OutputArtifactClaim],
+) -> Result<Vec<hivemind_proto::OutputArtifactClaim>, Status> {
+    let unavailable = || Status::internal("this Worker cannot seal outputs");
+    let shards = crate::output_agent::ShardStore::from_env().ok_or_else(unavailable)?;
+    let plain = crate::hcode_cache::shared_output_store_from_env().ok_or_else(unavailable)?;
+    crate::output_agent::seal_claims(
+        claims,
+        &request.output_recipient_key,
+        &request.output_salt,
+        task_id,
+        &shards,
+        |claim| plain.get(&claim.sha256, claim.size_bytes),
+    )
+    .map_err(|error| {
+        tracing::warn!(%error, "output sealing failed");
+        unavailable()
+    })
+}
+
 fn execute_response_from_result_for_runtime(
     result: TaskResult,
     managed_gpu: bool,
@@ -2056,6 +2135,7 @@ fn execute_response_from_result_for_runtime(
         managed_receipt_json,
         general_compute_result_json,
         managed_gpu_result_json,
+        saved_outputs,
         ..
     } = result;
     let has_typed_general_compute_result = general_compute_result_json.is_some();
@@ -2076,6 +2156,7 @@ fn execute_response_from_result_for_runtime(
         managed_receipt_json: managed_receipt_json.unwrap_or_default(),
         general_compute_result_json: general_compute_result_json.unwrap_or_default(),
         managed_gpu_result_json: managed_gpu_result_json.unwrap_or_default(),
+        output_artifacts: saved_outputs,
         managed_consensus_result: None,
         managed_consensus_result_digest: String::new(),
         replica_id: String::new(),
@@ -2200,8 +2281,8 @@ fn validate_managed_consensus_result_config_limit(
 }
 
 fn managed_consensus_backend_id(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_RUNTIME_VERSION.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.0.to_owned();
     }
     task.managed_dsl_backend_id
         .as_deref()
@@ -2219,8 +2300,8 @@ fn managed_consensus_backend_id(task: &Task) -> String {
 }
 
 fn managed_consensus_semantics_digest(task: &Task) -> String {
-    if task.runtime.as_deref().map(str::trim) == Some(MANAGED_DSL_V1_RUNTIME_VERSION) {
-        return MANAGED_DSL_V1_SEMANTICS_MANIFEST_SHA256.to_owned();
+    if let Some(identity) = hivemind_models::usage_settled_identity(task.runtime.as_deref()) {
+        return identity.1.to_owned();
     }
     task.managed_dsl_semantics_manifest_sha256
         .as_deref()
@@ -2313,6 +2394,7 @@ fn attach_managed_consensus_result(
                 .as_bytes(),
         ),
         result_digest: digest_hex(&output),
+        output_artifacts: response.output_artifacts.clone(),
     };
     response.managed_consensus_result_digest =
         hivemind_proto::managed_consensus_result_digest(&result);
@@ -2332,6 +2414,7 @@ fn failed_execute_response(message: &str, identity: &ExecuteTaskIdentity) -> Exe
         managed_receipt_json: String::new(),
         general_compute_result_json: Vec::new(),
         managed_gpu_result_json: Vec::new(),
+        output_artifacts: Vec::new(),
         managed_consensus_result: None,
         managed_consensus_result_digest: String::new(),
         replica_id: String::new(),
@@ -2558,6 +2641,55 @@ mod tests {
     }
 
     #[test]
+    fn output_claims_are_part_of_the_consensus_digest() {
+        let attach = |claims: Vec<hivemind_proto::OutputArtifactClaim>| {
+            let mut request = execute_request("hcode", "return 1;".into(), "{}".into(), 10);
+            request.consensus_round_id = "round".into();
+            request.replica_id = "replica".into();
+            request.consensus_protocol_version = 1;
+            let mut response = ExecuteTaskResponse {
+                success: true,
+                status_message: "0".into(),
+                output_artifacts: claims,
+                ..ExecuteTaskResponse::default()
+            };
+            attach_managed_consensus_result(
+                &mut response,
+                &request,
+                &managed_consensus_task("hcode"),
+            )
+            .unwrap();
+            response
+        };
+        let claim = |sha: &str| hivemind_proto::OutputArtifactClaim {
+            shard_sha256: Vec::new(),
+            name: "w".into(),
+            sha256: format!("sha256:{sha:0>64}"),
+            size_bytes: 40,
+        };
+        let a = attach(vec![claim("a")]);
+        let same = attach(vec![claim("a")]);
+        let other = attach(vec![claim("b")]);
+        let none = attach(vec![]);
+        assert_eq!(
+            a.managed_consensus_result_digest,
+            same.managed_consensus_result_digest
+        );
+        assert_ne!(
+            a.managed_consensus_result_digest,
+            other.managed_consensus_result_digest
+        );
+        assert_ne!(
+            a.managed_consensus_result_digest,
+            none.managed_consensus_result_digest
+        );
+        assert_eq!(
+            a.managed_consensus_result.unwrap().output_artifacts,
+            vec![claim("a")]
+        );
+    }
+
+    #[test]
     fn managed_consensus_attachment_preserves_failed_partial_usage_and_code() {
         let mut request = execute_request("hcode", "return 1 + 2;".into(), "{}".into(), 10);
         request.execution_id = "execution-partial".into();
@@ -2662,6 +2794,8 @@ mod tests {
         budget: i64,
     ) -> ExecuteTaskRequest {
         ExecuteTaskRequest {
+            output_recipient_key: Vec::new(),
+            output_salt: Vec::new(),
             task_id: "managed-contract-test".into(),
             torrent: input,
             resource_limits: None,
@@ -2680,6 +2814,7 @@ mod tests {
             consensus_round_id: String::new(),
             replica_id: String::new(),
             consensus_protocol_version: 0,
+            p2p_artifacts: false,
         }
     }
 
@@ -3815,6 +3950,7 @@ mod tests {
                 let result_json = executor_result.clone();
                 async move {
                     Ok(TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id,
                         success: true,
                         output: None,
@@ -3885,6 +4021,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "unauthorized-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -3903,6 +4041,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -3936,6 +4075,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "user-token-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -3954,6 +4095,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -3967,6 +4109,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "requested-task".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -3985,6 +4129,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -3998,6 +4143,8 @@ mod tests {
 
         let response = service
             .execute_task(Request::new(ExecuteTaskRequest {
+                output_recipient_key: Vec::new(),
+                output_salt: Vec::new(),
                 task_id: "../escape".into(),
                 torrent: String::new(),
                 resource_limits: None,
@@ -4016,6 +4163,7 @@ mod tests {
                 consensus_round_id: String::new(),
                 replica_id: String::new(),
                 consensus_protocol_version: 0,
+                p2p_artifacts: false,
             }))
             .await;
 
@@ -4525,6 +4673,8 @@ mod tests {
         let execute = tokio::spawn(async move {
             execute_service
                 .execute_task(Request::new(ExecuteTaskRequest {
+                    output_recipient_key: Vec::new(),
+                    output_salt: Vec::new(),
                     task_id: execute_task_id.clone(),
                     torrent: "null".into(),
                     resource_limits: Some(ResourceSpec {
@@ -4554,6 +4704,7 @@ mod tests {
                     consensus_round_id: consensus_round_id.into(),
                     replica_id: replica_id.into(),
                     consensus_protocol_version: 1,
+                    p2p_artifacts: false,
                 }))
                 .await
                 .unwrap()
@@ -5025,6 +5176,7 @@ mod tests {
 
     fn successful_task_result() -> TaskResult {
         TaskResult {
+            saved_outputs: Vec::new(),
             task_id: "worker-result".into(),
             success: true,
             output: Some("42".into()),
@@ -5087,6 +5239,7 @@ mod tests {
                         }
                     }
                     Ok(crate::TaskResult {
+                        saved_outputs: Vec::new(),
                         task_id: task.task_id.clone(),
                         success: false,
                         output: None,
