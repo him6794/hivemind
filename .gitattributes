@@ -1,1 +1,3 @@
+# Text is stored with LF, so a CRLF checkout does not show up as a change.
+* text=auto
 *.sh text eol=lf
