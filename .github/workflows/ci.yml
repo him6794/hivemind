@@ -250,7 +250,8 @@ jobs:
   sdk:
     # The oldest versions the two SDK READMEs promise.
     name: Python and JavaScript SDKs
-    runs-on: ubuntu-latest
+    # Newer images no longer offer Python 3.9.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout
