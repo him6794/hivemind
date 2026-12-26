@@ -114,6 +114,7 @@ async function installMockApi(page, { startupFailure = false } = {}) {
     quotes: [],
     dryRunAnswer: dryRunQuote,
     logsRead: [],
+    outputs: [{ name: 'model.bin', size_bytes: 2048 }],
     unhandledRequests: [],
     tasks: [createTask(existingTaskId)],
   };
@@ -240,6 +241,12 @@ async function installMockApi(page, { startupFailure = false } = {}) {
       const taskId = decodeURIComponent(logMatch[1]);
       fixture.logsRead.push(taskId);
       await fulfillJson({ success: true, log: fixture.log });
+      return;
+    }
+
+    const outputsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/outputs$/);
+    if (method === 'GET' && outputsMatch) {
+      await fulfillJson({ success: true, outputs: fixture.outputs });
       return;
     }
 
@@ -511,6 +518,9 @@ test.describe('production Master shadcn UI regression', () => {
     await expect(page.locator('.detail-pane[aria-label="Task log"] pre'))
       .toHaveText('Browser fixture output: managed result 42');
     expect(fixture.logsRead).toEqual([existingTaskId]);
+    const savedOutputs = page.getByRole('region', { name: 'Saved outputs' });
+    await expect(savedOutputs).toContainText('model.bin · 2048 B');
+    await expect(savedOutputs).toContainText(`hivemind output fetch ${existingTaskId} model.bin --key <key-file>`);
 
     await taskRow.getByRole('button', { name: 'Cancel', exact: true }).click();
     const cancelDialog = page.getByRole('alertdialog');
