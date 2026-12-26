@@ -146,7 +146,18 @@ pub async fn run_service(role: ServiceRole) -> Result<()> {
 }
 
 #[cfg(feature = "cli")]
+const USAGE: &str = "Usage: hivemind-bin [master|nodepool|worker|website|all]
+       hivemind-bin <submit|status|result|batch|check|pipeline|model|output|spot-check> ...";
+
+#[cfg(feature = "cli")]
 pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     #[cfg(feature = "worker")]
     if let Some(done) = try_benchmark_helper(&args) {
         std::process::exit(i32::from(!done));
@@ -199,7 +210,7 @@ pub async fn run_from_cli(args: Vec<String>) -> Result<()> {
         "website" => ServiceRole::Website,
         "all" => ServiceRole::All,
         _ => {
-            eprintln!("Usage: hivemind-bin [master|nodepool|worker|website|all]");
+            eprintln!("{USAGE}");
             std::process::exit(1);
         }
     };
