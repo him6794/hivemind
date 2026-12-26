@@ -4601,7 +4601,7 @@ mod tests {
         let expected = if cfg!(overlay_embedded) {
             "rejects disabled Website API enrollment"
         } else {
-            "strict external overlay requires a native Windows client"
+            "strict external overlay requires a client with the embedded overlay"
         };
         assert!(error.contains(expected), "{error}");
     }

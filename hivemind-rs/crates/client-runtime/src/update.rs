@@ -3021,7 +3021,11 @@ mod tests {
     }
 
     fn temp_root(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir();
+        // macOS keeps its temporary directory behind the /var symlink, which the updater refuses.
+        #[cfg(unix)]
+        let base = base.canonicalize().unwrap();
+        let root = base.join(format!(
             "hivemind-update-{label}-{}-{}",
             std::process::id(),
             monotonic_nonce()
