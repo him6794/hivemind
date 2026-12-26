@@ -69,13 +69,17 @@ function numberOf(value: unknown) {
   return Number.isFinite(number) ? number : 0;
 }
 
+// Whether the new account's verification email left the server, could not be sent, or is turned off.
+export type VerificationMail = "sent" | "off" | "failed";
+
 export async function registerUser(input: {
   username: string;
   password: string;
   email: string;
   captchaToken: string;
-}) {
-  await request("POST", "/api/register", { ...input });
+}): Promise<VerificationMail> {
+  const data = await request("POST", "/api/register", { ...input });
+  return data.verificationMail === "off" || data.verificationMail === "failed" ? data.verificationMail : "sent";
 }
 
 // Whether an account already uses the address, and whether that account has verified it. Sign-up asks while the

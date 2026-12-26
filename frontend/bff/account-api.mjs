@@ -195,6 +195,13 @@ function failure(status, code, message, headers) {
   return Response.json({ success: false, code, message, status_message: message }, { status, headers });
 }
 
+// The page words this state in the visitor's language.
+function verificationMailState(serviceMessage) {
+  if (serviceMessage === REGISTERED_MAIL_OFF_FROM_SERVICE) return 'off';
+  if (serviceMessage === REGISTERED_MAIL_FAILED_FROM_SERVICE) return 'failed';
+  return 'sent';
+}
+
 function registrationMessage(serviceMessage) {
   if (serviceMessage === REGISTERED_MAIL_OFF_FROM_SERVICE) {
     return 'Account created. Email verification is turned off on this server, so the account cannot transfer CPT until the operator verifies it.';
@@ -372,7 +379,8 @@ async function postRegister(request, ctx) {
     // Say what actually happened to the email. Nodepool already knows whether a mail was sent, and a
     // message that promises an email that never arrives leaves the user waiting for it.
     const message = registrationMessage(response.status_message);
-    return Response.json({ success: true, message }, { status: 201 });
+    const verificationMail = verificationMailState(response.status_message);
+    return Response.json({ success: true, message, verificationMail }, { status: 201 });
   } catch (error) {
     return rpcFailure(UserRpcMethods.register, error);
   }

@@ -12,7 +12,7 @@ import { LocaleToggle } from "@/components/site/locale-toggle";
 import { TurnstileWidget, type TurnstileHandle } from "@/components/site/turnstile-widget";
 import { useAppStore } from "@/store/app-store";
 import { useI18n } from "@/store/i18n-store";
-import { AccountApiError, checkEmail, registerUser } from "@/lib/hivemind-api";
+import { AccountApiError, checkEmail, registerUser, type VerificationMail } from "@/lib/hivemind-api";
 import { validateRegistrationInput } from "@/lib/auth-policy.mjs";
 import { accountErrorMessage } from "@/lib/account-policy.mjs";
 import {
@@ -65,6 +65,9 @@ const COPY = {
     signIn: "登入",
     verifyTitle: "請檢查電子郵件，完成帳號驗證",
     sentTo: (email: string) => `我們已寄出驗證信到 ${email}。`,
+    createdTitle: "帳號已建立",
+    mailOff: "這台伺服器未啟用電子郵件驗證，沒有寄出驗證信。請聯絡管理員驗證帳號，才能取得歡迎 CPT。",
+    mailFailed: "帳號已建立，但驗證信寄送失敗。請登入後到帳號中心重新寄送。",
     verifySteps: [
       "打開信箱，找到 Hivemind 寄來的驗證信。",
       "點信中的連結完成驗證。驗證後會發放歡迎 CPT。",
@@ -101,6 +104,9 @@ const COPY = {
     signIn: "Sign in",
     verifyTitle: "Check your email to verify the account",
     sentTo: (email: string) => `We sent a verification email to ${email}.`,
+    createdTitle: "Account created",
+    mailOff: "Email verification is turned off on this server, so no email was sent. Contact the operator to verify the account and receive the welcome CPT.",
+    mailFailed: "The verification email could not be sent. Sign in and use Resend verification.",
     verifySteps: [
       "Open your inbox and find the Hivemind verification email.",
       "Open the link in the email. The welcome CPT is paid after verification.",
@@ -166,6 +172,7 @@ export function RegisterPage() {
   const [loading, setLoading] = useState(false);
   // The address the verification email went to. Set once the account exists.
   const [sentTo, setSentTo] = useState("");
+  const [mail, setMail] = useState<VerificationMail>("sent");
   // The server's answer for each address the visitor has typed on the first step.
   const [emailResults, setEmailResults] = useState<Record<string, { available: boolean; verified: boolean }>>({});
   // The address whose check is running now, if any.
@@ -258,12 +265,13 @@ export function RegisterPage() {
     setLoading(true);
     setStatus(copy.creating);
     try {
-      await registerUser({
+      const verificationMail = await registerUser({
         username: validation.username,
         password: values.password,
         email: validation.email,
         captchaToken,
       });
+      setMail(verificationMail);
       // The account is not signed in here. The welcome grant is paid only after the email is verified.
       setValues(EMPTY_VALUES);
       setStatus("");
@@ -332,16 +340,22 @@ export function RegisterPage() {
               <span className="flex size-10 items-center justify-center rounded-full bg-muted">
                 <Mail aria-hidden="true" className="size-5" />
               </span>
-              <h1 className="text-2xl font-semibold tracking-tight">{copy.verifyTitle}</h1>
+              <h1 className="text-2xl font-semibold tracking-tight">{mail === "sent" ? copy.verifyTitle : copy.createdTitle}</h1>
             </CardHeader>
             <CardContent className="space-y-5">
-              <p className="text-sm">{copy.sentTo(sentTo)}</p>
-              <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
-                {copy.verifySteps.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ol>
-              <p className="text-sm text-muted-foreground">{copy.noEmail}</p>
+              {mail === "sent" ? (
+                <>
+                  <p className="text-sm">{copy.sentTo(sentTo)}</p>
+                  <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+                    {copy.verifySteps.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ol>
+                  <p className="text-sm text-muted-foreground">{copy.noEmail}</p>
+                </>
+              ) : (
+                <p className="text-sm">{mail === "off" ? copy.mailOff : copy.mailFailed}</p>
+              )}
               <Button className="h-11 w-full" onClick={() => navigate("login")}>
                 {copy.goSignIn}
                 <ArrowRight aria-hidden="true" className="size-4" />
