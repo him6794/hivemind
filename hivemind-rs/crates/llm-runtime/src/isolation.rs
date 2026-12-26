@@ -12,7 +12,7 @@
 //!   process mitigations). See `sandbox_windows`. Native rootless OCI is not
 //!   provided on Windows, and the Linux policy is not reinterpreted there.
 //! - On other hosts (macOS), `IsolationPolicy::Required` fails closed.
-//!   See `docs/PUBLIC_NETWORK_LIMITATIONS.md` and `AGENT.md`.
+//!   See `docs/PUBLIC_NETWORK_LIMITATIONS.md`.
 //!
 //! `IsolationPolicy::UnsafeDevelopmentHost` runs directly on the host without
 //! container isolation and is intended only for local development/testing on a

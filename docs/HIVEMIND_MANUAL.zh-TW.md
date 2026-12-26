@@ -1199,7 +1199,7 @@ Browser UI contracts、accessibility／theme checks、native lifecycle、three-s
 
 | 主題 | 原始碼與實作入口 |
 | --- | --- |
-| 官方／用戶部署與 trust model | [AGENT.md:16–43](../AGENT.md#L16)、[官網邊界](../AGENT.md#L74)、[native execution boundary](../AGENT.md#L173) |
+| 官方／用戶部署與 trust model | [AGENTS.md：Trust Model](../AGENTS.md#trust-model-load-bearing)、[公網限制](PUBLIC_NETWORK_LIMITATIONS.md) |
 | 角色與 secret validation | [bin roles:77–92](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L77)、[role validation:201–213](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L201) |
 | JWT／Ed25519 key validation | [config:378–426](../hivemind-rs/crates/config/src/lib.rs#L378) |
 | Defaults／env-loading route | [config defaults:527–596](../hivemind-rs/crates/config/src/lib.rs#L527)、[dotenv policy](../hivemind-rs/crates/config/src/lib.rs#L605)、[角色入口](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L95)、[CLI 入口](../hivemind-rs/crates/hivemind-bin/src/lib.rs#L120)、[loader:662–786](../hivemind-rs/crates/config/src/lib.rs#L662) |

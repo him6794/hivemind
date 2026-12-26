@@ -79,3 +79,11 @@ job_queue.json
 config/local.yaml
 config/secrets.yaml
 workspace-*.tar
+
+# Private working notes: kept on this machine only.
+/AGENT.md
+/HANDOFF*.md
+/findings.md
+/plan.md
+/progress.md
+/task_plan.md

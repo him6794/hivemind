@@ -28,7 +28,7 @@ Public onboarding uses authenticated dynamic admission. Ordinary managed-DSL
 users do not maintain a per-Worker cryptographic allowlist. Operators can restrict
 pilot deployments; general-compute beta admission has separate policy gates.
 Authentication does not attest hardware resources or establish provider
-independence. The trust model is defined in [AGENT.md](../AGENT.md).
+independence. The trust model is defined in [AGENTS.md](../AGENTS.md#trust-model-load-bearing).
 
 ## LLM inference, privacy tiers, and distributed execution
 

@@ -139,7 +139,7 @@ Key env vars: `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `NODEPOOL_GRPC_ADDR`, `
 - Test config uses `HivemindConfig::for_test()` which defaults to `hivemind_test` database
 - Set `HIVEMIND_TEST_DATABASE_URL` to override the test database connection string
 
-## Trust Model (from AGENT.md — load-bearing)
+## Trust Model (load-bearing)
 
 - **Nodepool** is the only trusted authority. It owns account state, balances, task state, worker registration, scheduling, and billing.
 - **Master** and **Worker** nodes are user-deployed and therefore untrusted. Nodepool identifies callers solely by validating tokens it issued itself.
@@ -147,7 +147,7 @@ Key env vars: `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `NODEPOOL_GRPC_ADDR`, `
 - The official website must not become a task/worker operations console. Task submission and worker control belong in Master UI and Worker UI respectively.
 - The website backend calls nodepool server-side via `WEBSITE_NODEPOOL_GRPC_ADDR`; nodepool must never be exposed directly to browsers.
 
-See `AGENT.md` for the full trust model, deployment model, and product boundary rules.
+If a local, untracked `AGENT.md` exists, read it too: it holds the owner's full rules. It is private; never commit it.
 
 ## Workflow Conventions
 

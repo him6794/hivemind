@@ -4,7 +4,7 @@
 
 ## 1. 產品與信任邊界
 
-修改前請閱讀 [AGENT.md](AGENT.md)、[AGENTS.md](AGENTS.md) 與所屬目錄的開發指引。
+修改前請閱讀 [AGENTS.md](AGENTS.md) 與所屬目錄的開發指引。
 
 - Nodepool 是帳號、餘額、排程、任務狀態、Worker 身分與結算的唯一可信權威。
 - Master 與 Worker 由使用者部署；它們回報的身分、資源、結果與費用都必須由 Nodepool 驗證。
